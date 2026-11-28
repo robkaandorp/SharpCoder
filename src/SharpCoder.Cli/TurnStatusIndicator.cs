@@ -205,7 +205,7 @@ internal sealed class TurnStatusIndicator
                 ? new string(' ', _lastLength - label.Length)
                 : string.Empty;
             // label contains only fixed text and invariant numbers — no markup injection surface.
-            _console.Write($"\r{label}{clear}\r");
+            TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}\r");
             _linePainted = true;
             _lastLength = Math.Max(_lastLength, label.Length);
         }
@@ -224,7 +224,7 @@ internal sealed class TurnStatusIndicator
         if (!_linePainted)
             return;
 
-        _console.Write($"\r{new string(' ', Math.Max(1, _lastLength))}\r");
+        TerminalStatusWriter.ClearLine(_console, _lastLength);
         _linePainted = false;
         _lastLength = 0;
     }

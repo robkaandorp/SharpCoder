@@ -87,6 +87,11 @@ public sealed class ConsoleUi
     /// </summary>
     internal bool? StatusInteractiveOverride { get; init; }
 
+    /// <summary>Receives raw-mode diagnostics; production uses stderr. Tests can suppress it.</summary>
+    internal TextWriter? StatusErrorWriter { get; init; }
+
+    private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
+
     private TurnStatusIndicator? _status;
 
     /// <summary>The status channel shared by compaction callbacks and the streaming render loop.</summary>
@@ -226,7 +231,7 @@ public sealed class ConsoleUi
     {
         if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
             !ForceCompactionNoticesToRenderConsole)
-            Console.Error.WriteLine("↻ compacting context…");
+            StatusError.WriteLine("↻ compacting context…");
         else
             RenderConsole.MarkupLine("[dim]↻ compacting context…[/]");
     }
@@ -237,7 +242,7 @@ public sealed class ConsoleUi
         {
             if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
                 !ForceCompactionNoticesToRenderConsole)
-                Console.Error.WriteLine(text);
+                StatusError.WriteLine(text);
             else
                 RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
         }
@@ -440,7 +445,7 @@ public sealed class ConsoleUi
     private static void ClearSpinnerLine(IAnsiConsole console)
     {
         // Overwrite whatever the spinner drew with spaces, then return to column 0.
-        console.Write("\r" + new string(' ', 40) + "\r");
+        TerminalStatusWriter.ClearLine(console, length: 40);
     }
 
     private async Task Spin(CancellationToken ct, IAnsiConsole console, TurnStatusIndicator status)
@@ -458,7 +463,7 @@ public sealed class ConsoleUi
                 {
                     if (ct.IsCancellationRequested)
                         break;
-                    console.Write($"\r{frame} thinking…");
+                    TerminalStatusWriter.WriteFrame(console, $"{frame} thinking…");
                 }
                 await Task.Delay(80, ct).ConfigureAwait(false);
             }

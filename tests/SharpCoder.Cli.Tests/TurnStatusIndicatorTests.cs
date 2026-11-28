@@ -119,6 +119,7 @@ public class TurnStatusIndicatorTests
     {
         var console = TestConsoleFactory.Create();
         console.Profile.Capabilities.Interactive = false;
+        using var diagnostics = new StringWriter();
         var clock = new FakeClock();
         var ui = new ConsoleUi
         {
@@ -126,6 +127,7 @@ public class TurnStatusIndicatorTests
             RenderConsole = console,
             EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
+            StatusErrorWriter = diagnostics,
         };
 
         ui.Compacting();
@@ -135,9 +137,77 @@ public class TurnStatusIndicatorTests
             TextScript("plain model text", TestContext.Current.CancellationToken),
             TestContext.Current.CancellationToken);
 
+        Assert.Contains("compacting context", diagnostics.ToString());
         Assert.Contains("plain model text", console.Output);
         Assert.DoesNotContain("generating", console.Output);
         Assert.Equal("plain model text\n", console.Output);
+    }
+
+    [Fact]
+    public async Task InteractiveSpinner_RepaintsOneLineWithoutNewlines()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Full,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+        };
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var render = ui.RenderStreamAsync(
+            WaitForGate(gate, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+        // Allow the 80 ms animation to paint at least one frame, then finish a text-free turn.
+        await Task.Delay(250, TestContext.Current.CancellationToken);
+        gate.SetResult();
+        await render;
+
+        Assert.Contains(" thinking…", console.Output);
+        Assert.DoesNotContain('\n', console.Output);
+    }
+
+    [Fact]
+    public void RepeatedTransientFrames_DoNotWriteLineBreaks()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.NoteText(100);
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.NoteText(100);
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.Tick();
+        status.Clear();
+
+        var output = console.Output;
+        // Spectre's IAnsiConsole.Write(string) adds a newline to every frame. Raw status frames
+        // repaint and clear with carriage returns only; the following normal output owns the LF.
+        Assert.DoesNotContain('\n', output);
+        Assert.Contains("… generating 100 chars · 0s", output);
+        Assert.Contains("… generating 200 chars · 1s", output);
+        Assert.Contains("… generating 200 chars · 2s", output);
+    }
+
+    [Fact]
+    public void SpinnerFrames_DoNotWriteLineBreaks()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+
+        TerminalStatusWriter.WriteFrame(console, "⠋ thinking…");
+        TerminalStatusWriter.WriteFrame(console, "⠙ thinking…");
+        TerminalStatusWriter.ClearLine(console, length: 40);
+
+        Assert.DoesNotContain('\n', console.Output);
+        Assert.Contains("⠋ thinking…", console.Output);
+        Assert.Contains("⠙ thinking…", console.Output);
     }
 
     [Fact]
@@ -157,8 +227,8 @@ public class TurnStatusIndicatorTests
         status.EndCompaction();
 
         var output = console.Output;
-        // TestConsole renders each \r as a line break, so assert the painted/cleared content
-        // rather than the literal carriage-return framing.
+        // Raw status frames use literal carriage returns, including when clearing the line.
+        Assert.DoesNotContain('\n', output);
         Assert.Contains("↻ compacting context… 0s", output);
         Assert.Contains("↻ compacting context… 2s", output);
         Assert.Contains(new string(' ', 24), output);
@@ -189,6 +259,7 @@ public class TurnStatusIndicatorTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => render);
 
         // The pre-token spinner is stopped and its single transient line erased on cancellation.
+        Assert.DoesNotContain('\n', console.Output);
         Assert.Contains(new string(' ', 40), console.Output);
     }
 
@@ -209,6 +280,14 @@ public class TurnStatusIndicatorTests
             yield return StreamingUpdate.TextDelta(chunk);
         }
         yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> WaitForGate(
+        TaskCompletionSource gate,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await gate.Task.WaitAsync(ct);
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
     }
 
     private static async IAsyncEnumerable<StreamingUpdate> WaitForGateThenLongLine(
