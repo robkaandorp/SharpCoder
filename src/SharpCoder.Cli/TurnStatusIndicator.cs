@@ -10,8 +10,8 @@ namespace SharpCoder.Cli;
 /// In an interactive terminal it paints a transient line with <c>\r</c> and clears it before
 /// the next rendered widget. In redirected/non-interactive output it stays quiet except for
 /// bounded start/finish notices written through the host's notice callbacks, so piped stdout
-/// remains plain model text. Tests can simulate a terminal through
-/// <see cref="InteractiveOverride"/> and use an injected clock for deterministic refreshes.
+/// remains plain model text. Tests can opt into deterministic generation-status lines through
+/// <see cref="EnableGenerationStatus"/> and simulate a terminal through <see cref="InteractiveOverride"/>.
 ///
 /// Callbacks may arrive from inside the streaming agent's async enumerator while the render
 /// loop is awaiting the next update. All mutable state is protected by a short lock; the helper
@@ -51,6 +51,12 @@ internal sealed class TurnStatusIndicator
         _refreshInterval = refreshInterval ?? TimeSpan.FromSeconds(1);
         _gate = outputGate ?? new object();
     }
+
+    /// <summary>
+    /// Records generation status in non-interactive/recorded output. Production never enables
+    /// this: it exists so a deterministic test can observe the status without a timer.
+    /// </summary>
+    public bool EnableGenerationStatus { get; init; }
 
     /// <summary>Overrides terminal detection for deterministic tests.</summary>
     public bool? InteractiveOverride { get; init; }
@@ -159,6 +165,8 @@ internal sealed class TurnStatusIndicator
     /// </summary>
     public bool BeginGeneration()
     {
+        if (!EnableGenerationStatus)
+            return false;
         lock (_gate)
         {
             if (_kind != StatusKind.None)
@@ -180,7 +188,7 @@ internal sealed class TurnStatusIndicator
     /// </summary>
     public void NoteText(int chars)
     {
-        if (chars < 0)
+        if (!EnableGenerationStatus || chars < 0)
             return;
 
         lock (_gate)
@@ -268,7 +276,7 @@ internal sealed class TurnStatusIndicator
             _linePainted = true;
             _lastLength = Math.Max(_lastLength, label.Length);
         }
-        else if (RecordedStatusAllowed?.Invoke() ?? true)
+        else if (EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
         {
             _console.MarkupLine($"[dim]{Markup.Escape(label)}[/]");
         }

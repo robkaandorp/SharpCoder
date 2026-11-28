@@ -71,6 +71,12 @@ public sealed class ConsoleUi
     internal TimeSpan? StatusRefreshInterval { get; init; }
 
     /// <summary>
+    /// Records deterministic progress lines in a non-interactive/recording console. This test seam
+    /// is disabled in production so redirected and raw stdout stay plain model text.
+    /// </summary>
+    internal bool EnableGenerationStatus { get; init; }
+
+    /// <summary>
     /// Lets compaction notices use the injected console even in raw mode. Production raw mode
     /// writes them to stderr instead; this seam is only for the recorded-console regression test.
     /// </summary>
@@ -98,6 +104,7 @@ public sealed class ConsoleUi
         StatusRefreshInterval,
         _turnOutputGate)
     {
+        EnableGenerationStatus = EnableGenerationStatus,
         InteractiveOverride = StatusInteractiveOverride,
         TransientAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
         RecordedStatusAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
@@ -294,9 +301,10 @@ public sealed class ConsoleUi
             }
             catch (OperationCanceledException) { }
         }, CancellationToken.None);
-        // Paint "generating 0 chars" immediately, before the first provider token arrives.
-        // Otherwise a long prefill/reasoning wait is indistinguishable from a hang.
-        TickStatus(status);
+        // Paint "generating 0 chars" immediately when configured, before the first provider
+        // token arrives. Otherwise a long prefill/reasoning wait is indistinguishable from a hang.
+        if (EnableGenerationStatus)
+            TickStatus(status);
         try
         {
             await foreach (var update in updates.WithCancellation(ct).ConfigureAwait(false))
