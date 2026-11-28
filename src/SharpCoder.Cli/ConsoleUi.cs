@@ -90,6 +90,9 @@ public sealed class ConsoleUi
     /// <summary>Receives raw-mode diagnostics; production uses stderr. Tests can suppress it.</summary>
     internal TextWriter? StatusErrorWriter { get; init; }
 
+    /// <summary>Enables bounded in-flight tool notices in tests using a recorded console.</summary>
+    internal bool EnableRecordedToolNotices { get; init; }
+
     private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
 
     private TurnStatusIndicator? _status;
@@ -106,7 +109,18 @@ public sealed class ConsoleUi
         TransientAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
         RecordedStatusAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
         WriteStartNotice = WriteCompactionStartNotice,
+        WriteToolNotice = WriteToolStartNotice,
     };
+
+    private void WriteToolStartNotice(string label)
+    {
+        // Production piped/raw stdout must stay byte-pure, so these bounded notices go to stderr.
+        // Recorded-console tests can opt into the injected console explicitly.
+        if (EnableRecordedToolNotices)
+            RenderConsole.MarkupLine($"[dim]{Markup.Escape("🔧 " + label)}[/]");
+        else
+            StatusError.WriteLine($"🔧 {label}");
+    }
 
     /// <summary>Prints the application banner.</summary>
     public void ShowBanner(string version)
@@ -262,7 +276,7 @@ public sealed class ConsoleUi
             MarkdownMode,
             () => PauseStatus(status));
         var toolRenderer = new StructuredToolCallRenderer(
-            RenderConsole, ToolDisplay, writer.EffectiveMode == MarkdownMode.Raw);
+            RenderConsole, ToolDisplay, writer.EffectiveMode == MarkdownMode.Raw, status);
         using var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_turnOutputGate)
         {
@@ -273,10 +287,24 @@ public sealed class ConsoleUi
                 CancellationToken.None);
         }
         var rawMode = writer.EffectiveMode == MarkdownMode.Raw;
-        var showProgress = !rawMode;
         var structuredSeen = false;
         var expectingLegacyResultLine = false;
         AgentResult? result = null;
+        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var heartbeat = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(heartbeatCts.Token).ConfigureAwait(false))
+                    TickStatus(status);
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+        // Paint "generating 0 chars" immediately when configured, before the first provider
+        // token arrives. Otherwise a long prefill/reasoning wait is indistinguishable from a hang.
+        if (EnableGenerationStatus)
+            TickStatus(status);
         try
         {
             await foreach (var update in updates.WithCancellation(ct).ConfigureAwait(false))
@@ -286,8 +314,9 @@ public sealed class ConsoleUi
                     case StreamingUpdateKind.TextDelta when update.Text is { Length: > 0 } text:
                         // Count every generated delta, including legacy narration that is dropped
                         // below. This is a generation counter, not a rendered-character counter.
-                        if (showProgress)
-                            status.NoteText(text.Length);
+                        // Raw mode suppresses both transient and recorded status through the
+                        // indicator's dynamic gates, so stdout remains plain model text.
+                        status.NoteText(text.Length);
                         // Once structured tool updates are in play, drop the legacy markdown
                         // narration for those calls so they are not rendered twice. Other hosts
                         // still receive the original text deltas unchanged.
@@ -319,11 +348,9 @@ public sealed class ConsoleUi
                         structuredSeen = true;
                         status.Tick();
                         StopSpinner();
-                        // Clear transient status before any structured widget so its line never
-                        // overlaps the tool renderer. Subsequent text recreates the counter.
-                        PauseStatus(status);
                         // The markdown writer buffers prose until a complete block. Flush it here so
                         // the tool line appears after the reasoning that preceded the call, not before.
+                        PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Started(started);
                         break;
@@ -350,6 +377,8 @@ public sealed class ConsoleUi
         }
         finally
         {
+            heartbeatCts.Cancel();
+            try { await heartbeat.ConfigureAwait(false); } catch (OperationCanceledException) { }
             StopSpinner();
             PauseStatus(status);
             writer.Flush();
@@ -478,6 +507,15 @@ public sealed class ConsoleUi
     {
         lock (_turnOutputGate)
             status.Pause();
+    }
+
+    private void TickStatus(TurnStatusIndicator status)
+    {
+        lock (_turnOutputGate)
+        {
+            if (!status.BeginGeneration())
+                status.Tick();
+        }
     }
 
     private void StopSpinner()

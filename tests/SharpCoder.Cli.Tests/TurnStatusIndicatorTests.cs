@@ -169,6 +169,44 @@ public class TurnStatusIndicatorTests
     }
 
     [Fact]
+    public async Task InFlightToolCall_ShowsTransientNameAndElapsedTime()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.BeginToolCall("execute_bash_command: dotnet test");
+        clock.Now += TimeSpan.FromSeconds(2);
+        status.Tick();
+        status.EndToolCall();
+
+        Assert.Contains("execute_bash_command: dotnet test", console.Output);
+        Assert.Contains("2s", console.Output);
+        Assert.DoesNotContain('\n', console.Output);
+
+        // A slow tool call must keep repainting even when the agent emits no streaming updates.
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+        };
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var render = ui.RenderStreamAsync(
+            StructuredToolScript(gate, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+        await Task.Delay(650, TestContext.Current.CancellationToken);
+        var whileRunning = console.Output;
+        Assert.Contains("read_file: src/LongRunning.cs", whileRunning);
+        gate.SetResult();
+        await render;
+    }
+
+    [Fact]
     public void RepeatedTransientFrames_DoNotWriteLineBreaks()
     {
         var console = TestConsoleFactory.Create();
@@ -177,6 +215,7 @@ public class TurnStatusIndicatorTests
         var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
         {
             InteractiveOverride = true,
+            EnableGenerationStatus = true,
         };
 
         status.NoteText(100);
@@ -280,6 +319,28 @@ public class TurnStatusIndicatorTests
             yield return StreamingUpdate.TextDelta(chunk);
         }
         yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> StructuredToolScript(
+        TaskCompletionSource gate,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        yield return StreamingUpdate.ToolStarted(new ToolCallUpdate
+        {
+            Name = "read_file",
+            CallId = "call-1",
+            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/LongRunning.cs" },
+        });
+        await gate.Task.WaitAsync(ct);
+        yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
+        {
+            Name = "read_file",
+            CallId = "call-1",
+            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/LongRunning.cs" },
+            Result = "ok",
+            Elapsed = TimeSpan.FromSeconds(2),
+        });
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
     }
 
     private static async IAsyncEnumerable<StreamingUpdate> WaitForGate(

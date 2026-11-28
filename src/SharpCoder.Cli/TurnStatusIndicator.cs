@@ -20,6 +20,8 @@ namespace SharpCoder.Cli;
 internal sealed class TurnStatusIndicator
 {
     private const string CompactingLabel = "↻ compacting context…";
+    private static readonly TimeSpan ToolStatusRefresh = TimeSpan.FromMilliseconds(250);
+    private const int MaxToolLabelLength = 120;
 
     private readonly IAnsiConsole _console;
     private readonly Func<DateTimeOffset> _clock;
@@ -35,6 +37,8 @@ internal sealed class TurnStatusIndicator
     private int _lastLength;
     private bool _linePainted;
     private bool _paused;
+    private string? _toolLabel;
+    private int _toolFrame;
 
     public TurnStatusIndicator(
         IAnsiConsole console,
@@ -54,9 +58,6 @@ internal sealed class TurnStatusIndicator
     /// </summary>
     public bool EnableGenerationStatus { get; init; }
 
-    /// <summary>Whether transient cursor painting is allowed in production.</summary>
-    public bool InteractiveOnly { get; init; } = true;
-
     /// <summary>Overrides terminal detection for deterministic tests.</summary>
     public bool? InteractiveOverride { get; init; }
 
@@ -66,6 +67,9 @@ internal sealed class TurnStatusIndicator
     /// </summary>
     public Action? WriteStartNotice { get; init; }
 
+    /// <summary>Writes a one-line, non-transient notice for a tool call in piped/raw output.</summary>
+    public Action<string>? WriteToolNotice { get; init; }
+
     /// <summary>Optional dynamic gate for transient output, e.g. disabled in raw markdown mode.</summary>
     public Func<bool>? TransientAllowed { get; init; }
 
@@ -74,12 +78,15 @@ internal sealed class TurnStatusIndicator
 
     /// <summary>True when this indicator paints and erases a transient terminal line.</summary>
     public bool IsTransient =>
-        InteractiveOnly && IsInteractive && (TransientAllowed?.Invoke() ?? true);
+        IsInteractive && (TransientAllowed?.Invoke() ?? true);
 
-    /// <summary>Effective interactive-terminal detection.</summary>
+    /// <summary>
+    /// Effective interactive-terminal detection. The injected console's own capabilities are
+    /// authoritative: harnesses may supply a terminal-backed writer while the process's global
+    /// <see cref="Console.IsOutputRedirected"/> is true.
+    /// </summary>
     public bool IsInteractive =>
-        InteractiveOverride ??
-        (_console.Profile.Capabilities.Interactive && !Console.IsOutputRedirected);
+        InteractiveOverride ?? _console.Profile.Capabilities.Interactive;
 
     /// <summary>Shows an elapsed compaction indicator, taking priority over generation progress.</summary>
     public void BeginCompaction()
@@ -113,36 +120,86 @@ internal sealed class TurnStatusIndicator
     }
 
     /// <summary>
+    /// Shows an in-flight tool call immediately and starts a low-frequency elapsed spinner. No
+    /// permanent line is written for compact/raw output; only the transient cursor line is used.
+    /// </summary>
+    public void BeginToolCall(string label)
+    {
+        lock (_gate)
+        {
+            var now = _clock();
+            _toolLabel = TruncateToolLabel(label);
+            _toolFrame = 0;
+            _kind = StatusKind.ToolCall;
+            _startedAt = now;
+            _lastPaintAt = DateTimeOffset.MinValue;
+            _lastSeconds = -1;
+            _lastChars = -1;
+            _paused = false;
+            if (IsTransient)
+                Paint(now, force: true);
+            else
+                WriteToolNotice?.Invoke(_toolLabel);
+        }
+    }
+
+    /// <summary>Clears the in-flight tool status without discarding generation progress.</summary>
+    public void EndToolCall()
+    {
+        lock (_gate)
+        {
+            if (_kind != StatusKind.ToolCall)
+                return;
+            if (IsTransient)
+                ClearTransientLine();
+            // Restore the cumulative generation counter after the tool line is erased.
+            _kind = _chars > 0 ? StatusKind.Generating : StatusKind.None;
+            _toolLabel = null;
+            _lastPaintAt = _clock();
+        }
+    }
+
+    /// <summary>
+    /// Starts a zero-character generation status at turn start, so a provider that has not yet
+    /// streamed its first token still shows elapsed time. Returns whether a status was started.
+    /// </summary>
+    public bool BeginGeneration()
+    {
+        if (!EnableGenerationStatus)
+            return false;
+        lock (_gate)
+        {
+            if (_kind != StatusKind.None)
+                return false;
+            _kind = StatusKind.Generating;
+            _startedAt = _clock();
+            _lastPaintAt = DateTimeOffset.MinValue;
+            _lastSeconds = -1;
+            _lastChars = -1;
+            _paused = false;
+            Paint(_startedAt, force: true);
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Counts a generated text delta, even when its markdown is buffered. A zero-length call
     /// repaints an existing status after another output channel has cleared the line.
     /// </summary>
     public void NoteText(int chars)
     {
-        if (chars < 0)
+        if (!EnableGenerationStatus || chars < 0)
             return;
 
         lock (_gate)
         {
-            if (_kind == StatusKind.Compacting)
-                return; // Compaction keeps priority until its completion callback arrives.
-            if (_kind == StatusKind.None && chars == 0)
-                return; // Nothing to recreate after another output channel cleared the line.
-
-            var now = _clock();
-            if (_kind == StatusKind.Generating)
-            {
-                _chars += chars;
-            }
-            else
-            {
-                _kind = StatusKind.Generating;
-                _startedAt = now;
-                _lastPaintAt = DateTimeOffset.MinValue;
-                _lastChars = -1;
-                _chars += chars;
-            }
+            if (_kind is StatusKind.Compacting or StatusKind.ToolCall)
+                return; // Compaction and tool execution keep priority until their end callbacks.
+            if (_kind == StatusKind.None)
+                BeginGeneration();
+            _chars += chars;
             _paused = false;
-            Paint(now, force: true);
+            Paint(_clock(), force: true);
         }
     }
 
@@ -153,7 +210,10 @@ internal sealed class TurnStatusIndicator
         {
             if (_kind == StatusKind.None || _paused)
                 return;
-            Paint(_clock(), force: false);
+            var now = _clock();
+            if (_kind == StatusKind.ToolCall)
+                _toolFrame++;
+            Paint(now, force: false, intervalOverride: _kind == StatusKind.ToolCall ? ToolStatusRefresh : null);
         }
     }
 
@@ -183,7 +243,7 @@ internal sealed class TurnStatusIndicator
         }
     }
 
-    private void Paint(DateTimeOffset now, bool force)
+    private void Paint(DateTimeOffset now, bool force, TimeSpan? intervalOverride = null)
     {
         var elapsed = now - _startedAt;
         if (elapsed < TimeSpan.Zero)
@@ -191,13 +251,20 @@ internal sealed class TurnStatusIndicator
         var seconds = (int)elapsed.TotalSeconds;
 
         // Repaint only when a visible value changed and the refresh interval has elapsed.
-        if (!force && (now - _lastPaintAt < _refreshInterval ||
-                      (seconds == _lastSeconds && _chars == _lastChars)))
+        // A force paint is used for freshly started status and for text-count changes, so a
+        // buffered delta is visible immediately even inside the clock's refresh window.
+        var refresh = intervalOverride ?? _refreshInterval;
+        if (!force && (now - _lastPaintAt < refresh ||
+                      (seconds == _lastSeconds && _chars == _lastChars &&
+                       _kind != StatusKind.ToolCall)))
             return;
 
-        var label = _kind == StatusKind.Compacting
-            ? $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s"
-            : $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s";
+        var label = _kind switch
+        {
+            StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
+            StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel} · {seconds.ToString(CultureInfo.InvariantCulture)}s",
+            _ => $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s",
+        };
 
         if (IsTransient)
         {
@@ -205,7 +272,7 @@ internal sealed class TurnStatusIndicator
                 ? new string(' ', _lastLength - label.Length)
                 : string.Empty;
             // label contains only fixed text and invariant numbers — no markup injection surface.
-            TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}\r");
+            TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}");
             _linePainted = true;
             _lastLength = Math.Max(_lastLength, label.Length);
         }
@@ -238,14 +305,27 @@ internal sealed class TurnStatusIndicator
         _lastChars = -1;
         _lastSeconds = -1;
         _paused = false;
+        _toolLabel = null;
         if (!_linePainted)
             _lastLength = 0;
     }
+
+    private static string TruncateToolLabel(string label)
+    {
+        var text = (label ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return text.Length <= MaxToolLabelLength
+            ? text
+            : text[..(MaxToolLabelLength - 1)] + "…";
+    }
+
+    private static readonly string[] SpinnerFrames =
+        { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
     private enum StatusKind
     {
         None,
         Generating,
         Compacting,
+        ToolCall,
     }
 }

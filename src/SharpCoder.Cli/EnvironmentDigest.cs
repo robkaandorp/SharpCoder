@@ -42,15 +42,12 @@ internal sealed class EnvironmentDigest
     public delegate string? Probe(string fileName, string arguments, string workingDirectory, CancellationToken ct);
 
     private readonly Probe _probe;
-    private readonly Func<DateTimeOffset> _now;
 
     /// <summary>Creates a digest builder. Production callers use <see cref="CreateDefault"/>.</summary>
     /// <param name="probe">Command runner used for <c>dotnet --version</c> and git probes.</param>
-    /// <param name="now">Clock used for the timestamp (injectable for deterministic tests).</param>
-    public EnvironmentDigest(Probe probe, Func<DateTimeOffset>? now = null)
+    public EnvironmentDigest(Probe probe)
     {
         _probe = probe ?? throw new ArgumentNullException(nameof(probe));
-        _now = now ?? (() => DateTimeOffset.UtcNow);
     }
 
     /// <summary>Creates a digest builder that launches real probe processes with a short timeout.</summary>
@@ -76,8 +73,9 @@ internal sealed class EnvironmentDigest
         sb.AppendLine("Snapshot taken at startup. Re-check with a tool if state may have changed.");
         sb.AppendLine();
 
-        // Runtime / OS — no external process needed.
-        sb.AppendLine($"Date/time (UTC): {_now():yyyy-MM-dd HH:mm:ss}");
+        // Runtime / OS — no external process needed. A live clock is deliberately excluded: this
+        // block is part of the system prompt, so even a second-level timestamp would invalidate
+        // the provider's prefix cache after every restart of a saved session.
         sb.AppendLine($"OS: {DescribeOs()}");
         sb.AppendLine($".NET runtime: {Environment.Version}");
         sb.AppendLine($"Work directory: {workDirectory}");

@@ -639,17 +639,20 @@ public sealed class ContextCompactor
         var recentMessages = slice.Skip(splitPoint).ToList();
 
         // Stage 1 (optional): elide large tool-result bodies and attachments from the old slice.
-        // When elision alone brings the context back under the threshold, no summary call is
-        // needed at all: the history is rewritten with stubs in place of the bulky results.
-        // Otherwise the slice is summarized exactly as before — the summarizer's prompt drops
-        // result bodies anyway, so pre-eliding it would not help.
+        // Only a very deep trim may skip the summary; otherwise the history is summarized exactly
+        // as before — the summarizer's prompt drops result bodies anyway, so pre-eliding it does
+        // not help and shallow elision causes lossy re-compaction after only a few more turns.
         var threshold = (long)(options.MaxContextTokens * options.CompactionThreshold);
         long tokensElided = 0;
         if (options.EnableToolResultElision)
         {
             var (elidedMessages, reclaimed, elidedItems) = ElideBulkyContents(oldMessages);
+            // Elision must not be a shallow "just below threshold" trim: that throws away old tool
+            // results, leaves the conversational history intact, and causes another compaction a
+            // few turns later. Require a full context-half of headroom after elision, matching the
+            // guarantee of a real summarization pass.
             if (reclaimed > 0
-                && EstimateTokens(elidedMessages) + EstimateTokens(recentMessages) <= threshold)
+                && EstimateTokens(elidedMessages) + EstimateTokens(recentMessages) <= threshold / 2)
             {
                 var elidedOnly = new List<ChatMessage>(elidedMessages.Count + recentMessages.Count);
                 elidedOnly.AddRange(elidedMessages);

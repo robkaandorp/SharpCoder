@@ -2126,9 +2126,10 @@ public class ContextCompactorTests
         CompactionResult? fired = null;
         var options = new AgentOptions
         {
-            MaxContextTokens = 1_000, // threshold = 800; elision alone must get us under it
+            MaxContextTokens = 1_000, // threshold = 800; elision alone must get below half (400)
             CompactionRetainTokens = 40,
             CompactionRetainRecent = 2,
+            EnableToolResultElision = true,
             OnCompacted = r => fired = r,
         };
 
@@ -2167,10 +2168,11 @@ public class ContextCompactorTests
 
         var options = new AgentOptions
         {
-            MaxContextTokens = 40, // threshold = 32 tokens — elision alone cannot reach it
+            MaxContextTokens = 40, // threshold = 32 tokens — elision cannot reach half (16)
             CompactionMaxTokens = 100_000, // keep the summarizer on the single-call path
             CompactionRetainTokens = 10,
             CompactionRetainRecent = 1,
+            EnableToolResultElision = true,
         };
 
         var result = await compactor.ForceCompactAsync(session, options, TestContext.Current.CancellationToken);
@@ -2202,6 +2204,7 @@ public class ContextCompactorTests
             MaxContextTokens = 1_000,
             CompactionRetainTokens = 20,
             CompactionRetainRecent = 2,
+            EnableToolResultElision = true,
         };
 
         CompactionResult? fired = null;
@@ -2215,6 +2218,35 @@ public class ContextCompactorTests
         Assert.Equal(0, fired!.TokensElided);
         var prompt = string.Concat(capturing.Calls[0].SelectMany(m => m.Contents).OfType<TextContent>().Select(t => t.Text));
         Assert.DoesNotContain("tool result elided", prompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Elision_ShallowHeadroom_DoesNotSkipSummary()
+    {
+        var capturing = new CapturingSummaryClient();
+        var compactor = new ContextCompactor(capturing);
+        var session = AgentSession.Create();
+
+        session.MessageHistory.Add(AssistantWithCall("call-1", "read_file", "spec.txt"));
+        session.MessageHistory.Add(ToolResult("call-1", new string('a', 180)));
+        for (int i = 0; i < 8; i++)
+            session.MessageHistory.Add(new ChatMessage(ChatRole.User, "step " + i + new string('x', 40)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "latest"));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "continue"));
+
+        var options = new AgentOptions
+        {
+            MaxContextTokens = 200, // threshold 160; elision gets below it but not below 80
+            CompactionRetainTokens = 20,
+            CompactionRetainRecent = 2,
+            EnableToolResultElision = true,
+        };
+
+        var result = await compactor.ForceCompactAsync(session, options, TestContext.Current.CancellationToken);
+
+        Assert.True(result);
+        Assert.NotEmpty(capturing.Calls);
+        Assert.Contains(session.MessageHistory, m => m.Text?.Contains("CONTEXT SUMMARY", StringComparison.Ordinal) == true);
     }
 
     [Fact]
@@ -2255,6 +2287,6 @@ public class ContextCompactorTests
         var options = new AgentOptions();
         Assert.Equal(2, options.CompactionRetainRecent);
         Assert.Equal(16_000, options.CompactionRetainTokens);
-        Assert.True(options.EnableToolResultElision);
+        Assert.False(options.EnableToolResultElision);
     }
 }

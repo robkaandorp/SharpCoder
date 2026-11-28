@@ -15,6 +15,7 @@ namespace SharpCoder.Cli;
 internal sealed class StructuredToolCallRenderer
 {
     private readonly IAnsiConsole _console;
+    private readonly TurnStatusIndicator? _status;
     private readonly ToolDisplayMode _mode;
     private readonly bool _raw;
     private readonly int _width;
@@ -22,26 +23,53 @@ internal sealed class StructuredToolCallRenderer
     /// <summary>Number of completed tool calls rendered this turn.</summary>
     public int CompletedCount { get; private set; }
 
-    public StructuredToolCallRenderer(IAnsiConsole console, ToolDisplayMode mode, bool raw)
+    public StructuredToolCallRenderer(IAnsiConsole console, ToolDisplayMode mode, bool raw,
+        TurnStatusIndicator? status = null)
     {
         _console = console;
+        _status = status;
         _mode = mode;
         _raw = raw;
         _width = Math.Max(40, console.Profile.Width);
     }
 
-    /// <summary>Compact mode emits nothing at start; verbose shows an in-flight panel shell.</summary>
+    /// <summary>
+    /// Shows the current tool call immediately in every display mode. Compact/raw output uses a
+    /// transient one-line status so stdout's permanent content stays unchanged; verbose output
+    /// keeps its in-flight panel shell.
+    /// </summary>
     public void Started(ToolCallUpdate detail)
     {
-        if (_raw || _mode == ToolDisplayMode.Compact)
+        // Raw/redirected stdout is reserved for model text. Even verbose in-flight panels go
+        // elsewhere (or are suppressed when no status channel is supplied).
+        if (_raw)
+        {
+            _status?.BeginToolCall(detail.Name);
             return;
+        }
 
-        _console.MarkupLine($"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
+        if (_mode == ToolDisplayMode.Verbose)
+        {
+            _console.MarkupLine($"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
+            return;
+        }
+
+        var subject = detail.Name switch
+        {
+            "read_file" or "write_file" or "edit_file" => ToolDisplayFormatters.Argument(detail.Arguments, "filePath"),
+            "glob" or "grep" => ToolDisplayFormatters.Argument(detail.Arguments, "pattern"),
+            "load_skill" => ToolDisplayFormatters.Argument(detail.Arguments, "name"),
+            "execute_bash_command" => ToolDisplayFormatters.Argument(detail.Arguments, "command"),
+            _ => null,
+        };
+        var label = string.IsNullOrWhiteSpace(subject) ? detail.Name : $"{detail.Name}: {subject}";
+        _status?.BeginToolCall(label);
     }
 
     public void Finished(ToolCallUpdate detail)
     {
         CompletedCount++;
+        _status?.EndToolCall();
         if (_raw)
             return;
 

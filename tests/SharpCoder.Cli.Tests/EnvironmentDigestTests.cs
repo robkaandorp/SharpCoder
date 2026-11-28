@@ -4,9 +4,6 @@ namespace SharpCoder.Cli.Tests;
 
 public class EnvironmentDigestTests
 {
-    private static readonly DateTimeOffset FixedNow =
-        new(2026, 11, 27, 20, 0, 0, TimeSpan.Zero);
-
     private static CliOptions Options(string workDirectory, bool bash = false, bool readOnly = false)
     {
         var parts = new List<string> { "run", "-w", workDirectory };
@@ -21,13 +18,13 @@ public class EnvironmentDigestTests
     {
         using var dir = new TempDirectory();
         var digest = new EnvironmentDigest(
-            (file, args, _, _) => file == "dotnet" ? "11.0.100" : null,
-            () => FixedNow);
+            (file, args, _, _) => file == "dotnet" ? "11.0.100" : null);
 
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
         Assert.Contains("# Environment context", output);
-        Assert.Contains("Date/time (UTC): 2026-11-27 20:00:00", output);
+        Assert.DoesNotContain("Date/time", output);
+        Assert.DoesNotContain("2026-11-27", output);
         Assert.Contains("OS: ", output);
         Assert.Contains($".NET runtime: {Environment.Version}", output);
         Assert.Contains("dotnet SDK: 11.0.100", output);
@@ -38,7 +35,7 @@ public class EnvironmentDigestTests
     public void Build_MissingProbes_DegradeToUnavailable()
     {
         using var dir = new TempDirectory();
-        var digest = new EnvironmentDigest((_, _, _, _) => null, () => FixedNow);
+        var digest = new EnvironmentDigest((_, _, _, _) => null);
 
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
@@ -59,7 +56,7 @@ public class EnvironmentDigestTests
             if (args.Contains("status")) return " M README.md\n?? new-file.cs\n";
             if (args.Contains("log")) return "7beb86b Add CLI --read-only flag";
             return null;
-        }, () => FixedNow);
+        });
 
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
@@ -80,7 +77,7 @@ public class EnvironmentDigestTests
             if (args.Contains("abbrev-ref")) return "main";
             if (args.Contains("status")) return "";
             return null;
-        }, () => FixedNow);
+        });
 
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
@@ -98,7 +95,7 @@ public class EnvironmentDigestTests
             if (args.Contains("abbrev-ref")) return "develop";
             if (args.Contains("status")) return many;
             return null;
-        }, () => FixedNow);
+        });
 
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
@@ -115,7 +112,7 @@ public class EnvironmentDigestTests
         Directory.CreateDirectory(Path.Combine(dir.Path, "obj"));
         Directory.CreateDirectory(Path.Combine(dir.Path, ".git"));
 
-        var digest = new EnvironmentDigest((_, _, _, _) => null, () => FixedNow);
+        var digest = new EnvironmentDigest((_, _, _, _) => null);
         var output = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
 
         Assert.Contains("  README.md", output);
@@ -128,7 +125,7 @@ public class EnvironmentDigestTests
     public void Build_Capabilities_ReflectOptions()
     {
         using var dir = new TempDirectory();
-        var digest = new EnvironmentDigest((_, _, _, _) => null, () => FixedNow);
+        var digest = new EnvironmentDigest((_, _, _, _) => null);
 
         var writable = digest.Build(Options(dir.Path), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
         Assert.Contains("Bash tool: disabled", writable);
@@ -148,7 +145,7 @@ public class EnvironmentDigestTests
     public void Build_ResolvedShellPlaceholder_IsSubstitutable()
     {
         using var dir = new TempDirectory();
-        var digest = new EnvironmentDigest((_, _, _, _) => null, () => FixedNow);
+        var digest = new EnvironmentDigest((_, _, _, _) => null);
 
         var output = digest.Build(Options(dir.Path, bash: true), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken)
             .Replace(EnvironmentDigest.ShellPlaceholder, "pwsh (auto: /usr/bin/pwsh)", StringComparison.Ordinal);

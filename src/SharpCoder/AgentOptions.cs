@@ -145,14 +145,16 @@ public sealed class AgentOptions
     public int CompactionRetainTokens { get; set; } = 16_000;
 
     /// <summary>
-    /// When enabled (the default), compaction first elides the most expensive content of messages
-    /// older than the retained tail — tool-result bodies (replaced by a one-line stub naming the tool
-    /// and the number of characters, so the model can re-run the tool to recover the data) and
-    /// image/PDF attachments — before falling back to LLM summarization. If the elided history fits
-    /// within the compaction threshold, no summarization call is made at all. Elision never touches
-    /// the retained tail, user or assistant text.
+    /// When enabled, compaction can first elide the most expensive content of messages older than
+    /// the retained tail — tool-result bodies (replaced by a one-line stub naming the tool and the
+    /// number of characters, so the model can re-run the tool to recover the data) and image/PDF
+    /// attachments — before falling back to LLM summarization. Elision only short-circuits
+    /// summarization when it buys a substantial amount of headroom; otherwise it would discard old
+    /// tool data and re-trigger compaction a few turns later without ever producing a summary.
+    /// Elision never touches the retained tail, user or assistant text. Defaults to
+    /// <see langword="false"/> so a threshold-triggered compaction produces a durable summary.
     /// </summary>
-    public bool EnableToolResultElision { get; set; } = true;
+    public bool EnableToolResultElision { get; set; }
 
     /// <summary>Enable automatic context compaction when approaching token limits.</summary>
     public bool EnableAutoCompaction { get; set; } = true;

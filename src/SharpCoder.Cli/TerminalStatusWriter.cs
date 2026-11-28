@@ -12,11 +12,21 @@ namespace SharpCoder.Cli;
 /// </summary>
 internal static class TerminalStatusWriter
 {
-    /// <summary>Writes a carriage-return-prefixed frame without adding a line break.</summary>
+    /// <summary>
+    /// Writes a carriage-return-prefixed frame without adding a line break. A trailing
+    /// carriage return leaves the cursor at column zero for the next in-place repaint.
+    /// </summary>
     public static void WriteFrame(IAnsiConsole console, string frame)
     {
+        var value = frame.EndsWith('\r') ? frame : frame + "\r";
+        WriteRaw(console, "\r" + value);
+    }
+
+    /// <summary>Writes one raw, already-framed status payload without adding a line break.</summary>
+    public static void WriteRaw(IAnsiConsole console, string text)
+    {
         var writer = console.Profile.Out.Writer;
-        writer.Write($"\r{frame}");
+        writer.Write(text);
         writer.Flush();
     }
 

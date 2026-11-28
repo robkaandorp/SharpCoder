@@ -8,7 +8,7 @@ public class AgentFactoryEnvContextTests
     public async Task CreateAsync_EnvContextEnabled_AppendsDigestToCustomInstructions()
     {
         var fake = new FixedResponseClient();
-        var digest = new EnvironmentDigest((_, _, _, _) => "PROBE-OUTPUT", () => DateTimeOffset.UnixEpoch);
+        var digest = new EnvironmentDigest((_, _, _, _) => "PROBE-OUTPUT");
         var options = CliOptions.Parse(new[] { "run", "task" })!;
 
         await using var factory = new AgentFactory(options, new ConsoleUi(), digest, _ => fake);
@@ -27,7 +27,7 @@ public class AgentFactoryEnvContextTests
     public async Task CreateAsync_NoEnvContext_LeavesCustomInstructionsEmpty()
     {
         var fake = new FixedResponseClient();
-        var digest = new EnvironmentDigest((_, _, _, _) => "PROBE-OUTPUT", () => DateTimeOffset.UnixEpoch);
+        var digest = new EnvironmentDigest((_, _, _, _) => "PROBE-OUTPUT");
         var options = CliOptions.Parse(new[] { "run", "--no-env-context", "task" })!;
 
         await using var factory = new AgentFactory(options, new ConsoleUi(), digest, _ => fake);
@@ -43,7 +43,7 @@ public class AgentFactoryEnvContextTests
     public async Task CreateAsync_EnvContextEnabled_IncludesResolvedShellWhenBashEnabled()
     {
         var fake = new FixedResponseClient();
-        var digest = new EnvironmentDigest((_, _, _, _) => null, () => DateTimeOffset.UnixEpoch);
+        var digest = new EnvironmentDigest((_, _, _, _) => null);
         var options = CliOptions.Parse(new[] { "run", "--bash", "task" })!;
 
         await using var factory = new AgentFactory(options, new ConsoleUi(), digest, _ => fake);
@@ -53,6 +53,28 @@ public class AgentFactoryEnvContextTests
         Assert.Contains("Bash tool: enabled (shell:", prompt);
         Assert.DoesNotContain(EnvironmentDigest.ShellPlaceholder, prompt);
         Assert.Contains(agent.ResolvedBashShell!, prompt);
+    }
+
+    [Fact]
+    public async Task CreateAsync_RestartedSession_SystemPromptPrefixIsStable()
+    {
+        var fake = new FixedResponseClient();
+        var digest = new EnvironmentDigest((_, _, _, _) => "STABLE-PROBE");
+        var options = CliOptions.Parse(new[] { "run", "task" })!;
+
+        await using var first = new AgentFactory(options, new ConsoleUi(), digest, _ => fake);
+        var (agent1, _) = await first.CreateAsync();
+        var firstPrompt = await BuildSystemPromptAsync(agent1, fake, TestContext.Current.CancellationToken);
+
+        await Task.Delay(1100, TestContext.Current.CancellationToken);
+
+        var fake2 = new FixedResponseClient();
+        await using var second = new AgentFactory(options, new ConsoleUi(), digest, _ => fake2);
+        var (agent2, _) = await second.CreateAsync();
+        var secondPrompt = await BuildSystemPromptAsync(agent2, fake2, TestContext.Current.CancellationToken);
+
+        Assert.Equal(firstPrompt, secondPrompt);
+        Assert.DoesNotContain("Date/time", firstPrompt);
     }
 
     /// <summary>Executes one turn so CodingAgent.BuildSystemPrompt runs and the fake records the request.</summary>
