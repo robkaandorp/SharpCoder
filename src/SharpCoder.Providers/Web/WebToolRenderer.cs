@@ -98,9 +98,22 @@ internal static class WebToolRenderer
                 _sourceCount = SaturatingIncrement(_sourceCount);
                 if (!_sourceOverflow)
                 {
-                    // No substring or UTF-8 count is allocated for a line after the prefix is full.
-                    var line = value.Substring(start, length);
-                    Add(first && prefix is not null ? prefix + line : line, countSource: false);
+                    // Fit-check spans before materializing either the first oversized logical line
+                    // or its prefixed copy. The running budget already includes any joining LF.
+                    var line = value.AsSpan(start, length);
+                    var hasPrefix = first && prefix is not null;
+                    var joiningLf = _retained.Count == 0 ? 0 : 1;
+                    var available = _displayBytes - _contentBytes - joiningLf;
+                    var prefixBytes = hasPrefix ? Encoding.UTF8.GetByteCount(prefix!) : 0;
+                    if (_retained.Count >= _maxLines || prefixBytes > available ||
+                        Encoding.UTF8.GetByteCount(line) > available - prefixBytes)
+                    {
+                        _sourceOverflow = true;
+                    }
+                    else
+                    {
+                        Add(hasPrefix ? prefix + line.ToString() : line.ToString(), countSource: false);
+                    }
                 }
                 first = false;
                 if (index == value.Length) break;

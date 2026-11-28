@@ -162,6 +162,34 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Fact]
+    public async Task RegisteredWrapper_OrdinalIgnoreCaseOptionalLimit_SurvivesBlankUrlValidation()
+    {
+        var handler = FetchOk("{\"title\":\"\",\"content\":\"first\\nsecond\"}");
+        var credentialReads = 0;
+        var transforms = new List<string>();
+        var tools = Tools(handler, (value, _) =>
+        {
+            transforms.Add(value);
+            return Task.FromResult<string?>(value == WebToolErrorMessages.Validation ? "first\nsecond" : value);
+        }, accessor: () => { credentialReads++; return Credential; });
+        var arguments = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["url"] = "https://page.example.test",
+            ["MAX_LINES"] = 1,
+        };
+
+        Assert.Equal("TRUNCATED", await Invoke(tools, "web_fetch", arguments));
+        Assert.Equal(1, credentialReads);
+        Assert.Equal(1, handler.SendCount);
+
+        arguments["url"] = " "; // change ONLY the required URL; retain MAX_LINES=1
+        Assert.Equal("TRUNCATED", await Invoke(tools, "web_fetch", arguments));
+        Assert.Equal(WebToolErrorMessages.Validation, transforms[^1]);
+        Assert.Equal(1, credentialReads);
+        Assert.Equal(1, handler.SendCount);
+    }
+
+    [Fact]
     public async Task InvalidRequiredFetchText_PreservesExistingTypedTransformFailureRules()
     {
         foreach (var throwing in new[] { false, true })
@@ -366,14 +394,72 @@ public sealed class SafeWebAIFunctionTests
         Assert.Same(registered, publicTool.GetService(typeof(SafeWebAIFunction)));
         Assert.Same(registered, registered.GetService<SafeWebAIFunction>());
         Assert.Same(registered, publicTool.GetService(typeof(AIFunction)));
+        Assert.Same(registered, ((AITool)publicTool).GetService<AITool>());
         Assert.Null(publicTool.GetService(typeof(SafeWebAIFunction), "key"));
         Assert.Same(keyed, publicTool.GetService(typeof(AuxiliaryService), "key"));
         Assert.Null(publicTool.GetService(typeof(AuxiliaryService), null)); // key-respecting absent-key control
         Assert.Same(auxiliary, publicTool.GetService(typeof(AuxiliaryService), "other"));
-        Assert.Equal(3, inner.Calls);
-        Assert.All(inner.Queries, query => Assert.Equal(typeof(AuxiliaryService), query.Type));
-        Assert.Equal(new object?[] { "key", null, "other" }, inner.Queries.Select(query => query.Key));
+        Assert.Equal(4, inner.Calls);
+        Assert.Equal(new[] { typeof(SafeWebAIFunction), typeof(AuxiliaryService),
+            typeof(AuxiliaryService), typeof(AuxiliaryService) }, inner.Queries.Select(query => query.Type));
+        Assert.Equal(new object?[] { "key", "key", null, "other" }, inner.Queries.Select(query => query.Key));
         Assert.NotSame(inner, publicTool.GetService(typeof(AIFunction)));
+    }
+
+    [Fact]
+    public void PublicTool_KeyedBroadAuxiliaryServices_ForwardWhileEveryInnerFunctionResultIsContained()
+    {
+        var marker = new AuxiliaryService();
+        var direct = new KeyedServiceFunction(marker, marker);
+        AITool directPublic = new SafeWebAIFunction(direct);
+        Assert.Same(marker, directPublic.GetService(typeof(object), "x"));
+        Assert.Same(marker, ((AITool)directPublic).GetService<object>("x"));
+        Assert.Same(directPublic, directPublic.GetService(typeof(object), null));
+        Assert.Same(directPublic, ((AITool)directPublic).GetService<object>(null));
+        Assert.Null(directPublic.GetService(typeof(object), "wrong"));
+        Assert.Null(((AITool)directPublic).GetService<object>("wrong"));
+        Assert.Null(directPublic.GetService(typeof(AIFunction), "x"));
+        Assert.Null(((AITool)directPublic).GetService<AIFunction>("x"));
+        Assert.NotSame(direct, directPublic.GetService(typeof(AIFunction)));
+        Assert.NotSame(direct, ((AITool)directPublic).GetService<AIFunction>());
+
+        foreach (var registered in Tools(SearchOk()).Tools)
+        {
+            var registeredFunction = Assert.IsType<SafeWebAIFunction>(registered);
+            var forwarding = new ForwardingInnerServiceFunction(registeredFunction.Inner, marker);
+            AITool publicTool = new SafeWebAIFunction(forwarding);
+            Assert.Same(marker, publicTool.GetService(typeof(object), "x"));
+            Assert.Same(marker, ((AITool)publicTool).GetService<object>("x"));
+            Assert.Same(publicTool, publicTool.GetService(typeof(object), null));
+            Assert.Same(publicTool, ((AITool)publicTool).GetService<object>(null));
+            Assert.Null(publicTool.GetService<object>("wrong"));
+            Assert.Null(publicTool.GetService(typeof(AIFunction), "x"));
+            Assert.Null(((AITool)publicTool).GetService<AIFunction>("x"));
+            Assert.NotSame(forwarding.Inner, publicTool.GetService(typeof(AIFunction)));
+            Assert.NotSame(forwarding.Inner, ((AITool)publicTool).GetService<AIFunction>());
+        }
+    }
+
+    [Fact]
+    public void RealRegisteredTools_PublicKeyedAuxiliaryOverloads_ForwardAndContainForwardedInner()
+    {
+        foreach (var registered in Tools(SearchOk()).Tools)
+        {
+            var wrapper = Assert.IsType<SafeWebAIFunction>(registered);
+            var marker = new AuxiliaryService();
+            AITool publicTool = new SafeWebAIFunction(
+                new RegisteredToolServiceProvider(wrapper.Inner, marker));
+            Assert.Same(marker, publicTool.GetService(typeof(object), "x"));
+            Assert.Same(marker, ((AITool)publicTool).GetService<object>("x"));
+            Assert.Null(publicTool.GetService(typeof(object), "wrong"));
+            Assert.Null(((AITool)publicTool).GetService<object>("wrong"));
+            Assert.Same(publicTool, publicTool.GetService(typeof(object), null));
+            Assert.Same(publicTool, ((AITool)publicTool).GetService<object>(null));
+            Assert.Null(publicTool.GetService(typeof(AIFunction), "inner"));
+            Assert.Null(((AITool)publicTool).GetService<AIFunction>("inner"));
+            Assert.NotSame(wrapper.Inner, publicTool.GetService(typeof(AIFunction)));
+            Assert.NotSame(wrapper.Inner, ((AITool)publicTool).GetService<AIFunction>());
+        }
     }
 
     [Fact]
@@ -721,7 +807,7 @@ public sealed class SafeWebAIFunctionTests
         }
     }
 
-    private sealed class AuxiliaryService;
+    internal sealed class AuxiliaryService;
 
     private sealed class KeyedServiceFunction(object auxiliary, object keyed) : AIFunction
     {
@@ -735,12 +821,43 @@ public sealed class SafeWebAIFunctionTests
             Queries.Add((serviceType, serviceKey));
             if (serviceType == typeof(SafeWebAIFunction)) return serviceKey is null ? null : this;
             if (serviceType == typeof(AIFunction)) return this;
-            if (serviceType == typeof(object)) return null;
+            if (serviceType == typeof(object)) return serviceKey as string == "x" ? auxiliary : null;
             if (serviceType != typeof(AuxiliaryService)) return null;
             return serviceKey switch { "key" => keyed, "other" => auxiliary, _ => null };
         }
         protected override ValueTask<object?> InvokeCoreAsync(
             AIFunctionArguments arguments, CancellationToken cancellationToken) => new((object?)null);
+    }
+
+    private sealed class RegisteredToolServiceProvider(AIFunction inner, object marker) : AIFunction
+    {
+        public override string Name => inner.Name;
+        public override string Description => inner.Description;
+        public override object? GetService(Type serviceType, object? serviceKey = null)
+        {
+            if (serviceKey as string == "x") return marker;
+            if (serviceKey as string == "inner") return inner;
+            return serviceKey is null ? inner.GetService(serviceType) : null;
+        }
+        protected override ValueTask<object?> InvokeCoreAsync(
+            AIFunctionArguments arguments, CancellationToken cancellationToken) =>
+            inner.InvokeAsync(arguments, cancellationToken);
+    }
+
+    private sealed class ForwardingInnerServiceFunction(AIFunction inner, object marker) : AIFunction
+    {
+        internal AIFunction Inner => inner;
+        public override string Name => inner.Name;
+        public override string Description => inner.Description;
+        public override object? GetService(Type serviceType, object? serviceKey = null)
+        {
+            if (serviceType == typeof(object)) return serviceKey as string == "x" ? marker : null;
+            if (serviceKey is not null && serviceType.IsInstanceOfType(inner)) return inner;
+            return serviceKey is null ? inner.GetService(serviceType) : null;
+        }
+        protected override ValueTask<object?> InvokeCoreAsync(
+            AIFunctionArguments arguments, CancellationToken cancellationToken) =>
+            inner.InvokeAsync(arguments, cancellationToken);
     }
 
     private sealed class ObservingFunction : AIFunction

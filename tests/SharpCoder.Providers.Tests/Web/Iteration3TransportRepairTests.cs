@@ -53,21 +53,11 @@ public sealed class Iteration3TransportRepairTests
     [Fact]
     public async Task TimerDisposeAsync_OnSingleThreadContext_CompletesWithoutContinuationPump()
     {
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var context = new SingleThreadContext();
-        GatedDisposalTimeProvider? clock = null;
-        var thread = new Thread(() =>
-        {
-            SynchronizationContext.SetSynchronizationContext(context);
-            RunAsync(context, completion, provider => clock = provider);
-            context.Run();
-        })
-        { IsBackground = true, Name = "web-timer-disposal-context" };
-        thread.Start();
+        var fixture = new TimerDriverFixture();
         Exception? primaryFailure = null;
         try
         {
-            await completion.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            await fixture.Driver.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
         catch (Exception exception)
         {
@@ -75,50 +65,133 @@ public sealed class Iteration3TransportRepairTests
         }
         finally
         {
-            // Release FIRST so cleanup cannot itself block. Rescue any context-queued continuation,
-            // then unconditionally complete, join, and dispose without masking the primary result.
-            clock?.Timer?.ReleaseDispose();
-            if (!completion.Task.IsCompleted) context.RunOne(TimeSpan.FromSeconds(1));
-            context.Complete();
-            var joined = thread.Join(TimeSpan.FromSeconds(10));
-            context.Dispose();
+            await fixture.CleanupAsync();
             if (primaryFailure is not null)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryFailure).Throw();
-            Assert.True(joined, "The timer-disposal worker must be joined.");
+            Assert.True(fixture.ThreadJoined, "The timer-disposal pump must be joined.");
+            Assert.True(fixture.Timer!.DisposalFinished);
         }
     }
 
-    private static async void RunAsync(
-        SingleThreadContext context,
-        TaskCompletionSource<bool> completion,
-        Action<GatedDisposalTimeProvider> captureClock)
+    [Fact]
+    public async Task TimerDriver_SynchronousDisposeSubstitution_ReleasesAndJoinsBeforeDisposeEntered()
     {
-        GatedDisposalTimeProvider? clock = null;
+        var fixture = new TimerDriverFixture(useSynchronousDispose: true);
+        Exception? primaryFailure = null;
         try
         {
-            clock = new GatedDisposalTimeProvider();
-            captureClock(clock);
-            var client = Create(Options(FetchOk("{\"title\":\"T\"}"), timeProvider: clock));
-            var call = client.FetchAsync("https://page.example.test", context.CancellationToken);
-            var timer = clock.Timer ?? throw new InvalidOperationException("Production did not create its deadline timer.");
-            await timer.Registered.WaitAsync(context.CancellationToken);
-            await timer.DisposeEntered.Task.WaitAsync(context.CancellationToken);
-            Assert.False(call.IsCompleted);
-            timer.ReleaseDispose();
-            var result = await call.WaitAsync(context.CancellationToken);
-            Assert.True(result.IsSuccess);
-            Assert.Equal("T", result.GetRawData()!.GetRawTitle());
-            Assert.True(timer.DisposalFinished);
-            completion.TrySetResult(true);
+            await fixture.Driver.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
         catch (Exception exception)
         {
-            clock?.Timer?.ReleaseDispose();
-            completion.TrySetException(exception);
+            primaryFailure = exception;
         }
         finally
         {
-            context.Complete();
+            await fixture.CleanupAsync();
+            if (primaryFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryFailure).Throw();
+            Assert.True(fixture.ThreadJoined, "The timer-disposal pump must be joined.");
+            Assert.False(fixture.Timer!.DisposeEntered.Task.IsCompleted);
+        }
+    }
+
+    [Fact]
+    public async Task TimerDriver_NeverEnteredAsyncDispose_IsReleasedJoinedWithoutDisposingContextEarly()
+    {
+        var fixture = new TimerDriverFixture(neverEnterDispose: true);
+        Exception? primaryFailure = null;
+        try
+        {
+            await fixture.Driver.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        }
+        catch (Exception exception)
+        {
+            primaryFailure = exception;
+        }
+        finally
+        {
+            await fixture.CleanupAsync();
+            Assert.NotNull(primaryFailure); // the never-entered rendezvous must fail, not time out
+            Assert.False(fixture.Timer!.DisposeEntered.Task.IsCompleted);
+            Assert.True(fixture.ThreadJoined, "The asynchronous driver and its pump must both be joined.");
+            Assert.True(fixture.ContextDisposed);
+        }
+    }
+
+    private sealed class TimerDriverFixture
+    {
+        private readonly SingleThreadContext _context = new();
+        private readonly TaskCompletionSource<bool> _clockReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal GatedDisposalTimeProvider? Clock { get; private set; }
+        internal GatedDisposalTimer? Timer => Clock?.Timer;
+        internal Task Driver { get; }
+        internal Thread Thread { get; }
+        internal bool ThreadJoined { get; private set; }
+        internal bool ContextDisposed => _context.Disposed;
+
+        internal TimerDriverFixture(bool useSynchronousDispose = false, bool neverEnterDispose = false)
+        {
+            Thread = new Thread(() =>
+            {
+                SynchronizationContext.SetSynchronizationContext(_context);
+                var driver = RunAsync(useSynchronousDispose, neverEnterDispose);
+                _context.Run(driver);
+            })
+            { IsBackground = true, Name = "web-timer-disposal-context" };
+            Driver = _context.Driver;
+            Thread.Start();
+        }
+
+        private async Task RunAsync(bool useSynchronousDispose, bool neverEnterDispose)
+        {
+            Clock = new GatedDisposalTimeProvider(useSynchronousDispose, neverEnterDispose);
+            _clockReady.TrySetResult(true);
+            var client = Create(Options(FetchOk("{\"title\":\"T\"}"), timeProvider: Clock));
+            var call = client.FetchAsync("https://page.example.test", _context.CancellationToken);
+            var timer = Timer ?? throw new InvalidOperationException("Production did not create its deadline timer.");
+            await timer.Registered.WaitAsync(_context.CancellationToken);
+            if (neverEnterDispose)
+            {
+                // Stay at the old shape's pending rendezvous until cleanup cancellation. A join-only
+                // fixture would strand this driver and close its context while it was still live.
+                await timer.DisposeEntered.Task.WaitAsync(_context.CancellationToken);
+                throw new InvalidOperationException("Unreachable: cleanup must cancel the pending rendezvous.");
+            }
+            var enteredOrCompleted = await Task.WhenAny(timer.DisposeEntered.Task, call);
+            if (useSynchronousDispose)
+            {
+                Assert.Same(call, enteredOrCompleted);
+                Assert.False(timer.DisposeEntered.Task.IsCompleted);
+            }
+            else
+            {
+                Assert.Same(timer.DisposeEntered.Task, enteredOrCompleted);
+                Assert.False(call.IsCompleted);
+            }
+            timer.ReleaseDispose();
+            var result = await call.WaitAsync(_context.CancellationToken);
+            Assert.True(result.IsSuccess);
+            Assert.Equal("T", result.GetRawData()!.GetRawTitle());
+            Assert.True(timer.DisposalFinished || useSynchronousDispose);
+        }
+
+        internal async Task CleanupAsync()
+        {
+            // Release first: neither async disposal nor a synchronous-Dispose substitution may be
+            // required to enter before cleanup can make progress. Cancellation releases every wait.
+            Timer?.ReleaseDispose();
+            _context.Cancel();
+            if (!_clockReady.Task.IsCompleted)
+                await _clockReady.Task.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None);
+            var driverObserved = _context.PumpUntilComplete(Driver, TimeSpan.FromSeconds(2));
+            if (driverObserved)
+            {
+                try { await Driver; } catch { } // observe the original driver outcome
+                _context.CompleteAfter(Driver);
+                ThreadJoined = Thread.Join(TimeSpan.FromSeconds(10));
+            }
+            if (driverObserved && ThreadJoined) _context.Dispose();
         }
     }
 
@@ -159,29 +232,38 @@ public sealed class Iteration3TransportRepairTests
         }
     }
 
-    private sealed class GatedDisposalTimeProvider : ManualWebTimeProvider
+    private sealed class GatedDisposalTimeProvider(
+        bool useSynchronousDispose = false, bool neverEnterDispose = false) : ManualWebTimeProvider
     {
         internal GatedDisposalTimer? Timer { get; private set; }
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            Timer = new GatedDisposalTimer();
+            Timer = new GatedDisposalTimer(useSynchronousDispose, neverEnterDispose);
             Timer.SignalRegistered();
             return Timer;
         }
     }
 
-    private sealed class GatedDisposalTimer : ITimer
+    private sealed class GatedDisposalTimer(
+        bool useSynchronousDispose = false, bool neverEnterDispose = false) : ITimer
     {
         private readonly TaskCompletionSource<bool> _registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _neverDisposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<bool> DisposeEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool DisposalFinished { get; private set; }
         internal void SignalRegistered() => _registered.TrySetResult(true);
         internal Task Registered => _registered.Task;
         internal void ReleaseDispose() => _release.TrySetResult(true);
         public bool Change(TimeSpan dueTime, TimeSpan period) => true;
-        public void Dispose() { }
-        public ValueTask DisposeAsync() => new(WaitAsync());
+        public void Dispose()
+        {
+            DisposeEntered.TrySetResult(true);
+            if (useSynchronousDispose) _release.TrySetResult(true);
+        }
+        public ValueTask DisposeAsync() => neverEnterDispose
+            ? new ValueTask(_neverDisposed.Task)
+            : useSynchronousDispose ? ValueTask.CompletedTask : new ValueTask(WaitAsync());
         private async Task WaitAsync()
         {
             DisposeEntered.TrySetResult(true);
@@ -193,17 +275,44 @@ public sealed class Iteration3TransportRepairTests
     private sealed class SingleThreadContext : SynchronizationContext
     {
         private readonly BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = [];
-        internal CancellationToken CancellationToken => TestContext.Current.CancellationToken;
+        private readonly CancellationTokenSource _cancellation = new();
+        private readonly TaskCompletionSource<bool> _driver = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Driver => _driver.Task;
+        internal bool Disposed { get; private set; }
+        internal CancellationToken CancellationToken => _cancellation.Token;
+        internal void Cancel() => _cancellation.Cancel();
         public override void Post(SendOrPostCallback callback, object? state) => _queue.Add((callback, state));
-        internal void Run()
+        internal bool PumpUntilComplete(Task driver, TimeSpan budget)
         {
+            var deadline = DateTime.UtcNow + budget;
+            while (!driver.IsCompleted && DateTime.UtcNow < deadline)
+            {
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) break;
+                if (_queue.TryTake(out var work, remaining)) work.Callback(work.State);
+            }
+            return driver.IsCompleted;
+        }
+        internal void Run(Task driver)
+        {
+            _ = driver.ContinueWith(task =>
+            {
+                if (task.Exception is not null) _driver.TrySetException(task.Exception.GetBaseException());
+                else if (task.IsCanceled) _driver.TrySetCanceled();
+                else _driver.TrySetResult(true);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             foreach (var work in _queue.GetConsumingEnumerable()) work.Callback(work.State);
         }
-        internal void RunOne(TimeSpan budget)
+        internal void CompleteAfter(Task driver)
         {
-            if (_queue.TryTake(out var work, budget)) work.Callback(work.State);
+            _ = driver.ContinueWith(_ => _queue.CompleteAdding(), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
-        internal void Complete() => _queue.CompleteAdding();
-        internal void Dispose() => _queue.Dispose();
+        internal void Dispose()
+        {
+            _queue.Dispose();
+            _cancellation.Dispose();
+            Disposed = true;
+        }
     }
 }

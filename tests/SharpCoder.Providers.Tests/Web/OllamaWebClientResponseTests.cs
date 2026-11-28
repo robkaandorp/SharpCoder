@@ -218,23 +218,38 @@ public sealed class OllamaWebClientResponseTests
     [Fact]
     public async Task NonSuccessStatus_OversizedAndStalledBody_IsNeverReadOrBuffered()
     {
-        // A body that would block forever if read, and advertise an enormous length. If production
-        // touched it, the test would hang at the gate; instead it must classify immediately.
+        // A body that advertises an enormous length and stalls if read. The read-entry race makes
+        // an erroneous non-success read fail promptly; cleanup releases and joins that read.
         var stalled = new GatedWebStream();
         try
         {
             var content = new StreamContent(stalled);
             content.Headers.ContentLength = long.MaxValue / 2;
             var handler = RecordingWebHandler.With(HttpStatusCode.BadGateway, content);
-            var result = await Create(Options(handler)).FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
-            AssertFailure(result, WebToolErrorKind.HttpFailure);
-            AssertSafeMessage(result);
-            Assert.Equal(0, stalled.ReadCount);
-            await stalled.WaitForDisposalAsync("non-success stalled body");
+            var call = Create(Options(handler)).FetchAsync(
+                "https://page.example.test", TestContext.Current.CancellationToken);
+            try
+            {
+                var completed = await Task.WhenAny(call, stalled.ReadEntered)
+                    .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+                Assert.Same(call, completed); // a read-on-non-success mutant enters ReadEntered instead
+                var result = await call;
+                AssertFailure(result, WebToolErrorKind.HttpFailure);
+                AssertSafeMessage(result);
+                Assert.Equal(0, stalled.ReadCount);
+                await stalled.WaitForDisposalAsync("non-success stalled body");
+            }
+            finally
+            {
+                // Assertion failures must never strand the parked stream; always release AND join.
+                stalled.ReleaseAllPending();
+                try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+                catch { }
+            }
         }
         finally
         {
-            // Assertion failures must never strand the parked stream.
+            // Covers failures while constructing the content/handler before the call is acquired.
             stalled.ReleaseAllPending();
         }
     }

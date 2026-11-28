@@ -101,6 +101,9 @@ public sealed class OllamaWebClientProtocolTests
     [InlineData("https://web.example.test/prefix", "/prefix/api/web_search", "/prefix/api/web_fetch")]
     [InlineData("https://web.example.test/prefix/", "/prefix/api/web_search", "/prefix/api/web_fetch")]
     [InlineData("https://web.example.test/prefix///", "/prefix/api/web_search", "/prefix/api/web_fetch")]
+    [InlineData("https://example.invalid/scope///.", "/scope/api/web_search", "/scope/api/web_fetch")]
+    [InlineData("https://web.example.test/prefix ", "/prefix/api/web_search", "/prefix/api/web_fetch")]
+    [InlineData("https://web.example.test ", "/api/web_search", "/api/web_fetch")]
     [InlineData("https://web.example.test/a/b", "/a/b/api/web_search", "/a/b/api/web_fetch")]
     [InlineData("https://web.example.test:8443/p", "/p/api/web_search", "/p/api/web_fetch")]
     [InlineData("https://web.example.test/a%2Fb", "/a%2Fb/api/web_search", "/a%2Fb/api/web_fetch")]
@@ -124,15 +127,20 @@ public sealed class OllamaWebClientProtocolTests
         Assert.Equal(HttpMethod.Post, handler.Requests[1].Method);
         Assert.Equal(searchPath, handler.Requests[0].AbsolutePath);
         Assert.Equal(fetchPath, handler.Requests[1].AbsolutePath);
-        Assert.Equal("https", handler.Requests[0].Scheme);
-        Assert.Equal("web.example.test", handler.Requests[0].Host);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal("https", request.Scheme);
+            Assert.Equal(baseUri.Contains("example.invalid", StringComparison.Ordinal)
+                ? "example.invalid" : "web.example.test", request.DnsSafeHost);
+            Assert.Equal(baseUri.Contains(":8443/", StringComparison.Ordinal) ? 8443 : 443, request.Port);
+        });
     }
 
     [Theory]
-    [InlineData("https://[fe80::1%253]/a%2Fb@c", "https://[fe80::1%253]/a%2Fb@c/api/web_search", "https://[fe80::1%253]/a%2Fb@c/api/web_fetch")]
-    [InlineData("https://web.example.test/a%2Fb@c", "https://web.example.test/a%2Fb@c/api/web_search", "https://web.example.test/a%2Fb@c/api/web_fetch")]
-    public async Task BaseUri_OriginalDestinationProperties_ReachRealHandlerUnchanged(
-        string baseUri, string expectedSearch, string expectedFetch)
+    [InlineData("https://[fe80::1%253]:8443/a%2Fb%3Fc@d", "fe80::1%253", 8443, "/a%2Fb%3Fc@d/api/web_fetch")]
+    [InlineData("https://web.example.test:8443/a%2Fb%3Fc@d", "web.example.test", 8443, "/a%2Fb%3Fc@d/api/web_fetch")]
+    public async Task BaseUri_ScopePortAndEscapedDestination_ReachRealHandler(
+        string baseUri, string expectedHost, int expectedPort, string expectedFetchPath)
     {
         var handler = FetchOk();
         var client = Create(Options(handler, baseUri: baseUri));
@@ -140,9 +148,16 @@ public sealed class OllamaWebClientProtocolTests
         var result = await client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
         Assert.True(result.IsSuccess);
         Assert.Equal(2, handler.SendCount);
-        Assert.Equal(expectedSearch, handler.Requests[0].OriginalUri);
-        Assert.Equal(expectedFetch, handler.Requests[1].OriginalUri);
-        Assert.EndsWith("/a%2Fb@c/api/web_fetch", handler.Requests[1].Uri, StringComparison.Ordinal);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal(expectedHost, request.DnsSafeHost);
+            Assert.Equal(expectedPort, request.Port);
+            Assert.Contains("%2F", request.AbsolutePath, StringComparison.Ordinal);
+            Assert.Contains("%3F", request.AbsolutePath, StringComparison.Ordinal);
+            Assert.Contains("@d", request.AbsolutePath, StringComparison.Ordinal);
+        });
+        Assert.Equal(expectedFetchPath, handler.Requests[1].AbsolutePath);
+        Assert.EndsWith(expectedFetchPath, handler.Requests[1].Uri, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -153,7 +168,11 @@ public sealed class OllamaWebClientProtocolTests
         var result = await Create(Options(handler, baseUri: destination))
             .FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
         Assert.True(result.IsSuccess);
-        Assert.Equal(destination + "api/web_fetch", Assert.Single(handler.Requests).OriginalUri);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(destination + "api/web_fetch", request.OriginalUri);
+        Assert.Equal("fe80::1%253", request.DnsSafeHost);
+        Assert.Equal(443, request.Port);
+        Assert.Equal("/prefix/api/web_fetch", request.AbsolutePath);
     }
 
     [Theory]

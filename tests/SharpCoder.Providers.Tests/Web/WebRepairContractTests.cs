@@ -248,18 +248,27 @@ public sealed class WebRepairContractTests
         var handler = new GatedWebHandler();
         var client = Create(Options(handler, timeProvider: clock));
         var call = client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
-        await handler.WaitForEntryAsync("timer callback containment");
-        var timer = await clock.WaitForTimerAsync();
-        // Register the throwing callback on the timer's CTS while it is still owned by production.
-        var state = Assert.IsType<CancellationTokenSource>(timer.State);
-        state.Token.Register(() => throw new InvalidOperationException(SecretSentinel));
+        try
+        {
+            await handler.WaitForEntryAsync("timer callback containment");
+            var timer = await clock.WaitForTimerAsync();
+            // Register the throwing callback on the timer's CTS while it is still owned by production.
+            var state = Assert.IsType<CancellationTokenSource>(timer.State);
+            state.Token.Register(() => throw new InvalidOperationException(SecretSentinel));
 
-        timer.Fire(); // Callback must not throw AggregateException back into the host.
-        Assert.True(timer.Fired);
-        handler.ReleaseWithFallback(); // release after firing, then join the parked send
-        var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        AssertFailure(result, WebToolErrorKind.Timeout);
-        Assert.True(timer.Disposed);
+            timer.Fire(); // Callback must not throw AggregateException back into the host.
+            Assert.True(timer.Fired);
+            handler.ReleaseWithFallback(); // release after firing, then join the parked send
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            AssertFailure(result, WebToolErrorKind.Timeout);
+            Assert.True(timer.Disposed);
+        }
+        finally
+        {
+            handler.ReleaseWithFallback();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
+        }
     }
 
     [Theory]
@@ -306,6 +315,8 @@ public sealed class WebRepairContractTests
         finally
         {
             handler.ReleaseWithFallback();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
         }
     }
 
@@ -333,6 +344,8 @@ public sealed class WebRepairContractTests
         finally
         {
             handler.ReleaseWithFallback();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
         }
     }
 
@@ -359,6 +372,8 @@ public sealed class WebRepairContractTests
         finally
         {
             body.ReleaseEof();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
         }
     }
 
@@ -388,6 +403,8 @@ public sealed class WebRepairContractTests
         finally
         {
             handler.ReleaseWithFallback();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
         }
     }
 }

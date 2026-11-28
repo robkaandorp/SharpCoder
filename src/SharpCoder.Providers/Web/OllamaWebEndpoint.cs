@@ -47,9 +47,12 @@ internal static class OllamaWebEndpoint
         var prefix = baseUri.GetComponents(UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
         if (prefix.Length != 0) prefix += "/";
 
-        // Append to the FULL validated destination. Rebuilding authority through GetLeftPart drops
-        // an IPv6 scope identifier; OriginalString retains it as well as escaped path delimiters.
-        var root = original.TrimEnd('/') + "/";
+        // Parsed authority accessors discard an IPv6 scope, so retain the validated authority from
+        // OriginalString. Trimming only a delimiter-free authority excludes trailing whitespace that
+        // System.Uri ignored; with a path, the normalized ESCAPED path excludes it instead.
+        var authorityEnd = original.IndexOfAny(['/', '?', '#'], "https://".Length);
+        var authority = authorityEnd < 0 ? original.TrimEnd() : original[..authorityEnd];
+        var root = authority + "/" + prefix;
         return (new Uri(root + SearchPath, UriKind.Absolute), new Uri(root + FetchPath, UriKind.Absolute));
     }
 }

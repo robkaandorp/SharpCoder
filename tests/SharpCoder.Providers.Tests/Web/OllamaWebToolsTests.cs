@@ -429,11 +429,10 @@ public sealed class OllamaWebToolsTests
         }
         finally
         {
-            observation.Release();
-            await observation.Invocation; // always join; an earlier assertion remains the primary fault
+            await observation.ReleaseAndJoinAsync(); // release and observe; preserve the primary fault
         }
         // The final null is a deliberate late-failure control: prior partial output must be discarded.
-        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation).GetString());
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation!).GetString());
         Assert.Equal(new[] { "T", "C", "L1", "L2", "L3" }, observation.Seen);
     }
 
@@ -445,6 +444,7 @@ public sealed class OllamaWebToolsTests
         var seen = new List<string>();
         var finalTransform = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var finalEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observation = new RetentionObservation(references, seen, () => finalTransform.TrySetResult(null));
         var tools = Tools(FetchOk(body), (value, _) =>
         {
             seen.Add(value);
@@ -458,21 +458,38 @@ public sealed class OllamaWebToolsTests
             return Task.FromResult<string?>(transformed);
         }, displayBytes: OllamaWebTools.MinimumDisplayBytes);
         var tool = Assert.IsType<SafeWebAIFunction>(tools.Tools.Single(t => t.Name == "web_fetch"));
-        var invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
+        observation.Invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
         {
             ["url"] = "https://page.example.test",
         }), TestContext.Current.CancellationToken).AsTask();
-        await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        Assert.Equal(4, references.Count); // title, content, L1, and L2 precede the parked L3
-        return new RetentionObservation(invocation, references.ToArray(), seen,
-            () => finalTransform.TrySetResult(null));
+        try
+        {
+            await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(4, references.Count); // title, content, L1, and L2 precede the parked L3
+            return observation;
+        }
+        catch
+        {
+            await observation.ReleaseAndJoinAsync();
+            throw;
+        }
     }
 
-    private sealed record RetentionObservation(
-        Task<object?> Invocation,
-        WeakReference[] References,
-        List<string> Seen,
-        Action Release);
+    private sealed class RetentionObservation(
+        List<WeakReference> references, List<string> seen, Action release)
+    {
+        internal Task<object?>? Invocation { get; set; }
+        internal WeakReference[] References => references.ToArray();
+        internal List<string> Seen => seen;
+        internal void Release() => release();
+        internal async Task ReleaseAndJoinAsync()
+        {
+            release();
+            if (Invocation is null) return;
+            try { await Invocation.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
+        }
+    }
 
     [Fact]
     public async Task RegisteredAdapter_TwentyLargeResults_ReclaimUnusableFieldsAndStillTransformEveryField()
@@ -525,10 +542,9 @@ public sealed class OllamaWebToolsTests
         }
         finally
         {
-            observation.Release();
-            await observation.Invocation;
+            await observation.ReleaseAndJoinAsync();
         }
-        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation).GetString());
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation!).GetString());
         Assert.Equal(new[] { "T1", "U1", "C1", "T2", "U2", "C2" }, observation.Seen);
     }
 
@@ -545,6 +561,7 @@ public sealed class OllamaWebToolsTests
         var seen = new List<string>();
         var finalTransform = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var finalEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observation = new RetentionObservation(references, seen, () => finalTransform.TrySetResult(null));
         var tools = Tools(SearchOk("[" + rows + "]"), (value, _) =>
         {
             seen.Add(value);
@@ -558,15 +575,22 @@ public sealed class OllamaWebToolsTests
             return Task.FromResult<string?>(transformed);
         }, displayBytes: OllamaWebTools.MinimumDisplayBytes);
         var tool = Assert.IsType<SafeWebAIFunction>(tools.Tools.Single(t => t.Name == "web_search"));
-        var invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
+        observation.Invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
         {
             ["query"] = "q",
             ["max_results"] = 2,
         }), TestContext.Current.CancellationToken).AsTask();
-        await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        Assert.Equal(5, references.Count); // complete first row and the next title/URL are transient
-        return new RetentionObservation(invocation, references.ToArray(), seen,
-            () => finalTransform.TrySetResult(null));
+        try
+        {
+            await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(5, references.Count); // complete first row and the next title/URL are transient
+            return observation;
+        }
+        catch
+        {
+            await observation.ReleaseAndJoinAsync();
+            throw;
+        }
     }
 
     [Fact]

@@ -68,9 +68,9 @@ internal sealed class SafeWebAIFunction : AIFunction
     {
         ArgumentNullException.ThrowIfNull(serviceType);
         if (serviceKey is null && serviceType.IsInstanceOfType(this)) return this;
-        if (serviceKey is not null && serviceType.IsInstanceOfType(this)) return null;
+        // Consult the inner provider for keyed auxiliary services too; containment applies to its
+        // result, never to the requested type, so a broad marker query cannot be rejected early.
         var service = _inner.GetService(serviceType, serviceKey);
-        // Never expose the wrapped invocation pipeline through a broader AIFunction service query.
         return service is AIFunction ? null : service;
     }
 
@@ -131,7 +131,13 @@ internal sealed class SafeWebAIFunction : AIFunction
         // optional limit that the real delegate would otherwise bind and apply to Validation text.
         var invalid = new Dictionary<string, object?>(arguments, StringComparer.Ordinal);
         if (!requiredValid || !integerValid) invalid[_requiredTextParameter] = string.Empty;
-        if (!integerValid) invalid.Remove(_optionalIntegerParameter!);
+        if (!integerValid)
+            invalid.Remove(_optionalIntegerParameter!);
+        else if (_optionalIntegerParameter is not null &&
+                 arguments.TryGetValue(_optionalIntegerParameter, out integer))
+            // Factory lookup is ordinal even when the caller's dictionary is case-insensitive.
+            // Re-emit a valid optional value under its canonical name on this sanitized path only.
+            invalid[_optionalIntegerParameter] = integer;
         invocationArguments = new AIFunctionArguments(invalid);
         return false;
     }

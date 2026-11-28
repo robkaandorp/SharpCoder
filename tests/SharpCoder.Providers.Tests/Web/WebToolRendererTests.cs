@@ -350,6 +350,21 @@ public sealed class WebToolRendererTests
     }
 
     [Fact]
+    public void LineRenderer_FirstOversizedLine_DoesNotAllocateLineOrPrefixedCopy()
+    {
+        var value = new string('T', 1_000_000);
+        var renderer = WebToolRenderer.CreateFetch(34, 100);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        renderer.AddField("Title: ", value);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 1024, $"First oversized line allocated {allocated} bytes.");
+        Assert.Equal("TRUNCATED", renderer.Complete());
+        Assert.Equal(0, renderer.RetainedLineCount);
+        Assert.Equal(0, renderer.RetainedUtf8Bytes);
+        Assert.Equal(1, renderer.SourceLineCount);
+    }
+
+    [Fact]
     public async Task RegisteredFetch_MatchesIndependentCompleteLinePrefixOracle()
     {
         var cases = 0;

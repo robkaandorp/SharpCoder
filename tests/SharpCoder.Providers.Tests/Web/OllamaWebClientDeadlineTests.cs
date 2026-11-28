@@ -120,24 +120,34 @@ public sealed class OllamaWebClientDeadlineTests
         var client = Create(options);
         var call = Task.Run(() => client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken));
 
-        // The accessor-entry signal is the deterministic rendezvous for the still-gated credential
-        // window. The handler cannot be entered while this gate is held, so waiting for it here
-        // would be a deadlock, not a negative-wait proof.
-        await accessorEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        Assert.Empty(clock.RegisteredTimers);
-        Assert.Equal(0, handler.SendCount);
-        Assert.False(handler.Entered.IsCompleted);
-        clock.SetCheckpoint();
+        try
+        {
+            // The accessor-entry signal is the deterministic rendezvous for the still-gated credential
+            // window. The handler cannot be entered while this gate is held, so waiting for it here
+            // would be a deadlock, not a negative-wait proof.
+            await accessorEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Empty(clock.RegisteredTimers);
+            Assert.Equal(0, handler.SendCount);
+            Assert.False(handler.Entered.IsCompleted);
+            clock.SetCheckpoint();
 
-        gate.TrySetResult(Credential);
-        var timer = await clock.WaitForTimerAsync();
-        Assert.True(timer.CheckpointReached, "Deadline registration must happen after credential resolution.");
-        await handler.WaitForEntryAsync("post-credential send");
-        Assert.Equal(StandardDeadline, timer.DueTime);
-        handler.CompleteWithJson("{}");
-        var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        Assert.True(result.IsSuccess);
-        Assert.True(timer.Disposed);
+            gate.TrySetResult(Credential);
+            var timer = await clock.WaitForTimerAsync();
+            Assert.True(timer.CheckpointReached, "Deadline registration must happen after credential resolution.");
+            await handler.WaitForEntryAsync("post-credential send");
+            Assert.Equal(StandardDeadline, timer.DueTime);
+            handler.CompleteWithJson("{}");
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.True(result.IsSuccess);
+            Assert.True(timer.Disposed);
+        }
+        finally
+        {
+            gate.TrySetResult(Credential);
+            handler.ReleaseWithFallback();
+            try { await call.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None); }
+            catch { }
+        }
     }
 
     [Fact]
