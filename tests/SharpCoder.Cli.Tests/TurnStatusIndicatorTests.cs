@@ -1,0 +1,276 @@
+using System.Runtime.CompilerServices;
+using SharpCoder;
+using Spectre.Console.Testing;
+
+namespace SharpCoder.Cli.Tests;
+
+public class TurnStatusIndicatorTests
+{
+    private static readonly DateTimeOffset Start = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+
+    /// <summary>Mutable clock shared by a test and its async stream (which cannot take ref args).</summary>
+    private sealed class FakeClock
+    {
+        public DateTimeOffset Now { get; set; } = Start;
+    }
+
+    [Fact]
+    public void Compacting_UsesInjectedConsoleAndShowsCompletionDetails()
+    {
+        var console = TestConsoleFactory.Create();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            ForceCompactionNoticesToRenderConsole = true,
+        };
+
+        ui.Compacting();
+        ui.Compacted(new CompactionResult(10_000, 4_000, 12, 3));
+
+        Assert.Contains("↻ compacting context…", console.Output);
+        Assert.Contains("compacted 12 → 3 messages", console.Output);
+        Assert.Contains("10,000 → 4,000 tokens", console.Output);
+        Assert.Contains("-60%", console.Output);
+    }
+
+    [Fact]
+    public async Task LongBufferedStream_RecordsProgressWithoutWaitingForRenderedBlocks()
+    {
+        var console = TestConsoleFactory.Create();
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Full,
+            RenderConsole = console,
+            EnableGenerationStatus = true,
+            StatusClock = () => clock.Now,
+            StatusRefreshInterval = TimeSpan.FromSeconds(1),
+        };
+
+        await ui.RenderStreamAsync(
+            LongBufferedScript(clock, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+
+        // Full markdown mode buffers the prose until the end, but generation progress must
+        // still reflect all received deltas, even though no complete markdown block exists yet.
+        Assert.Contains("… generating 600 chars · 0s", console.Output);
+        Assert.Contains("… generating 1,200 chars · 0s", console.Output);
+        Assert.Contains("… generating 1,800 chars · 1s", console.Output);
+        Assert.Contains("… generating 2,400 chars · 1s", console.Output);
+        Assert.Equal(1, CountOccurrences(console.Output, "long response"));
+    }
+
+    [Fact]
+    public async Task LongLine_PartialMarkdownIsNotRenderedBeforeFinalFlush()
+    {
+        var console = TestConsoleFactory.Create();
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Full,
+            RenderConsole = console,
+            EnableGenerationStatus = true,
+            StatusClock = () => clock.Now,
+        };
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var render = ui.RenderStreamAsync(
+            WaitForGateThenLongLine(gate, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("generating", console.Output);
+        Assert.DoesNotContain("long response", console.Output);
+        gate.SetResult();
+        await render;
+        Assert.Equal(1, CountOccurrences(console.Output, "long response"));
+    }
+
+    [Fact]
+    public async Task CompactionTakesPriorityOverGenerationAndShowsCompletionNotice()
+    {
+        var console = TestConsoleFactory.Create();
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Full,
+            RenderConsole = console,
+            EnableGenerationStatus = true,
+            StatusClock = () => clock.Now,
+            StatusRefreshInterval = TimeSpan.FromSeconds(1),
+        };
+
+        await ui.RenderStreamAsync(
+            CompactionScript(ui, clock, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+
+        var output = console.Output;
+        Assert.Contains("… generating 10 chars · 0s", output);
+        Assert.Contains("↻ compacting context…", output);
+        Assert.Contains("compacted 8 → 2 messages", output);
+
+        var compacting = output.IndexOf("↻ compacting context…", StringComparison.Ordinal);
+        var completed = output.IndexOf("compacted 8 → 2 messages", StringComparison.Ordinal);
+        Assert.True(compacting >= 0 && completed > compacting,
+            "completion notice must follow the compaction start notice");
+    }
+
+    [Fact]
+    public async Task RawMode_KeepsGenerationAndCompactionStatusOutOfRecordedOutput()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = false;
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Raw,
+            RenderConsole = console,
+            EnableGenerationStatus = true,
+            StatusClock = () => clock.Now,
+        };
+
+        ui.Compacting();
+        ui.Compacted(new CompactionResult(100, 50, 4, 2));
+        // Diagnostics go to stderr in production raw mode; only the model text reaches stdout.
+        await ui.RenderStreamAsync(
+            TextScript("plain model text", TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("plain model text", console.Output);
+        Assert.DoesNotContain("generating", console.Output);
+        Assert.Equal("plain model text\n", console.Output);
+    }
+
+    [Fact]
+    public void InteractiveCompaction_PaintsAndClearsOneTransientLine()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.BeginCompaction();
+        clock.Now += TimeSpan.FromSeconds(2);
+        status.Tick();
+        status.EndCompaction();
+
+        var output = console.Output;
+        // TestConsole renders each \r as a line break, so assert the painted/cleared content
+        // rather than the literal carriage-return framing.
+        Assert.Contains("↻ compacting context… 0s", output);
+        Assert.Contains("↻ compacting context… 2s", output);
+        Assert.Contains(new string(' ', 24), output);
+    }
+
+    [Fact]
+    public async Task Cancellation_ClearsTransientStatusAndPropagates()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            EnableGenerationStatus = true,
+            StatusClock = () => clock.Now,
+        };
+        using var cts = new CancellationTokenSource();
+        var pending = new TaskCompletionSource<StreamingUpdate>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // This test deliberately uses its own token source to cancel an in-flight stream.
+#pragma warning disable xUnit1051
+        var render = ui.RenderStreamAsync(WaitForCancel(pending, cts.Token), cts.Token);
+#pragma warning restore xUnit1051
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => render);
+
+        // The pre-token spinner is stopped and its single transient line erased on cancellation.
+        Assert.Contains(new string(' ', 40), console.Output);
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> LongBufferedScript(
+        FakeClock clock,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await Task.Yield();
+        var text = "long response " + new string('x', 2_386);
+        // A markdown block with no trailing newline stays buffered in Full mode. Advance the
+        // injectable clock halfway through to exercise the elapsed-time refresh boundary.
+        var chunkIndex = 0;
+        foreach (var chunk in Chunk(text, 600))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (chunkIndex++ == 2)
+                clock.Now += TimeSpan.FromSeconds(1);
+            yield return StreamingUpdate.TextDelta(chunk);
+        }
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> WaitForGateThenLongLine(
+        TaskCompletionSource gate,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        yield return StreamingUpdate.TextDelta(new string('x', 600));
+        await gate.Task.WaitAsync(ct);
+        yield return StreamingUpdate.TextDelta(" long response " + new string('y', 600));
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "done" });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> CompactionScript(
+        ConsoleUi ui,
+        FakeClock clock,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await Task.Yield();
+        ct.ThrowIfCancellationRequested();
+        yield return StreamingUpdate.TextDelta("0123456789");
+        ui.Compacting();
+        clock.Now += TimeSpan.FromSeconds(3);
+        // A callback-driven text update from the stream proves a long compaction can refresh
+        // without waiting for its completion callback.
+        yield return StreamingUpdate.TextDelta("x"); // triggers a render-loop Tick while compacting
+        ui.Compacted(new CompactionResult(8_000, 2_000, 8, 2));
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "done" });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> TextScript(
+        string text,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await Task.Yield();
+        ct.ThrowIfCancellationRequested();
+        yield return StreamingUpdate.TextDelta(text);
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> WaitForCancel(
+        TaskCompletionSource<StreamingUpdate> pending,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await pending.Task.WaitAsync(ct);
+        yield return StreamingUpdate.TextDelta("unreachable");
+    }
+
+    private static int CountOccurrences(string haystack, string needle)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
+    }
+
+    private static IEnumerable<string> Chunk(string text, int size)
+    {
+        for (var i = 0; i < text.Length; i += size)
+            yield return text.Substring(i, Math.Min(size, text.Length - i));
+    }
+}

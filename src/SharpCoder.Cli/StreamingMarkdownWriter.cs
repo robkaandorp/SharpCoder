@@ -14,6 +14,7 @@ internal sealed class StreamingMarkdownWriter
 {
     private readonly IAnsiConsole _console;
     private readonly MarkdownMode _mode;
+    private readonly Action? _beforeOutput;
 
     /// <summary>Text received so far that has not yet been classified into complete lines.</summary>
     private readonly StringBuilder _pending = new();
@@ -24,9 +25,10 @@ internal sealed class StreamingMarkdownWriter
     private bool _wroteAnything;
     private bool _expectingToolResult;
 
-    public StreamingMarkdownWriter(IAnsiConsole console, MarkdownMode mode)
+    public StreamingMarkdownWriter(IAnsiConsole console, MarkdownMode mode, Action? beforeOutput = null)
     {
         _console = console;
+        _beforeOutput = beforeOutput;
         _mode = mode == MarkdownMode.Auto
             ? (console.Profile.Capabilities.Interactive ? MarkdownMode.Live : MarkdownMode.Raw)
             : mode;
@@ -155,6 +157,7 @@ internal sealed class StreamingMarkdownWriter
             var renderable = MarkdownRenderer.RenderBlock(block, 0);
             if (renderable is null)
                 continue;
+            _beforeOutput?.Invoke();
             Gap();
             _console.Write(renderable);
             _console.WriteLine();
@@ -167,6 +170,7 @@ internal sealed class StreamingMarkdownWriter
         var text = line.TrimEnd('\r', '\n').Trim();
         if (text.Length == 0)
             return;
+        _beforeOutput?.Invoke();
         Gap();
         if (text.Length >= 2 && text[0] == '`' && text[^1] == '`')
             _console.MarkupLine($"[grey]  {Markup.Escape(text[1..^1])}[/]");

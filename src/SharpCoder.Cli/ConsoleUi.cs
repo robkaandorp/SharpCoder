@@ -58,6 +58,51 @@ public sealed class ConsoleUi
     /// </summary>
     public IAnsiConsole RenderConsole { get; init; } = AnsiConsole.Console;
 
+    /// <summary>Consumed by the injected-console spinner and status channel shared by one turn.</summary>
+    private readonly object _turnOutputGate = new();
+    private CancellationTokenSource? _spinnerCts;
+    private Task? _spinnerTask;
+    private bool _spinnerStopped;
+
+    /// <summary>Deterministic clock for status refreshes. Production uses UTC wall-clock time.</summary>
+    internal Func<DateTimeOffset>? StatusClock { get; init; }
+
+    /// <summary>Minimum time between status repaints. Production defaults to one second.</summary>
+    internal TimeSpan? StatusRefreshInterval { get; init; }
+
+    /// <summary>
+    /// Records deterministic progress lines in a non-interactive/recording console. This test seam
+    /// is disabled in production so redirected and raw stdout stay plain model text.
+    /// </summary>
+    internal bool EnableGenerationStatus { get; init; }
+
+    /// <summary>
+    /// Lets compaction notices use the injected console even in raw mode. Production raw mode
+    /// writes them to stderr instead; this seam is only for the recorded-console regression test.
+    /// </summary>
+    internal bool ForceCompactionNoticesToRenderConsole { get; init; }
+
+    /// <summary>
+    /// Overrides terminal detection for deterministic tests of transient cursor painting.
+    /// </summary>
+    internal bool? StatusInteractiveOverride { get; init; }
+
+    private TurnStatusIndicator? _status;
+
+    /// <summary>The status channel shared by compaction callbacks and the streaming render loop.</summary>
+    private TurnStatusIndicator Status => _status ??= new TurnStatusIndicator(
+        RenderConsole,
+        StatusClock,
+        StatusRefreshInterval,
+        _turnOutputGate)
+    {
+        EnableGenerationStatus = EnableGenerationStatus,
+        InteractiveOverride = StatusInteractiveOverride,
+        TransientAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
+        RecordedStatusAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
+        WriteStartNotice = WriteCompactionStartNotice,
+    };
+
     /// <summary>Prints the application banner.</summary>
     public void ShowBanner(string version)
     {
@@ -153,26 +198,77 @@ public sealed class ConsoleUi
     }
 
     /// <summary>Dim note shown when context compaction starts.</summary>
-    public void Compacting() => AnsiConsole.MarkupLine("[dim]↻ compacting context…[/]");
+    public void Compacting()
+    {
+        // A compaction callback can fire while RenderStreamAsync is awaiting its next update.
+        // Stop the pre-token spinner before painting compaction status.
+        StopSpinner();
+        lock (_turnOutputGate)
+            Status.BeginCompaction();
+    }
 
     /// <summary>Dim note shown when compaction finishes.</summary>
-    public void Compacted(CompactionResult result) =>
-        AnsiConsole.MarkupLine($"[dim]↻ compacted {result.MessagesBefore} → {result.MessagesAfter} messages " +
-            $"({result.TokensBefore:n0} → {result.TokensAfter:n0} tokens, -{result.ReductionPercent}%)[/]");
+    public void Compacted(CompactionResult result)
+    {
+        lock (_turnOutputGate)
+            Status.EndCompaction();
+        WriteStatusNotice(
+            $"↻ compacted {result.MessagesBefore} → {result.MessagesAfter} messages " +
+            $"({result.TokensBefore:n0} → {result.TokensAfter:n0} tokens, -{result.ReductionPercent}%)");
+    }
+
+    private MarkdownMode EffectiveMarkdownMode(IAnsiConsole console) =>
+        MarkdownMode == MarkdownMode.Auto
+            ? (console.Profile.Capabilities.Interactive ? MarkdownMode.Live : MarkdownMode.Raw)
+            : MarkdownMode;
+
+    private void WriteCompactionStartNotice()
+    {
+        if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
+            !ForceCompactionNoticesToRenderConsole)
+            Console.Error.WriteLine("↻ compacting context…");
+        else
+            RenderConsole.MarkupLine("[dim]↻ compacting context…[/]");
+    }
+
+    private void WriteStatusNotice(string text)
+    {
+        lock (_turnOutputGate)
+        {
+            if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
+                !ForceCompactionNoticesToRenderConsole)
+                Console.Error.WriteLine(text);
+            else
+                RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
+        }
+    }
 
     /// <summary>
-    /// Consumes a streaming execution, rendering deltas as they arrive. A spinner is shown until the
-    /// first text chunk lands. Returns the final result, or <c>null</c> if the stream ended without one.
+    /// Consumes a streaming execution, rendering deltas as they arrive. A transient spinner or
+    /// generation/compaction status is cleared before widgets and final markdown. Returns the
+    /// final result, or <c>null</c> if the stream ended without one.
     /// </summary>
     public async Task<AgentResult?> RenderStreamAsync(IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
     {
-        using var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var spinner = Task.Run(() => Spin(spinnerCts.Token), CancellationToken.None);
-
         var receivedText = false;
-        var writer = new StreamingMarkdownWriter(RenderConsole, MarkdownMode);
+        var status = Status;
+        var writer = new StreamingMarkdownWriter(
+            RenderConsole,
+            MarkdownMode,
+            () => PauseStatus(status));
         var toolRenderer = new StructuredToolCallRenderer(
             RenderConsole, ToolDisplay, writer.EffectiveMode == MarkdownMode.Raw);
+        using var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_turnOutputGate)
+        {
+            _spinnerStopped = false;
+            _spinnerCts = spinnerCts;
+            _spinnerTask = Task.Run(
+                () => Spin(spinnerCts.Token, RenderConsole, status),
+                CancellationToken.None);
+        }
+        var rawMode = writer.EffectiveMode == MarkdownMode.Raw;
+        var showProgress = !rawMode;
         var structuredSeen = false;
         var expectingLegacyResultLine = false;
         AgentResult? result = null;
@@ -183,27 +279,44 @@ public sealed class ConsoleUi
                 switch (update.Kind)
                 {
                     case StreamingUpdateKind.TextDelta when update.Text is { Length: > 0 } text:
+                        // Count every generated delta, including legacy narration that is dropped
+                        // below. This is a generation counter, not a rendered-character counter.
+                        if (showProgress)
+                            status.NoteText(text.Length);
                         // Once structured tool updates are in play, drop the legacy markdown
                         // narration for those calls so they are not rendered twice. Other hosts
                         // still receive the original text deltas unchanged.
                         if (structuredSeen && IsLegacyToolCallLine(text))
                         {
                             expectingLegacyResultLine = true;
+                            status.Tick();
                             break;
                         }
                         if (structuredSeen && expectingLegacyResultLine && IsLegacyToolResultLine(text))
                         {
                             expectingLegacyResultLine = false;
+                            status.Tick();
                             break;
                         }
                         expectingLegacyResultLine = false;
-                        StopSpinner(spinnerCts, spinner);
+                        status.Tick();
+                        var recreateAfterSpinnerClear = status.IsTransient && !_spinnerStopped;
+                        StopSpinner();
                         receivedText = true;
+                        // A buffering markdown writer may emit no widget for this delta; recreate
+                        // the transient status after the spinner's clear sequence.
                         writer.Append(text);
+                        if (recreateAfterSpinnerClear)
+                            status.NoteText(0);
+                        status.Tick();
                         break;
                     case StreamingUpdateKind.ToolCallStarted when update.ToolCall is { } started:
                         structuredSeen = true;
-                        StopSpinner(spinnerCts, spinner);
+                        status.Tick();
+                        StopSpinner();
+                        // Clear transient status before any structured widget so its line never
+                        // overlaps the tool renderer. Subsequent text recreates the counter.
+                        PauseStatus(status);
                         // The markdown writer buffers prose until a complete block. Flush it here so
                         // the tool line appears after the reasoning that preceded the call, not before.
                         writer.FlushPending();
@@ -211,28 +324,32 @@ public sealed class ConsoleUi
                         break;
                     case StreamingUpdateKind.ToolCallCompleted when update.ToolCall is { } finished:
                         structuredSeen = true;
+                        status.Tick();
+                        PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Finished(finished);
                         break;
                     case StreamingUpdateKind.RoundProgress when update.Progress is { } progress:
                         structuredSeen = true;
+                        status.Tick();
+                        PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Progress(progress);
                         break;
                     case StreamingUpdateKind.Completed:
                         result = update.Result;
+                        status.Tick();
                         break;
                 }
             }
         }
         finally
         {
-            StopSpinner(spinnerCts, spinner);
+            StopSpinner();
+            PauseStatus(status);
             writer.Flush();
-            if (receivedText && writer.EffectiveMode == MarkdownMode.Raw)
-                Console.WriteLine();
-            else if (!receivedText)
-                ClearSpinnerLine();
+            if (receivedText && rawMode)
+                RenderConsole.WriteLine();
         }
 
         return result;
@@ -320,20 +437,16 @@ public sealed class ConsoleUi
     /// <summary>Clears the terminal.</summary>
     public void Clear() => AnsiConsole.Clear();
 
-    private static void ClearSpinnerLine()
+    private static void ClearSpinnerLine(IAnsiConsole console)
     {
-        if (Console.IsOutputRedirected)
-            return;
         // Overwrite whatever the spinner drew with spaces, then return to column 0.
-        Console.Write('\r');
-        Console.Write(new string(' ', 40));
-        Console.Write('\r');
+        console.Write("\r" + new string(' ', 40) + "\r");
     }
 
-    private static async Task Spin(CancellationToken ct)
+    private async Task Spin(CancellationToken ct, IAnsiConsole console, TurnStatusIndicator status)
     {
         // No animation when output is redirected — raw frames would just be log noise.
-        if (Console.IsOutputRedirected)
+        if (!status.IsInteractive)
             return;
         var i = 0;
         try
@@ -341,7 +454,12 @@ public sealed class ConsoleUi
             while (!ct.IsCancellationRequested)
             {
                 var frame = SpinnerFrames[i++ % SpinnerFrames.Length];
-                Console.Write($"\r{frame} thinking…");
+                lock (_turnOutputGate)
+                {
+                    if (ct.IsCancellationRequested)
+                        break;
+                    console.Write($"\r{frame} thinking…");
+                }
                 await Task.Delay(80, ct).ConfigureAwait(false);
             }
         }
@@ -351,14 +469,45 @@ public sealed class ConsoleUi
         }
     }
 
-    private static void StopSpinner(CancellationTokenSource cts, Task spinner)
+    private void PauseStatus(TurnStatusIndicator status)
     {
-        // Idempotent: the spinner line is cleared exactly once — either when the first
-        // delta arrives, or here in the finally block for spinner-only (no text) runs.
-        if (cts.IsCancellationRequested)
+        lock (_turnOutputGate)
+            status.Pause();
+    }
+
+    private void StopSpinner()
+    {
+        if (_spinnerCts is null)
             return;
-        cts.Cancel();
-        try { spinner.Wait(TimeSpan.FromSeconds(1)); } catch (AggregateException) { /* spinner faults are cosmetic */ }
-        ClearSpinnerLine();
+
+        IAnsiConsole console;
+        lock (_turnOutputGate)
+        {
+            // Idempotent: the spinner line is cleared exactly once — either when the first
+            // delta arrives, or here in the finally block for spinner-only (no text) runs.
+            console = RenderConsole;
+            if (_spinnerCts is null)
+                return;
+            _spinnerCts.Cancel();
+            _spinnerCts = null;
+            _spinnerStopped = true;
+        }
+
+        try
+        {
+            _spinnerTask?.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch (AggregateException)
+        {
+            // Spinner faults are cosmetic and must never fail a turn.
+        }
+
+        lock (_turnOutputGate)
+        {
+            Status.Pause();
+            if (Status.IsInteractive)
+                ClearSpinnerLine(console);
+            _spinnerTask = null;
+        }
     }
 }
