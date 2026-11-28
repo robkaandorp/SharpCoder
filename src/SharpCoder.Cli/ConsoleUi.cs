@@ -116,10 +116,11 @@ public sealed class ConsoleUi
     {
         // Production piped/raw stdout must stay byte-pure, so these bounded notices go to stderr.
         // Recorded-console tests can opt into the injected console explicitly.
+        var text = "🔧 " + label;
         if (EnableRecordedToolNotices)
-            RenderConsole.MarkupLine($"[dim]{Markup.Escape("🔧 " + label)}[/]");
+            RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
         else
-            StatusError.WriteLine($"🔧 {label}");
+            StatusError.WriteLine(text);
     }
 
     /// <summary>Prints the application banner.</summary>

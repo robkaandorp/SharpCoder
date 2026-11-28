@@ -185,7 +185,6 @@ public class TurnStatusIndicatorTests
         status.EndToolCall();
 
         Assert.Contains("execute_bash_command: dotnet test", console.Output);
-        Assert.Contains("2s", console.Output);
         Assert.DoesNotContain('\n', console.Output);
 
         // A slow tool call must keep repainting even when the agent emits no streaming updates.
@@ -204,6 +203,60 @@ public class TurnStatusIndicatorTests
         Assert.Contains("read_file: src/LongRunning.cs", whileRunning);
         gate.SetResult();
         await render;
+    }
+
+    [Fact]
+    public void Heartbeats_DoNotPrintRepeatedToolStatusLines()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = false;
+        console.Profile.Width = 80;
+        var notices = new List<string>();
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = false,
+            WriteToolNotice = notices.Add,
+        };
+
+        status.BeginToolCall("execute_bash_command: " + new string('x', 300));
+        for (var i = 0; i < 20; i++)
+        {
+            clock.Now += TimeSpan.FromMilliseconds(250);
+            status.Tick();
+        }
+        status.EndToolCall();
+
+        // No cursor repaints are possible here: one bounded start notice is enough, and the
+        // heartbeat must not append a permanent line for each spinner frame.
+        Assert.Single(notices);
+        Assert.Contains("execute_bash_command", notices[0]);
+        Assert.True(notices[0].Length <= 120);
+        Assert.DoesNotContain("… generating", console.Output);
+    }
+
+    [Fact]
+    public void LongToolStatus_FitsOnOneTerminalRow()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        console.Profile.Width = 80;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.BeginToolCall("execute_bash_command: " + new string('x', 300));
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.Tick();
+        status.EndToolCall();
+
+        var frames = console.Output.Split('\r', StringSplitOptions.RemoveEmptyEntries);
+        Assert.NotEmpty(frames);
+        Assert.All(frames.Where(f => f.Contains("execute_bash_command", StringComparison.Ordinal)),
+            frame => Assert.True(frame.Length < console.Profile.Width));
+        Assert.DoesNotContain('\n', console.Output);
     }
 
     [Fact]

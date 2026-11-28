@@ -20,8 +20,9 @@ namespace SharpCoder.Cli;
 internal sealed class TurnStatusIndicator
 {
     private const string CompactingLabel = "↻ compacting context…";
-    private static readonly TimeSpan ToolStatusRefresh = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ToolStatusRefresh = TimeSpan.FromSeconds(1);
     private const int MaxToolLabelLength = 120;
+    private const int StatusFramePrefixWidth = 20;
 
     private readonly IAnsiConsole _console;
     private readonly Func<DateTimeOffset> _clock;
@@ -39,6 +40,7 @@ internal sealed class TurnStatusIndicator
     private bool _paused;
     private string? _toolLabel;
     private int _toolFrame;
+    private bool _toolNoticeWritten;
 
     public TurnStatusIndicator(
         IAnsiConsole console,
@@ -128,18 +130,16 @@ internal sealed class TurnStatusIndicator
         lock (_gate)
         {
             var now = _clock();
-            _toolLabel = TruncateToolLabel(label);
+            _toolLabel = TruncateToolLabel(label, _console.Profile.Width);
             _toolFrame = 0;
+            _toolNoticeWritten = false;
             _kind = StatusKind.ToolCall;
             _startedAt = now;
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
             _paused = false;
-            if (IsTransient)
-                Paint(now, force: true);
-            else
-                WriteToolNotice?.Invoke(_toolLabel);
+            Paint(now, force: true);
         }
     }
 
@@ -155,6 +155,7 @@ internal sealed class TurnStatusIndicator
             // Restore the cumulative generation counter after the tool line is erased.
             _kind = _chars > 0 ? StatusKind.Generating : StatusKind.None;
             _toolLabel = null;
+            _toolNoticeWritten = false;
             _lastPaintAt = _clock();
         }
     }
@@ -262,7 +263,7 @@ internal sealed class TurnStatusIndicator
         var label = _kind switch
         {
             StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
-            StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel} · {seconds.ToString(CultureInfo.InvariantCulture)}s",
+            StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel}",
             _ => $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s",
         };
 
@@ -276,7 +277,15 @@ internal sealed class TurnStatusIndicator
             _linePainted = true;
             _lastLength = Math.Max(_lastLength, label.Length);
         }
-        else if (EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
+        else if (_kind == StatusKind.ToolCall && !_toolNoticeWritten)
+        {
+            // A recording/redirected console has no cursor to repaint. Write at most one notice
+            // per tool call through the host; heartbeats must never add another permanent line.
+            WriteToolNotice?.Invoke(_toolLabel ?? string.Empty);
+            _toolNoticeWritten = true;
+        }
+        else if (_kind != StatusKind.ToolCall &&
+                 EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
         {
             _console.MarkupLine($"[dim]{Markup.Escape(label)}[/]");
         }
@@ -306,16 +315,21 @@ internal sealed class TurnStatusIndicator
         _lastSeconds = -1;
         _paused = false;
         _toolLabel = null;
+        _toolNoticeWritten = false;
         if (!_linePainted)
             _lastLength = 0;
     }
 
-    private static string TruncateToolLabel(string label)
+    private static string TruncateToolLabel(string label, int consoleWidth)
     {
         var text = (label ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return text.Length <= MaxToolLabelLength
+        // Reserve room for the spinner frame, elapsed counter and padding. A frame that exceeds
+        // one terminal row wraps: every heartbeat then appears to print another spinner line.
+        var width = Math.Max(20, consoleWidth - StatusFramePrefixWidth);
+        var max = Math.Min(MaxToolLabelLength, width);
+        return text.Length <= max
             ? text
-            : text[..(MaxToolLabelLength - 1)] + "…";
+            : text[..Math.Max(1, max - 1)] + "…";
     }
 
     private static readonly string[] SpinnerFrames =
