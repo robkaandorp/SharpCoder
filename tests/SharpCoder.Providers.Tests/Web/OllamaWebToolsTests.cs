@@ -413,21 +413,27 @@ public sealed class OllamaWebToolsTests
     public async Task RegisteredAdapter_DiscardedTransformedFields_AreReclaimedBeforeLaterTransforms()
     {
         var observation = await ObserveDiscardedFetchFieldsAsync();
-        for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+        try
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-            await Task.Yield();
+            for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Yield();
+            }
+            // The invocation is deliberately still parked in L3's transform. The old parent-frame title,
+            // content, and earlier-link locals are observable here, not merely reclaimed at completion.
+            Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
+                "A discarded transformed field remained retained while the final transform was pending."));
         }
-        // The invocation is deliberately still parked in L3's transform. The old parent-frame title,
-        // content, and earlier-link locals are observable here, not merely reclaimed at completion.
-        Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
-            "A discarded transformed field remained retained while the final transform was pending."));
-        observation.Release();
-        var result = await observation.Invocation;
+        finally
+        {
+            observation.Release();
+            await observation.Invocation; // always join; an earlier assertion remains the primary fault
+        }
         // The final null is a deliberate late-failure control: prior partial output must be discarded.
-        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(result).GetString());
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation).GetString());
         Assert.Equal(new[] { "T", "C", "L1", "L2", "L3" }, observation.Seen);
     }
 
@@ -469,21 +475,60 @@ public sealed class OllamaWebToolsTests
         Action Release);
 
     [Fact]
-    public async Task RegisteredAdapter_DiscardedSearchRows_AreReclaimedBeforeNextContentTransform()
+    public async Task RegisteredAdapter_TwentyLargeResults_ReclaimUnusableFieldsAndStillTransformEveryField()
     {
-        var observation = await ObserveDiscardedSearchRowsAsync();
-        for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+        var references = new List<WeakReference>();
+        var calls = 0;
+        var rows = string.Join(",", Enumerable.Range(0, 20).Select(i =>
+            "{\"title\":\"T" + i + "\",\"url\":\"U" + i + "\",\"content\":\"C" + i + "\"}"));
+        var tools = Tools(SearchOk("[" + rows + "]"), (value, _) =>
+        {
+            calls++;
+            var transformed = new string('X', 100_000);
+            references.Add(new WeakReference(transformed));
+            return Task.FromResult<string?>(transformed);
+        }, displayBytes: 34);
+        var output = await tools.SearchAsync("q", 20, TestContext.Current.CancellationToken);
+        Assert.Equal("RESULTS-OMITTED\n\nTRUNCATED", output);
+        Assert.Equal(30, calls); // 20 requested clamps to 10 selected results, three fields each.
+        Assert.Equal(30, references.Count);
+
+        var rooted = new string('R', 100_000);
+        var rootedReference = new WeakReference(rooted);
+        for (var attempt = 0; attempt < 20 && references.Any(reference => reference.IsAlive); attempt++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
             await Task.Yield();
         }
-        Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
-            "A transformed search field remained retained while the next row's content was pending."));
-        observation.Release();
-        var result = await observation.Invocation;
-        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(result).GetString());
+        Assert.All(references, reference => Assert.False(reference.IsAlive));
+        Assert.True(rootedReference.IsAlive, "The deliberately rooted positive control must survive collection.");
+        GC.KeepAlive(rooted);
+    }
+
+    [Fact]
+    public async Task RegisteredAdapter_DiscardedSearchRows_AreReclaimedBeforeNextContentTransform()
+    {
+        var observation = await ObserveDiscardedSearchRowsAsync();
+        try
+        {
+            for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Yield();
+            }
+            Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
+                "A transformed search field remained retained while the next row's content was pending."));
+        }
+        finally
+        {
+            observation.Release();
+            await observation.Invocation;
+        }
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(await observation.Invocation).GetString());
         Assert.Equal(new[] { "T1", "U1", "C1", "T2", "U2", "C2" }, observation.Seen);
     }
 

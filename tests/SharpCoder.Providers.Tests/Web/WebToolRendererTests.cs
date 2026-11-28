@@ -353,14 +353,18 @@ public sealed class WebToolRendererTests
     public async Task RegisteredFetch_MatchesIndependentCompleteLinePrefixOracle()
     {
         var cases = 0;
-        var links = new[] { new string('L', 100), "L" };
+        foreach (var content in new[] { "", "C", "C\n", "C\n\nD", "é\r\nZ" })
+        foreach (var links in new[]
+                 {
+                     Array.Empty<string>(), new[] { "L" }, new[] { new string('L', 100), "L" },
+                     new[] { "L1\nL2", "L3" },
+                 })
         foreach (var cap in new[] { 34, 35, 42, 43, 48, 64, 65, 90 })
         foreach (var maxLines in new[] { 1, 2, 3, 5, 10 })
         {
+            var body = JsonSerializer.Serialize(new { title = "T", content, links });
             var tools = OllamaWebToolsTestHarness.Tools(
-                OllamaWebClientTestHarness.FetchOk(
-                    "{\"title\":\"T\",\"content\":\"C\",\"links\":[\"" + links[0] + "\",\"L\"]}"),
-                displayBytes: cap);
+                OllamaWebClientTestHarness.FetchOk(body), displayBytes: cap);
             var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(tools.Tools.Single(t => t.Name == "web_fetch"));
             var result = await tool.InvokeAsync(new Microsoft.Extensions.AI.AIFunctionArguments(
                 new Dictionary<string, object?>
@@ -370,12 +374,58 @@ public sealed class WebToolRendererTests
                 }), TestContext.Current.CancellationToken);
             var json = Assert.IsType<JsonElement>(result);
             var actual = json.GetString();
-            var expected = OracleFetch("T", "C", links, cap, maxLines);
+            var expected = OracleFetch("T", content, links, cap, maxLines);
             Assert.True(expected == actual,
-                $"cap={cap} lines={maxLines}: expected [{expected.Replace("\n", "\\n")}] actual [{actual?.Replace("\n", "\\n")}]");
+                $"content={content.Replace("\r", "\\r").Replace("\n", "\\n")} cap={cap} lines={maxLines} links={links.Length}: expected [{expected.Replace("\n", "\\n")}] actual [{actual?.Replace("\n", "\\n")}]");
             cases++;
         }
-        Assert.Equal(40, cases);
+        Assert.Equal(800, cases);
+    }
+
+    [Fact]
+    public async Task RegisteredFetch_ExactOversizedAndMultilineLinkCases_PreserveNoticeAndFittingLines()
+    {
+        var exact = await InvokeRegisteredFetch("T", "C", [new string('L', 100), "L"], 64, 10);
+        Assert.Equal("Title: T\nContent: C\nLinks:\n\nTRUNCATED", exact);
+        var multiline = await InvokeRegisteredFetch("T", "C", ["L1\n" + new string('L', 100), "L3"], 64, 10);
+        Assert.Equal("Title: T\nContent: C\nLinks:\nL1\n\nTRUNCATED", multiline);
+        Assert.DoesNotContain("L2", multiline, StringComparison.Ordinal);
+        Assert.DoesNotContain("L3", multiline, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RegisteredSearch_OmissionSuffixBoundaries_RetainLongestPrefixAt41And42()
+    {
+        const string full = "Title: T\nURL: U\nContent: C\n\nRESULTS-OMITTED";
+        Assert.Equal(43, Encoding.UTF8.GetByteCount(full));
+        foreach (var cap in new[] { 41, 42, 43 })
+        {
+            var tools = OllamaWebToolsTestHarness.Tools(OllamaWebClientTestHarness.SearchOk(
+                "[{\"title\":\"T\",\"url\":\"U\",\"content\":\"C\"},{\"title\":\"later\"}]"), displayBytes: cap);
+            var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(tools.Tools.Single(t => t.Name == "web_search"));
+            var result = await tool.InvokeAsync(new Microsoft.Extensions.AI.AIFunctionArguments(
+                new Dictionary<string, object?> { ["query"] = "q", ["max_results"] = 1 }),
+                TestContext.Current.CancellationToken);
+            var actual = Assert.IsType<JsonElement>(result).GetString();
+            var expected = OracleSearch(new WebToolRenderer.SearchRow("T", "U", "C"), true, cap);
+            Assert.Equal(expected, actual);
+        }
+        Assert.Equal("Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED",
+            OracleSearch(new WebToolRenderer.SearchRow("T", "U", "C"), true, 42));
+        Assert.Equal(36, Encoding.UTF8.GetByteCount("Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED"));
+        Assert.Equal(full, OracleSearch(new WebToolRenderer.SearchRow("T", "U", "C"), true, 43));
+    }
+
+    private static async Task<string?> InvokeRegisteredFetch(
+        string title, string content, string[] links, int cap, int maxLines)
+    {
+        var tools = OllamaWebToolsTestHarness.Tools(OllamaWebClientTestHarness.FetchOk(
+            JsonSerializer.Serialize(new { title, content, links })), displayBytes: cap);
+        var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(tools.Tools.Single(t => t.Name == "web_fetch"));
+        var result = await tool.InvokeAsync(new Microsoft.Extensions.AI.AIFunctionArguments(
+            new Dictionary<string, object?> { ["url"] = "https://page.example.test", ["max_lines"] = maxLines }),
+            TestContext.Current.CancellationToken);
+        return Assert.IsType<JsonElement>(result).GetString();
     }
 
     private static string OracleFetch(string title, string content, string[] links, int cap, int maxLines)
