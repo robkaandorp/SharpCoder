@@ -488,6 +488,30 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Fact]
+    public void UntouchedRegisteredTools_PublicKeyedOverloads_ReachActualReceiversWithoutExposure()
+    {
+        var tools = Tools(SearchOk());
+        foreach (AITool publicTool in tools.Tools)
+        {
+            Assert.IsType<SafeWebAIFunction>(publicTool);
+
+            // Query the untouched public registration itself; do not wrap or replace its receiver.
+            Assert.Same(publicTool, publicTool.GetService(typeof(AIFunction)));
+            Assert.Same(publicTool, publicTool.GetService<AITool>());
+            Assert.Same(publicTool, publicTool.GetService(typeof(object), null));
+            Assert.Same(publicTool, publicTool.GetService<object>(null));
+            Assert.Null(publicTool.GetService(typeof(object), "wrong"));
+            Assert.Null(publicTool.GetService<object>("wrong"));
+            Assert.Null(publicTool.GetService(typeof(AIFunction), "key"));
+            Assert.Null(publicTool.GetService<AIFunction>("key"));
+
+            Assert.Same(publicTool, publicTool.GetService(typeof(AIFunction)));
+            Assert.Same(publicTool, publicTool.GetService<AIFunction>());
+            Assert.NotNull(publicTool.GetService<AIFunction>());
+        }
+    }
+
+    [Fact]
     public async Task CallerCancellation_PreCancelled_PropagatesOriginalTokenWithoutDelegateInvocation()
     {
         using var caller = new CancellationTokenSource();

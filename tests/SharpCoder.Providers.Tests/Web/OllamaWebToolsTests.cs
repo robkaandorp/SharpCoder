@@ -415,13 +415,17 @@ public sealed class OllamaWebToolsTests
         var observation = await ObserveDiscardedFetchFieldsAsync();
         try
         {
+            Assert.False(observation.Invocation!.IsCompleted, "Fetch must remain parked in its final transform.");
             for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
             {
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
                 await Task.Yield();
+                Assert.False(observation.Invocation.IsCompleted,
+                    "Fetch completed before reclamation was observed and released.");
             }
+            Assert.False(observation.Invocation.IsCompleted);
             // The invocation is deliberately still parked in L3's transform. The old parent-frame title,
             // content, and earlier-link locals are observable here, not merely reclaimed at completion.
             Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
@@ -530,13 +534,17 @@ public sealed class OllamaWebToolsTests
         var observation = await ObserveDiscardedSearchRowsAsync();
         try
         {
+            Assert.False(observation.Invocation!.IsCompleted, "Search must remain parked in its final transform.");
             for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
             {
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
                 await Task.Yield();
+                Assert.False(observation.Invocation.IsCompleted,
+                    "Search completed before reclamation was observed and released.");
             }
+            Assert.False(observation.Invocation.IsCompleted);
             Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
                 "A transformed search field remained retained while the next row's content was pending."));
         }
