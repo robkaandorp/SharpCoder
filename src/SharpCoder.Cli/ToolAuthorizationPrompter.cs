@@ -142,23 +142,46 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
 {
     private readonly IAnsiConsole _console;
     private readonly Func<CancellationToken, char?> _readKey;
+    private readonly Action? _pauseStatus;
+    private readonly Action? _resumeStatus;
 
-    public SpectreToolConfirmationPrompter(IAnsiConsole console)
-        : this(console, ReadKey)
+    public SpectreToolConfirmationPrompter(IAnsiConsole console, Action? pauseStatus = null, Action? resumeStatus = null)
+        : this(console, ReadKey, pauseStatus, resumeStatus)
     {
     }
 
     /// <summary>Test seam: allows injecting the key read so tests never block on stdin.</summary>
-    internal SpectreToolConfirmationPrompter(IAnsiConsole console, Func<CancellationToken, char?> readKey)
+    internal SpectreToolConfirmationPrompter(
+        IAnsiConsole console,
+        Func<CancellationToken, char?> readKey,
+        Action? pauseStatus = null,
+        Action? resumeStatus = null)
     {
         _console = console;
         _readKey = readKey;
+        _pauseStatus = pauseStatus;
+        _resumeStatus = resumeStatus;
     }
 
     public ToolConfirmationAnswer Ask(ToolAuthorizationContext context, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
+        // Clear the transient in-flight tool line before drawing the confirmation prompt.
+        // The streaming heartbeat stays paused until the prompt has been answered.
+        try
+        {
+            _pauseStatus?.Invoke();
+            return AskCore(context, ct);
+        }
+        finally
+        {
+            _resumeStatus?.Invoke();
+        }
+    }
+
+    private ToolConfirmationAnswer AskCore(ToolAuthorizationContext context, CancellationToken ct)
+    {
         _console.WriteLine();
         _console.Write(new Rule
         {

@@ -29,6 +29,29 @@ public class SpectreToolConfirmationPrompterTests
     }
 
     [Fact]
+    public void Ask_PausesStatusForTheWholePromptAndResumesOnExit()
+    {
+        var console = TestConsoleFactory.Create();
+        var paused = false;
+        var resumed = false;
+        var duringPrompt = false;
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ =>
+            {
+                duringPrompt = paused && !resumed;
+                return (char?)null;
+            },
+            () => paused = true,
+            () => resumed = true);
+
+        prompter.Ask(Context(), TestContext.Current.CancellationToken);
+
+        Assert.True(duringPrompt, "the prompt must be drawn while the status channel is paused");
+        Assert.True(resumed, "the status channel must be released in finally");
+    }
+
+    [Fact]
     public void Ask_DoesNotPrintLiteralSpectreMarkupTags()
     {
         var console = TestConsoleFactory.Create();

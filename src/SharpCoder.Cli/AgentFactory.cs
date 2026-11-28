@@ -40,7 +40,10 @@ public sealed class AgentFactory : IAsyncDisposable
         _environmentDigest = environmentDigest;
         _clientFactory = clientFactory ?? ChatClientFactory.Create;
         _confirmationPrompter = confirmationPrompter
-            ?? new SpectreToolConfirmationPrompter(Spectre.Console.AnsiConsole.Console);
+            ?? new SpectreToolConfirmationPrompter(
+                Spectre.Console.AnsiConsole.Console,
+                ui.BeginInteractivePromptAction,
+                ui.EndInteractivePromptAction);
     }
 
     /// <summary>

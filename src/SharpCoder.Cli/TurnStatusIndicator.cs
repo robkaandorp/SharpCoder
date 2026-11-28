@@ -38,6 +38,7 @@ internal sealed class TurnStatusIndicator
     private int _lastLength;
     private bool _linePainted;
     private bool _paused;
+    private int _promptPauseCount;
     private string? _toolLabel;
     private int _toolFrame;
     private bool _toolNoticeWritten;
@@ -90,6 +91,14 @@ internal sealed class TurnStatusIndicator
     public bool IsInteractive =>
         InteractiveOverride ?? _console.Profile.Capabilities.Interactive;
 
+    /// <summary>True while an independently rendered interactive prompt owns the terminal.</summary>
+    public bool IsPromptPaused
+    {
+        get { lock (_gate) return _promptPauseCount > 0; }
+    }
+
+    private bool PromptPaused => _promptPauseCount > 0;
+
     /// <summary>Shows an elapsed compaction indicator, taking priority over generation progress.</summary>
     public void BeginCompaction()
     {
@@ -102,7 +111,8 @@ internal sealed class TurnStatusIndicator
             _chars = 0;
             _lastSeconds = -1;
             _lastChars = -1;
-            _paused = false;
+            if (!PromptPaused)
+                _paused = false;
             if (!IsTransient)
                 WriteStartNotice?.Invoke();
             if (IsTransient || (RecordedStatusAllowed?.Invoke() ?? true))
@@ -138,8 +148,10 @@ internal sealed class TurnStatusIndicator
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
-            _paused = false;
-            Paint(now, force: true);
+            if (!PromptPaused)
+                _paused = false;
+            else
+                return; // An interactive prompt owns the terminal; do not paint a tool frame.
         }
     }
 
@@ -170,7 +182,7 @@ internal sealed class TurnStatusIndicator
             return false;
         lock (_gate)
         {
-            if (_kind != StatusKind.None)
+            if (PromptPaused || _kind != StatusKind.None)
                 return false;
             _kind = StatusKind.Generating;
             _startedAt = _clock();
@@ -194,6 +206,13 @@ internal sealed class TurnStatusIndicator
 
         lock (_gate)
         {
+            if (PromptPaused)
+            {
+                // Count text that arrives while a prompt owns the screen, but never repaint it.
+                _chars += chars;
+                _paused = true;
+                return;
+            }
             if (_kind is StatusKind.Compacting or StatusKind.ToolCall)
                 return; // Compaction and tool execution keep priority until their end callbacks.
             if (_kind == StatusKind.None)
@@ -209,7 +228,7 @@ internal sealed class TurnStatusIndicator
     {
         lock (_gate)
         {
-            if (_kind == StatusKind.None || _paused)
+            if (_kind == StatusKind.None || _paused || PromptPaused)
                 return;
             var now = _clock();
             if (_kind == StatusKind.ToolCall)
@@ -233,11 +252,41 @@ internal sealed class TurnStatusIndicator
         }
     }
 
+    /// <summary>
+    /// Pauses status repaints while an independently rendered interactive prompt owns the screen.
+    /// Calls nest; every <see cref="BeginPromptPause"/> must be paired with <see cref="EndPromptPause"/>.
+    /// </summary>
+    public void BeginPromptPause()
+    {
+        lock (_gate)
+        {
+            if (_promptPauseCount == 0 && IsTransient)
+                ClearTransientLine();
+            _promptPauseCount++;
+            _paused = true;
+        }
+    }
+
+    /// <summary>Releases one interactive prompt pause.</summary>
+    public void EndPromptPause()
+    {
+        lock (_gate)
+        {
+            if (_promptPauseCount > 0)
+                _promptPauseCount--;
+            if (_promptPauseCount == 0)
+                _paused = false;
+        }
+    }
+
     /// <summary>Erases any transient line and resets all per-turn state.</summary>
     public void Clear()
     {
         lock (_gate)
         {
+            // Clear is an end-of-turn operation: no independently rendered prompt may still own
+            // the terminal. Restore the normal clear semantics even if a callback was unbalanced.
+            _promptPauseCount = 0;
             if (IsTransient)
                 ClearTransientLine();
             Reset();
@@ -246,6 +295,10 @@ internal sealed class TurnStatusIndicator
 
     private void Paint(DateTimeOffset now, bool force, TimeSpan? intervalOverride = null)
     {
+        if (PromptPaused || _paused)
+            return;
+        // Callers use force for freshly started state and text-count changes. An ordinary
+        // pause is only released by a subsequent explicit status update, not by a heartbeat.
         var elapsed = now - _startedAt;
         if (elapsed < TimeSpan.Zero)
             elapsed = TimeSpan.Zero;
@@ -297,7 +350,7 @@ internal sealed class TurnStatusIndicator
 
     private void ClearTransientLine()
     {
-        if (!_linePainted)
+        if (!_linePainted || PromptPaused)
             return;
 
         TerminalStatusWriter.ClearLine(_console, _lastLength);

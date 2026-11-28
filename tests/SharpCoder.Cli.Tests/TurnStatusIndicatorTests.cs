@@ -206,6 +206,91 @@ public class TurnStatusIndicatorTests
     }
 
     [Fact]
+    public async Task InteractivePrompt_ClearsToolStatusAndMutesHeartbeat()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        console.Profile.Width = 80;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            StatusErrorWriter = new StringWriter(),
+        };
+
+        var render = ui.RenderStreamAsync(
+            StructuredToolScript(gate, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+        var startedOutput = await WaitForStatusFrameAsync(
+            console,
+            "read_file: src/LongRunning.cs",
+            TestContext.Current.CancellationToken);
+
+        // The prompt must own the terminal: clear the transient line, then suppress every
+        // heartbeat repaint until the human has answered.
+        var promptConsole = TestConsoleFactory.Create();
+        var promptEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prompter = new SpectreToolConfirmationPrompter(
+            promptConsole,
+            ct =>
+            {
+                promptEntered.TrySetResult();
+                answer.Task.WaitAsync(ct).GetAwaiter().GetResult();
+                return 'y';
+            },
+            ui.BeginInteractivePromptAction,
+            ui.EndInteractivePromptAction);
+        var beforePrompt = console.Output.Length;
+        var prompt = Task.Run(() => prompter.Ask(
+            AuthorizationContext("execute_bash_command", ("command", "printf '%s\n' 'HEAD' && git log -3")),
+            TestContext.Current.CancellationToken));
+        await promptEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
+        var renderedOutput = console.Output;
+
+        Assert.Contains("tool authorization: execute_bash_command", promptConsole.Output);
+        Assert.True(renderedOutput.Length > beforePrompt);
+        Assert.Contains("read_file: src/LongRunning.cs", startedOutput);
+        Assert.EndsWith("\r", renderedOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("read_file: src/LongRunning.cs",
+            renderedOutput[beforePrompt..], StringComparison.Ordinal);
+
+        await Task.Delay(1_400, TestContext.Current.CancellationToken);
+        Assert.Equal(renderedOutput, console.Output);
+        answer.SetResult();
+        await prompt;
+
+        gate.SetResult();
+        await render;
+    }
+
+    [Fact]
+    public void PromptPause_RestoresPriorPauseStateAndAllowsLaterStatus()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+            EnableGenerationStatus = true,
+        };
+
+        status.NoteText(1);
+        status.BeginPromptPause();
+        clock.Now += TimeSpan.FromSeconds(2);
+        status.Tick();
+        Assert.Contains("… generating 1 chars", console.Output);
+        Assert.DoesNotContain("… generating 1 chars · 2s", console.Output);
+
+        status.EndPromptPause();
+        status.NoteText(10);
+        Assert.Contains("… generating 11 chars", console.Output);
+    }
+
+    [Fact]
     public void Heartbeats_DoNotPrintRepeatedToolStatusLines()
     {
         var console = TestConsoleFactory.Create();
@@ -372,6 +457,40 @@ public class TurnStatusIndicatorTests
             yield return StreamingUpdate.TextDelta(chunk);
         }
         yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
+    }
+
+    private static async Task<string> WaitForStatusFrameAsync(
+        TestConsole console,
+        string expected,
+        CancellationToken ct)
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            var output = console.Output;
+            if (output.Contains(expected, StringComparison.Ordinal))
+                return output;
+            await Task.Delay(20, ct);
+        }
+        Assert.Fail($"status frame '{expected}' was not rendered");
+        return string.Empty;
+    }
+
+    private static ToolAuthorizationContext AuthorizationContext(
+        string toolName,
+        params (string Name, object? Value)[] args)
+    {
+        var ctor = typeof(ToolAuthorizationContext).GetConstructor(
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            new[] { typeof(string), typeof(string), typeof(IReadOnlyDictionary<string, object?>) },
+            modifiers: null)!;
+        var dictionary = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var (name, value) in args)
+            dictionary[name] = value;
+        return (ToolAuthorizationContext)ctor.Invoke(new object?[]
+        {
+            toolName, "test-correlation", dictionary,
+        });
     }
 
     private static async IAsyncEnumerable<StreamingUpdate> StructuredToolScript(

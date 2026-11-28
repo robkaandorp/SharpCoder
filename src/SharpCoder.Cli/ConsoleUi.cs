@@ -510,11 +510,40 @@ public sealed class ConsoleUi
             status.Pause();
     }
 
+    /// <summary>
+    /// Clears transient status before an independently rendered interactive prompt. The prompt
+    /// is drawn on the global confirmation console while the streaming loop may still be awaiting
+    /// its next update, so its heartbeat must stay silent until the human has answered.
+    /// </summary>
+    private void BeginInteractivePrompt()
+    {
+        StopSpinner();
+        lock (_turnOutputGate)
+        {
+            Status.BeginPromptPause();
+            // The heartbeat can be waiting on this lock; stop it before another tick is released.
+            _spinnerCts?.Cancel();
+        }
+    }
+
+    /// <summary>Releases the interactive prompt's status pause.</summary>
+    private void EndInteractivePrompt()
+    {
+        lock (_turnOutputGate)
+            Status.EndPromptPause();
+    }
+
+    /// <summary>Action form used by independently rendered confirmation prompts.</summary>
+    internal Action BeginInteractivePromptAction => BeginInteractivePrompt;
+
+    /// <summary>Action form used by independently rendered confirmation prompts.</summary>
+    internal Action EndInteractivePromptAction => EndInteractivePrompt;
+
     private void TickStatus(TurnStatusIndicator status)
     {
         lock (_turnOutputGate)
         {
-            if (!status.BeginGeneration())
+            if (!status.IsPromptPaused && !status.BeginGeneration())
                 status.Tick();
         }
     }
@@ -549,7 +578,7 @@ public sealed class ConsoleUi
         lock (_turnOutputGate)
         {
             Status.Pause();
-            if (Status.IsInteractive)
+            if (Status.IsInteractive && !Status.IsPromptPaused)
                 ClearSpinnerLine(console);
             _spinnerTask = null;
         }
