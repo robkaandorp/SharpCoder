@@ -43,11 +43,14 @@ public sealed class OllamaWebClientOptionsTests
     [InlineData(0)]
     [InlineData(-1)]
     [InlineData(int.MinValue)]
-    public async Task Constructor_NonPositiveResponseCap_ThrowsBeforeAnyUse(int cap)
+    public void Constructor_NonPositiveResponseCap_ThrowsBeforeAnyUse(int cap)
     {
         var handler = SearchOk();
-        var options = Options(handler, maxResponseBytes: cap);
+        var credentialReads = 0;
+        var options = Options(handler, maxResponseBytes: cap,
+            accessor: () => { credentialReads++; return Credential; });
         Assert.Throws<ArgumentException>(() => Create(options));
+        Assert.Equal(0, credentialReads);
         Assert.Equal(0, handler.SendCount);
     }
 
@@ -79,15 +82,25 @@ public sealed class OllamaWebClientOptionsTests
     [InlineData(1000)]
     public void Constructor_FiniteDeadlineOutsideBounds_Throws(int seconds)
     {
-        var options = Options(SearchOk(), deadline: TimeSpan.FromSeconds(seconds));
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var options = Options(handler, deadline: TimeSpan.FromSeconds(seconds),
+            accessor: () => { credentialReads++; return Credential; });
         Assert.Throws<ArgumentException>(() => Create(options));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
     }
 
     [Fact]
     public void Constructor_NonFiniteNonInfiniteDeadline_Throws()
     {
-        var options = Options(SearchOk(), deadline: TimeSpan.FromMilliseconds(-2));
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var options = Options(handler, deadline: TimeSpan.FromMilliseconds(-2),
+            accessor: () => { credentialReads++; return Credential; });
         Assert.Throws<ArgumentException>(() => Create(options));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
     }
 
     [Fact]

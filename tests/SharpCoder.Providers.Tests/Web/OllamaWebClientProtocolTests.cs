@@ -67,18 +67,24 @@ public sealed class OllamaWebClientProtocolTests
     public void Constructor_InvalidBaseUri_ThrowsBeforeAnyUse(string invalid)
     {
         var handler = SearchOk();
-        var options = Options(handler);
+        var credentialReads = 0;
+        var options = Options(handler, accessor: () => { credentialReads++; return Credential; });
         options.BaseUri = new Uri(invalid, UriKind.RelativeOrAbsolute);
         Assert.Throws<ArgumentException>(() => Create(options));
+        Assert.Equal(0, credentialReads);
         Assert.Equal(0, handler.SendCount);
     }
 
     [Fact]
     public void Constructor_NullBaseUri_Throws()
     {
-        var options = Options(SearchOk());
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var options = Options(handler, accessor: () => { credentialReads++; return Credential; });
         options.BaseUri = null!;
         Assert.Throws<ArgumentException>(() => Create(options));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
     }
 
     [Fact]
@@ -86,13 +92,20 @@ public sealed class OllamaWebClientProtocolTests
     {
         Assert.Throws<ArgumentNullException>(() => new OllamaWebClient(null!));
 
-        var noClient = Options(SearchOk());
+        var credentialReads = 0;
+        var handler = SearchOk();
+        Func<string?> counting = () => { credentialReads++; return Credential; };
+        var noClient = Options(handler, accessor: counting);
         noClient.HttpClient = null!;
         Assert.Throws<ArgumentException>(() => Create(noClient));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
 
-        var noAccessor = Options(SearchOk());
+        var noAccessor = Options(handler, accessor: counting);
         noAccessor.CredentialAccessor = null!;
         Assert.Throws<ArgumentException>(() => Create(noAccessor));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
     }
 
     [Theory]
@@ -173,6 +186,35 @@ public sealed class OllamaWebClientProtocolTests
         Assert.Equal("fe80::1%253", request.DnsSafeHost);
         Assert.Equal(443, request.Port);
         Assert.Equal("/prefix/api/web_fetch", request.AbsolutePath);
+    }
+
+    [Theory]
+    [InlineData("\t")]
+    [InlineData(" ")]
+    public async Task BaseUri_ParserDiscardedAuthorityWhitespace_BothBearerPostsUseParsedDestination(
+        string discarded)
+    {
+        var destination = "https://example.invalid:8443" + discarded;
+        var parsed = new Uri(destination);
+        var handler = FetchOk();
+        var credentialReads = 0;
+        var client = Create(Options(handler, baseUri: destination,
+            accessor: () => { credentialReads++; return Credential; }));
+        _ = await client.SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        _ = await client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, credentialReads);
+        Assert.Equal(2, handler.SendCount);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal(parsed.DnsSafeHost, request.DnsSafeHost);
+            Assert.Equal(parsed.IdnHost, request.IdnHost);
+            Assert.Equal(parsed.Port, request.Port);
+            Assert.Equal("Bearer " + Credential, request.Authorization);
+            Assert.DoesNotContain(discarded, request.Uri, StringComparison.Ordinal);
+        });
+        Assert.Equal(new[] { "/api/web_search", "/api/web_fetch" },
+            handler.Requests.Select(request => request.AbsolutePath));
     }
 
     [Fact]

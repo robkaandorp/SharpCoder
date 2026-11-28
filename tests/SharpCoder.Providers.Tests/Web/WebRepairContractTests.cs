@@ -255,15 +255,25 @@ public sealed class WebRepairContractTests
             // Register the throwing callback on the timer's CTS while it is still owned by production.
             var state = Assert.IsType<CancellationTokenSource>(timer.State);
             var throwingRegistrationCalls = 0;
+            var selectedCallbackThrows = 0;
             state.Token.Register(() =>
             {
                 throwingRegistrationCalls++;
-                throw new InvalidOperationException(SecretSentinel);
+                try
+                {
+                    throw new InvalidOperationException(SecretSentinel);
+                }
+                catch (InvalidOperationException)
+                {
+                    selectedCallbackThrows++; // independent observation at the actual throw boundary
+                    throw;
+                }
             });
 
             timer.Fire(); // Callback must not throw AggregateException back into the host.
             Assert.True(timer.Fired);
             Assert.Equal(1, throwingRegistrationCalls);
+            Assert.Equal(1, selectedCallbackThrows); // removing only the throw must fail this row
             handler.ReleaseWithFallback(); // release after firing, then join the parked send
             var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             AssertFailure(result, WebToolErrorKind.Timeout);

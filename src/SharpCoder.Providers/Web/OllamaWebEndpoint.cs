@@ -47,18 +47,16 @@ internal static class OllamaWebEndpoint
         var prefix = baseUri.GetComponents(UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
         if (prefix.Length != 0) prefix += "/";
 
-        // Parsed authority accessors discard an IPv6 scope, so retain the validated authority from
-        // OriginalString WITHOUT Unicode trimming: U+00A0 is real parsed host data, not disposable
-        // whitespace. The normalized escaped path excludes any trailing ASCII space System.Uri ignored.
-        var authorityEnd = original.IndexOfAny(['/', '?', '#'], "https://".Length);
-        var authority = authorityEnd < 0 ? original : original[..authorityEnd];
-        if (authorityEnd < 0 && authority.EndsWith(' '))
-        {
-            // System.Uri discards trailing ASCII spaces in an authority. Strip only that exact
-            // character (never Unicode whitespace such as U+00A0), then verify parsed identity below.
-            authority = authority.TrimEnd(' ');
-        }
-        var root = authority + "/" + prefix;
+        // Compose ONLY parsed authority data. OriginalString can contain parser-discarded trailing
+        // spaces/HTAB, which must not become request destination characters. DnsSafeHost preserves
+        // U+00A0 and IPv6 scope; HostNameType supplies brackets, and an explicit port is retained.
+        var host = baseUri.HostNameType == UriHostNameType.IPv6
+            ? "[" + baseUri.DnsSafeHost + "]"
+            : baseUri.DnsSafeHost;
+        var authority = host + (baseUri.IsDefaultPort ? string.Empty : ":" + baseUri.Port.ToString(
+            System.Globalization.CultureInfo.InvariantCulture));
+        // Preserve the validated canonical scheme's original casing for backward-compatible URIs.
+        var root = original[..(original.IndexOf(':') + 3)] + authority + "/" + prefix;
         var search = new Uri(root + SearchPath, UriKind.Absolute);
         var fetch = new Uri(root + FetchPath, UriKind.Absolute);
         if (!SameAuthority(baseUri, search) || !SameAuthority(baseUri, fetch))

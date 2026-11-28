@@ -129,6 +129,34 @@ public sealed class SafeWebAIFunctionTests
         Assert.Equal(0, handler.SendCount);
     }
 
+    [Fact]
+    public async Task RegisteredWrapper_MalformedOptionalFetchLines_AreOmittedAndUseDefaultBoundedValidation()
+    {
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var transformed = string.Join("\n", Enumerable.Range(1, 111).Select(line => $"line-{line}"));
+        var transforms = new List<string>();
+        var result = await Invoke(Tools(handler, (value, _) =>
+        {
+            transforms.Add(value);
+            return Task.FromResult<string?>(value == WebToolErrorMessages.Validation ? transformed : value);
+        }, accessor: () => { credentialReads++; return Credential; }), "web_fetch", new()
+        {
+            ["url"] = " ", ["max_lines"] = "x",
+        });
+        var omitted = await Invoke(Tools(SearchOk(), (value, _) => Task.FromResult<string?>(
+            value == WebToolErrorMessages.Validation ? transformed : value)), "web_fetch", new() { ["url"] = " " });
+
+        Assert.Equal(omitted, result);
+        Assert.Equal(100, result.Split('\n').Length);
+        Assert.Equal(string.Join("\n", Enumerable.Range(1, 98).Select(line => $"line-{line}")) +
+                     "\n\nTRUNCATED", result);
+        Assert.DoesNotContain("line-101", result, StringComparison.Ordinal);
+        Assert.Equal(WebToolErrorMessages.Validation, Assert.Single(transforms));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData("null")]

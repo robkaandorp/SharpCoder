@@ -140,10 +140,8 @@ internal sealed class SafeWebAIFunction : AIFunction
         {
             if (integerValid)
                 invalid[_optionalIntegerParameter] = integer;
-            else if (_integerIsNullable)
-                // web_fetch validates a present nonpositive value before transport. web_search's
-                // nonnullable optional instead omits the malformed value, preserving its no-send path.
-                invalid[_optionalIntegerParameter] = 0;
+            // A malformed optional value is omitted, never replaced with a semantically different
+            // zero: web_fetch's omitted value selects its default bounded Validation rendering.
         }
         invocationArguments = new AIFunctionArguments(invalid);
         return false;
