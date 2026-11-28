@@ -132,6 +132,8 @@ public sealed class Iteration3TransportRepairTests
         try
         {
             await fixture.ClockReady.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            await fixture.Clock!.TimerAvailable.Task.WaitAsync(
+                TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
             await fixture.Timer!.NeverEnteredWaitReached.Task.WaitAsync(
                 TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
             await fixture.CleanupAsync(); // starts only after the intended wait rendezvous
@@ -502,6 +504,8 @@ public sealed class Iteration3TransportRepairTests
         private readonly TaskCompletionSource<bool> _timerPublished =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private GatedDisposalTimer? _timer;
+        internal TaskCompletionSource<bool> TimerAvailable { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool PauseBeforeTimerPublication => pauseBeforeTimerPublication;
         internal Task CreateTimerEntered => _createTimerEntered.Task;
         internal Task TimerPublished => _timerPublished.Task;
@@ -515,6 +519,7 @@ public sealed class Iteration3TransportRepairTests
         {
             var timer = new GatedDisposalTimer(useSynchronousDispose, neverEnterDispose);
             Volatile.Write(ref _timer, timer);
+            TimerAvailable.TrySetResult(true);
             timer.SignalRegistered();
             if (!pauseBeforeTimerPublication) return timer;
             _createTimerEntered.TrySetResult(true);
