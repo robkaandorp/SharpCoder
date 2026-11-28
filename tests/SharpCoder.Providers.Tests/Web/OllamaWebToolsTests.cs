@@ -261,6 +261,32 @@ public sealed class OllamaWebToolsTests
         Assert.Equal(WebToolErrorMessages.HttpFailure, Assert.Single(seen));
     }
 
+    [Theory]
+    [InlineData(WebToolErrorKind.Validation)]
+    [InlineData(WebToolErrorKind.CredentialUnavailable)]
+    [InlineData(WebToolErrorKind.HttpFailure)]
+    [InlineData(WebToolErrorKind.TransportFailure)]
+    [InlineData(WebToolErrorKind.MalformedResponse)]
+    [InlineData(WebToolErrorKind.ResponseTooLarge)]
+    [InlineData(WebToolErrorKind.Timeout)]
+    public async Task EveryTypedFetchFailure_MultilineTransform_UsesSameLineAndNoticeBudget(WebToolErrorKind kind)
+    {
+        var seen = new List<string>();
+        var tools = Tools(FailureHandler(kind), (value, _) =>
+        {
+            seen.Add(value);
+            return Task.FromResult<string?>("one\r\ntwo\rthree\rfour");
+        }, maxResponseBytes: kind == WebToolErrorKind.ResponseTooLarge ? 1 : OllamaWebClientOptions.DefaultMaxResponseBytes,
+            accessor: kind == WebToolErrorKind.CredentialUnavailable ? () => null : null);
+
+        var url = kind == WebToolErrorKind.Validation ? " " : "https://page.example.test";
+        Assert.Equal("TRUNCATED", await tools.FetchAsync(url, 1, TestContext.Current.CancellationToken));
+        Assert.Equal("one\n\nTRUNCATED", await tools.FetchAsync(url, 3, TestContext.Current.CancellationToken));
+        Assert.Equal("one\ntwo\nthree\nfour", await tools.FetchAsync(url, 4, TestContext.Current.CancellationToken));
+        Assert.All(seen, value => Assert.Equal(WebToolErrorMessages.For(kind), value));
+        Assert.Equal(3, seen.Count);
+    }
+
     [Fact]
     public async Task FetchMessageWhitespaceRedaction_PreservesSuccessAndFailureDistinctionAtLineLimit()
     {

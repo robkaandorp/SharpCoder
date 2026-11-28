@@ -246,12 +246,26 @@ public sealed class WebToolRendererTests
         Assert.Equal(4, probe.RetainedLines);
         Assert.Equal(7, probe.RetainedUtf8Bytes);
         Assert.Equal(2048, probe.SourceLines);
+        var retainedLines = probe.Output.Split("\n\nTRUNCATED", StringSplitOptions.None)[0].Split('\n');
+        Assert.Equal(Enumerable.Repeat("x", 4), retainedLines);
+        Assert.Equal(retainedLines.Length, probe.RetainedLines);
+        Assert.Equal(Encoding.UTF8.GetByteCount(string.Join("\n", retainedLines)), probe.RetainedUtf8Bytes);
 
         var large = string.Join("\n", Enumerable.Repeat("x", 4096));
         var largeProbe = WebToolRenderer.MeasureMessage(large, displayBytes: 19, maxLines: 100);
         Assert.Equal(probe with { SourceLines = 4096 }, largeProbe);
         Assert.Equal(probe.RetainedLines, largeProbe.RetainedLines);
         Assert.Equal(probe.RetainedUtf8Bytes, largeProbe.RetainedUtf8Bytes);
+
+        // This nonzero complete-source control must grow: it prevents a broken probe or a renderer
+        // that always returns the same four lines from satisfying the bounded-retention assertions.
+        const string controlSource = "x\nx\nx\nx";
+        var control = WebToolRenderer.MeasureMessage(controlSource, displayBytes: 19, maxLines: 100);
+        Assert.Equal(controlSource, control.Output);
+        Assert.Equal(4, control.RetainedLines);
+        Assert.Equal(7, control.RetainedUtf8Bytes);
+        Assert.Equal(4, control.SourceLines);
+        Assert.DoesNotContain("TRUNCATED", control.Output, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -262,18 +276,24 @@ public sealed class WebToolRendererTests
         foreach (var cap in new[] { 26, 27, 30, 34, 39, 48, 64 })
         foreach (var maxLines in new[] { 1, 2, 3, 5, 8 })
         {
-            var expected = OracleFetch("T", value, ["L"], cap, maxLines);
-            var actual = WebToolRenderer.Fetch("T", value, ["L"], cap, maxLines);
-            Assert.True(expected == actual, $"fetch value={value.Replace("\r", "\\r").Replace("\n", "\\n")} cap={cap} lines={maxLines}: expected [{expected.Replace("\n", "\\n")}] actual [{actual.Replace("\n", "\\n")}]");
-            cases++;
+            foreach (var links in new[] { Array.Empty<string>(), new[] { "L" }, new[] { new string('L', 40) } })
+            {
+                var expected = OracleFetch("T", value, links, cap, maxLines);
+                var actual = WebToolRenderer.Fetch("T", value, links, cap, maxLines);
+                Assert.True(expected == actual, $"fetch value={value.Replace("\r", "\\r").Replace("\n", "\\n")} cap={cap} lines={maxLines} links={links.Length}: expected [{expected.Replace("\n", "\\n")}] actual [{actual.Replace("\n", "\\n")}]");
+                cases++;
+            }
 
             var searchRow = new WebToolRenderer.SearchRow("T", "U", value);
-            var expectedSearch = OracleSearch(searchRow, omission: true, cap);
-            var actualSearch = WebToolRenderer.Search([searchRow], true, cap);
-            Assert.True(expectedSearch == actualSearch, $"search cap={cap}: expected [{expectedSearch.Replace("\n", "\\n")}] actual [{actualSearch.Replace("\n", "\\n")}]");
-            cases++;
+            foreach (var omission in new[] { false, true })
+            {
+                var expectedSearch = OracleSearch(searchRow, omission, cap);
+                var actualSearch = WebToolRenderer.Search([searchRow], omission, cap);
+                Assert.True(expectedSearch == actualSearch, $"search cap={cap} omission={omission}: expected [{expectedSearch.Replace("\n", "\\n")}] actual [{actualSearch.Replace("\n", "\\n")}]");
+                cases++;
+            }
         }
-        Assert.Equal(350, cases);
+        Assert.Equal(875, cases);
     }
 
     private static string OracleFetch(string title, string content, string[] links, int cap, int maxLines)
