@@ -27,6 +27,25 @@ public sealed class WebToolRendererTests
         Assert.Equal(expected, WebToolRenderer.Search([Row], resultsOmitted: true, cap));
     }
 
+    [Theory]
+    [InlineData(20)]
+    [InlineData(19)]
+    public void Message_ExactCapWithoutOverflow_DoesNotInventTruncationNotice(int cap)
+    {
+        var output = WebToolRenderer.Message("1234567890", cap);
+        Assert.Equal("1234567890", output);
+        Assert.Equal(10, Encoding.UTF8.GetByteCount(output));
+    }
+
+    [Fact]
+    public void Message_ExactCapWithOverflow_RetainsContentAndRequiredNotice()
+    {
+        const string source = "1234567\nX\n\nTRUNCATED";
+        Assert.Equal(20, Encoding.UTF8.GetByteCount(source));
+        Assert.Equal(source, WebToolRenderer.Message(source, 20));
+        Assert.Equal("1234567\n\nTRUNCATED", WebToolRenderer.Message(source, 19));
+    }
+
     [Fact]
     public void Fetch_Golden_TitleContentAndOneLink_IsExact()
     {
