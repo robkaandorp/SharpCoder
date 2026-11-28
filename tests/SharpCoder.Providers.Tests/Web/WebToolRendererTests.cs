@@ -169,8 +169,8 @@ public sealed class WebToolRendererTests
         var cap = Encoding.UTF8.GetByteCount(retained);
         Assert.Equal(retained, Fetch("T", "C", [new string('L', 20)], displayBytes: cap));
         Assert.Equal("Title: T\n\nTRUNCATED", Fetch("T", "C", [new string('L', 20)], displayBytes: cap - 1));
-        Assert.Equal("Title: T\nContent: C\n\nTRUNCATED",
-            Fetch("T", "C\n", [new string('L', 20)], displayBytes: cap + 1));
+        Assert.Equal("Title: T\nContent: C\n\n\nTRUNCATED",
+            Fetch("T", "C\n", [new string('L', 20)], displayBytes: 34, maxLines: 5));
     }
 
     [Fact]
@@ -218,6 +218,107 @@ public sealed class WebToolRendererTests
         Assert.Equal(withEmpty, Fetch("T", "CC\n", [], displayBytes: Encoding.UTF8.GetByteCount(withEmpty)));
         Assert.Equal("Title: T\n\nTRUNCATED",
             Fetch("T", "CC\n", [], displayBytes: Encoding.UTF8.GetByteCount("Title: T\n\nTRUNCATED")));
+    }
+
+    [Fact]
+    public void Fetch_RetainedEmptyLineAndNoticeSeparator_AreDistinctLogicalLines()
+    {
+        const string expected = "Title: T\nContent: C\n\n\nTRUNCATED";
+        Assert.Equal(expected, Fetch("T", "C\n", [new string('L', 20)], displayBytes: 34, maxLines: 5));
+        Assert.Equal(31, Encoding.UTF8.GetByteCount(expected));
+        Assert.Equal(5, expected.Split('\n').Length);
+    }
+
+    [Fact]
+    public void Search_OmissionOnly_RetainedFinalEmptyLineAndSeparatorAreDistinct()
+    {
+        var row = new WebToolRenderer.SearchRow("T", "U", "C\n");
+        Assert.Equal("Title: T\nURL: U\nContent: C\n\n\nRESULTS-OMITTED",
+            WebToolRenderer.Search([row], true, 65536));
+    }
+
+    [Fact]
+    public void MessageGrowth_2048LinesTinyCap_RetainsOnlyBoundedPrefixAndCountsEverySourceLine()
+    {
+        var value = string.Join("\n", Enumerable.Repeat("x", 2048));
+        var probe = WebToolRenderer.MeasureMessage(value, displayBytes: 19, maxLines: 100);
+        Assert.Equal("x\nx\nx\nx\n\nTRUNCATED", probe.Output);
+        Assert.Equal(4, probe.RetainedLines);
+        Assert.Equal(7, probe.RetainedUtf8Bytes);
+        Assert.Equal(2048, probe.SourceLines);
+
+        var large = string.Join("\n", Enumerable.Repeat("x", 4096));
+        var largeProbe = WebToolRenderer.MeasureMessage(large, displayBytes: 19, maxLines: 100);
+        Assert.Equal(probe with { SourceLines = 4096 }, largeProbe);
+        Assert.Equal(probe.RetainedLines, largeProbe.RetainedLines);
+        Assert.Equal(probe.RetainedUtf8Bytes, largeProbe.RetainedUtf8Bytes);
+    }
+
+    [Fact]
+    public void SmallInputOracle_SearchAndFetch_MatchIndependentCompleteLineSuffixModel()
+    {
+        var cases = 0;
+        foreach (var value in new[] { "", "C", "C\n", "C\n\nD", "é\r\nZ" })
+        foreach (var cap in new[] { 26, 27, 30, 34, 39, 48, 64 })
+        foreach (var maxLines in new[] { 1, 2, 3, 5, 8 })
+        {
+            var expected = OracleFetch("T", value, ["L"], cap, maxLines);
+            var actual = WebToolRenderer.Fetch("T", value, ["L"], cap, maxLines);
+            Assert.True(expected == actual, $"fetch value={value.Replace("\r", "\\r").Replace("\n", "\\n")} cap={cap} lines={maxLines}: expected [{expected.Replace("\n", "\\n")}] actual [{actual.Replace("\n", "\\n")}]");
+            cases++;
+
+            var searchRow = new WebToolRenderer.SearchRow("T", "U", value);
+            var expectedSearch = OracleSearch(searchRow, omission: true, cap);
+            var actualSearch = WebToolRenderer.Search([searchRow], true, cap);
+            Assert.True(expectedSearch == actualSearch, $"search cap={cap}: expected [{expectedSearch.Replace("\n", "\\n")}] actual [{actualSearch.Replace("\n", "\\n")}]");
+            cases++;
+        }
+        Assert.Equal(350, cases);
+    }
+
+    private static string OracleFetch(string title, string content, string[] links, int cap, int maxLines)
+    {
+        var lines = new List<string>();
+        AddOracleField(lines, "Title: ", title);
+        AddOracleField(lines, "Content: ", content);
+        if (links.Length != 0)
+        {
+            lines.Add("Links:");
+            foreach (var link in links) AddOracleField(lines, null, link);
+        }
+        return Oracle(lines, omission: false, cap, maxLines);
+    }
+
+    private static string OracleSearch(WebToolRenderer.SearchRow row, bool omission, int cap)
+    {
+        var lines = new List<string>();
+        AddOracleField(lines, "Title: ", row.Title);
+        AddOracleField(lines, "URL: ", row.Url);
+        AddOracleField(lines, "Content: ", row.Content);
+        return Oracle(lines, omission, cap, int.MaxValue);
+    }
+
+    private static string Oracle(List<string> source, bool omission, int cap, int maxLines)
+    {
+        for (var count = source.Count; count >= 0; count--)
+        {
+            var truncated = count != source.Count;
+            var result = source.Take(count).ToList();
+            if (count != 0 && (omission || truncated)) result.Add(string.Empty);
+            if (omission) result.Add("RESULTS-OMITTED");
+            if (omission && truncated) result.Add(string.Empty);
+            if (truncated) result.Add("TRUNCATED");
+            if (result.Count <= maxLines && Encoding.UTF8.GetByteCount(string.Join("\n", result)) <= cap)
+                return string.Join("\n", result);
+        }
+        throw new InvalidOperationException("Minimum literal table must make suffix fit.");
+    }
+
+    private static void AddOracleField(List<string> lines, string? prefix, string value)
+    {
+        var split = value.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
+        lines.Add((prefix ?? string.Empty) + split[0]);
+        lines.AddRange(split.Skip(1));
     }
 
     [Fact]

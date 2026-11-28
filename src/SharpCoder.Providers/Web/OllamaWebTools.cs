@@ -114,12 +114,12 @@ public sealed class OllamaWebTools
         var result = await _client.SearchAsync(query, selected, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (!result.IsSuccess)
-            return await TransformFailureAsync(result.ErrorKind!.Value, cancellationToken).ConfigureAwait(false);
+            return await TransformFailureAsync(result.ErrorKind!.Value, int.MaxValue, cancellationToken).ConfigureAwait(false);
 
         var entries = result.GetRawData()!.GetRawResults();
         if (entries.Count == 0)
             return await TransformMessageAsync(
-                WebToolDisplayLiterals.NoResults, successfulEmpty: true, cancellationToken).ConfigureAwait(false);
+                WebToolDisplayLiterals.NoResults, successfulEmpty: true, int.MaxValue, cancellationToken).ConfigureAwait(false);
 
         var rows = new List<WebToolRenderer.SearchRow>(selected);
         foreach (var entry in entries.Take(selected))
@@ -157,53 +157,55 @@ public sealed class OllamaWebTools
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (maxLines <= 0)
-            return await TransformFailureAsync(WebToolErrorKind.Validation, cancellationToken).ConfigureAwait(false);
+            return await TransformFailureAsync(WebToolErrorKind.Validation, int.MaxValue, cancellationToken).ConfigureAwait(false);
         var selectedLines = Math.Min(maxLines ?? DefaultMaxLines, _maxFetchLines);
         var result = await _client.FetchAsync(url, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (!result.IsSuccess)
-            return await TransformFailureAsync(result.ErrorKind!.Value, cancellationToken).ConfigureAwait(false);
+            return await TransformFailureAsync(result.ErrorKind!.Value, selectedLines, cancellationToken).ConfigureAwait(false);
 
         var data = result.GetRawData()!;
         var rawLinks = data.GetRawLinks();
         if (data.GetRawTitle().Length == 0 && data.GetRawContent().Length == 0 && rawLinks.Count == 0)
             return await TransformMessageAsync(
-                WebToolDisplayLiterals.EmptyPage, successfulEmpty: true, cancellationToken).ConfigureAwait(false);
+                WebToolDisplayLiterals.EmptyPage, successfulEmpty: true, selectedLines, cancellationToken).ConfigureAwait(false);
 
         var title = await TransformFieldAsync(data.GetRawTitle(), cancellationToken).ConfigureAwait(false);
         if (title is null) return WebToolDisplayLiterals.TransformFailure;
         var content = await TransformFieldAsync(data.GetRawContent(), cancellationToken).ConfigureAwait(false);
         if (content is null) return WebToolDisplayLiterals.TransformFailure;
-        var links = new List<string>(rawLinks.Count);
+        var plan = WebToolRenderer.PlanFetch(title, content, _displayBytes, selectedLines);
         foreach (var rawLink in rawLinks)
         {
             var link = await TransformFieldAsync(rawLink, cancellationToken).ConfigureAwait(false);
             if (link is null) return WebToolDisplayLiterals.TransformFailure;
-            links.Add(link);
+            plan.AddLink(link);
         }
-        return WebToolRenderer.Fetch(title, content, links, _displayBytes, selectedLines);
+        return plan.Render();
     }
 
     private async Task<string> TransformFailureAsync(
         WebToolErrorKind kind,
+        int maxLines,
         CancellationToken cancellationToken)
     {
         var message = WebToolErrorMessages.For(kind);
         var transformed = await TransformFieldAsync(message, cancellationToken).ConfigureAwait(false);
         if (transformed is null) return WebToolDisplayLiterals.TransformFailure;
         if (string.IsNullOrWhiteSpace(transformed)) return WebToolDisplayLiterals.ToolRequestFailed;
-        return WebToolRenderer.Message(transformed, _displayBytes);
+        return WebToolRenderer.Message(transformed, _displayBytes, maxLines);
     }
 
     private async Task<string> TransformMessageAsync(
         string message,
         bool successfulEmpty,
+        int maxLines,
         CancellationToken cancellationToken)
     {
         var transformed = await TransformFieldAsync(message, cancellationToken).ConfigureAwait(false);
         if (transformed is null) return WebToolDisplayLiterals.TransformFailure;
         if (successfulEmpty && string.IsNullOrWhiteSpace(transformed)) return string.Empty;
-        return WebToolRenderer.Message(transformed, _displayBytes);
+        return WebToolRenderer.Message(transformed, _displayBytes, maxLines);
     }
 
     private async Task<string?> TransformFieldAsync(string value, CancellationToken callerToken)
@@ -223,12 +225,24 @@ public sealed class OllamaWebTools
 
     private static string ClipSnippet(string value)
     {
-        var builder = new StringBuilder(value.Length);
+        // Normalize while counting: CRLF is ONE logical scalar separator, never two clip slots.
+        // Capacity is bounded independently of the transformed input's potentially huge length.
+        var builder = new StringBuilder(Math.Min(value.Length, MaximumSnippetRunes * 2));
         var count = 0;
-        foreach (var rune in value.EnumerateRunes())
+        for (var index = 0; index < value.Length && count < MaximumSnippetRunes;)
         {
-            if (count == MaximumSnippetRunes) break;
-            builder.Append(rune.ToString());
+            if (value[index] == '\r' || value[index] == '\n')
+            {
+                if (value[index] == '\r' && index + 1 < value.Length && value[index + 1] == '\n') index++;
+                builder.Append('\n');
+                index++;
+                count++;
+                continue;
+            }
+
+            var rune = Rune.GetRuneAt(value, index);
+            builder.Append(rune);
+            index += rune.Utf16SequenceLength;
             count++;
         }
         return builder.ToString();

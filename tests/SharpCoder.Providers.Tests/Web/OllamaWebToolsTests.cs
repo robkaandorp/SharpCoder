@@ -216,13 +216,75 @@ public sealed class OllamaWebToolsTests
     [Fact]
     public async Task Search_ClipNormalizesCrBeforeRuneCount_AndDoesNotMarkTruncated()
     {
-        var input = new string('A', 499) + "\r\n" + "B";
+        var input = new string('a', 498) + "\r\n" + "Z";
         var tools = Tools(SearchOk("[{\"title\":\"T\",\"url\":\"U\",\"content\":\"" + input.Replace("\r", "\\r").Replace("\n", "\\n") + "\"}]"));
         var output = await tools.SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
-        var lines = output.Split('\n');
-        var content = lines[2]["Content: ".Length..] + "\n" + lines[3];
-        Assert.Equal(500, content.EnumerateRunes().Count());
+        Assert.EndsWith("Content: " + new string('a', 498) + "\nZ", output, StringComparison.Ordinal);
+        Assert.Equal(500, output.Split("Content: ")[1].EnumerateRunes().Count());
         Assert.DoesNotContain("TRUNCATED", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Search_ClipMixedCrAndCrlfWithSurrogatePairs_CountsNormalizedScalars()
+    {
+        var input = new string('a', 496) + "\r" + "\uD83D\uDE00" + "\r\n" + "Z";
+        var tools = Tools(SearchOk("[{\"title\":\"T\",\"url\":\"U\",\"content\":\"" + input.Replace("\r", "\\r").Replace("\n", "\\n") + "\"}]"));
+        var output = await tools.SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.EndsWith(new string('a', 496) + "\n\uD83D\uDE00\nZ", output, StringComparison.Ordinal);
+        Assert.Equal(500, output.Split("Content: ")[1].EnumerateRunes().Count());
+        Assert.DoesNotContain("TRUNCATED", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StructuralEmptyPage_MultilineTransform_UsesFetchMaxLines()
+    {
+        var seen = new List<string>();
+        var tools = Tools(FetchOk("{}"), (value, _) =>
+        {
+            seen.Add(value);
+            return Task.FromResult<string?>("one\ntwo\nthree\nfour");
+        });
+        Assert.Equal("TRUNCATED", await tools.FetchAsync("https://page.example.test", 1, TestContext.Current.CancellationToken));
+        Assert.Equal(WebToolDisplayLiterals.EmptyPage, Assert.Single(seen));
+    }
+
+    [Fact]
+    public async Task TypedFetchFailure_MultilineTransform_UsesFetchMaxLines()
+    {
+        var seen = new List<string>();
+        var tools = Tools(FailureHandler(WebToolErrorKind.HttpFailure), (value, _) =>
+        {
+            seen.Add(value);
+            return Task.FromResult<string?>("one\ntwo\nthree\nfour");
+        });
+        Assert.Equal("TRUNCATED", await tools.FetchAsync("https://page.example.test", 1, TestContext.Current.CancellationToken));
+        Assert.Equal(WebToolErrorMessages.HttpFailure, Assert.Single(seen));
+    }
+
+    [Fact]
+    public async Task FetchMessageWhitespaceRedaction_PreservesSuccessAndFailureDistinctionAtLineLimit()
+    {
+        var empty = Tools(FetchOk("{}"), (_, _) => Task.FromResult<string?>(" \n "));
+        Assert.Equal(string.Empty, await empty.FetchAsync("https://page.example.test", 1, TestContext.Current.CancellationToken));
+        var failed = Tools(FailureHandler(WebToolErrorKind.HttpFailure), (_, _) => Task.FromResult<string?>(" \n "));
+        Assert.Equal(WebToolDisplayLiterals.ToolRequestFailed,
+            await failed.FetchAsync("https://page.example.test", 1, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData(2, "one\ntwo")]
+    [InlineData(3, "one\ntwo")]
+    public async Task StructuralEmptyPage_LineLimitViableControls(int lines, string expected)
+    {
+        var tools = Tools(FetchOk("{}"), (_, _) => Task.FromResult<string?>("one\ntwo"));
+        Assert.Equal(expected, await tools.FetchAsync("https://page.example.test", lines, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task StructuralEmptyPage_ThreeLineMessageWithLimitThree_IsTruncated()
+    {
+        var tools = Tools(FetchOk("{}"), (_, _) => Task.FromResult<string?>("one\ntwo\nthree\nfour"));
+        Assert.Equal("one\n\nTRUNCATED", await tools.FetchAsync("https://page.example.test", 3, TestContext.Current.CancellationToken));
     }
 
     [Theory]
@@ -284,6 +346,22 @@ public sealed class OllamaWebToolsTests
         Assert.Equal(WebToolDisplayLiterals.TransformFailure, output);
         Assert.Equal(1, calls);
         Assert.DoesNotContain(SecretSentinel, output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Fetch_2048TransformedLinksTinyCap_BoundsRetainedOutputAndStillTransformsEveryLink()
+    {
+        var links = Enumerable.Range(0, 2048).Select(i => "L" + i).ToArray();
+        var body = "{\"title\":\"T\",\"content\":\"C\",\"links\":[" + string.Join(",", links.Select(link => "\"" + link + "\"")) + "]}";
+        var transforms = 0;
+        var tools = Tools(FetchOk(body), (value, _) =>
+        {
+            transforms++;
+            return Task.FromResult<string?>(value);
+        }, displayBytes: 34);
+        var output = await tools.FetchAsync("https://page.example.test", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("Title: T\nContent: C\n\nTRUNCATED", output);
+        Assert.Equal(2050, transforms);
     }
 
     [Fact]
