@@ -43,7 +43,6 @@ public class TurnStatusIndicatorTests
         {
             MarkdownMode = MarkdownMode.Full,
             RenderConsole = console,
-            EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
             StatusRefreshInterval = TimeSpan.FromSeconds(1),
         };
@@ -70,7 +69,6 @@ public class TurnStatusIndicatorTests
         {
             MarkdownMode = MarkdownMode.Full,
             RenderConsole = console,
-            EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
         };
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -94,7 +92,6 @@ public class TurnStatusIndicatorTests
         {
             MarkdownMode = MarkdownMode.Full,
             RenderConsole = console,
-            EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
             StatusRefreshInterval = TimeSpan.FromSeconds(1),
         };
@@ -125,7 +122,6 @@ public class TurnStatusIndicatorTests
         {
             MarkdownMode = MarkdownMode.Raw,
             RenderConsole = console,
-            EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
             StatusErrorWriter = diagnostics,
         };
@@ -215,7 +211,6 @@ public class TurnStatusIndicatorTests
         var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
         {
             InteractiveOverride = true,
-            EnableGenerationStatus = true,
         };
 
         status.NoteText(100);
@@ -284,7 +279,6 @@ public class TurnStatusIndicatorTests
             MarkdownMode = MarkdownMode.Live,
             RenderConsole = console,
             StatusInteractiveOverride = true,
-            EnableGenerationStatus = true,
             StatusClock = () => clock.Now,
         };
         using var cts = new CancellationTokenSource();
