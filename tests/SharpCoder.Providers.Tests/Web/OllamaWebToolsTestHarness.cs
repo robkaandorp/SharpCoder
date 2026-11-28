@@ -11,9 +11,10 @@ internal static class OllamaWebToolsTestHarness
         int displayBytes = OllamaWebTools.DefaultDisplayBytes,
         int maxFetchLines = OllamaWebTools.MaximumMaxLines,
         Func<string?>? accessor = null,
-        int maxResponseBytes = OllamaWebClientOptions.DefaultMaxResponseBytes)
+        int maxResponseBytes = OllamaWebClientOptions.DefaultMaxResponseBytes,
+        TimeProvider? timeProvider = null)
     {
-        var options = Options(handler, accessor: accessor, maxResponseBytes: maxResponseBytes);
+        var options = Options(handler, accessor: accessor, maxResponseBytes: maxResponseBytes, timeProvider: timeProvider);
         return new OllamaWebTools(new OllamaWebClient(options), new OllamaWebToolsOptions
         {
             OutputTransform = transform ?? ((value, _) => Task.FromResult<string?>(value)),

@@ -29,6 +29,27 @@ public sealed class Iteration3TransportRepairTests
         else Assert.True(result.IsSuccess);
     }
 
+    [Theory]
+    [InlineData(-1, false)] // 256 seconds at 2^55 Hz, one timestamp before the deadline
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public async Task Deadline_SignedTimestampCrossing_WidensBeforeSubtraction(
+        long boundaryOffset, bool expires)
+    {
+        var elapsedTimestamps = (1L << 63) + boundaryOffset; // 256 * 2^55 == 2^63
+        await using var window = await NanosecondWindow.StartAsync(
+            1L << 55, TimeSpan.FromSeconds(256), started: -(1L << 62));
+        await window.Handler.WaitForEntryAsync("signed timestamp crossing");
+        var timer = await window.Clock.WaitForTimerAsync();
+        Assert.Equal(TimeSpan.FromSeconds(256), timer.DueTime);
+        window.Clock.AdvanceTimestamps(elapsedTimestamps);
+        Assert.Equal((1L << 62) + boundaryOffset, window.Clock.GetTimestamp());
+        window.Handler.CompleteWithJson("{}");
+        var result = await window.Call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        if (expires) AssertFailure(result, WebToolErrorKind.Timeout);
+        else Assert.True(result.IsSuccess);
+    }
+
     [Fact]
     public async Task TimerDisposeAsync_OnSingleThreadContext_CompletesWithoutContinuationPump()
     {
@@ -43,24 +64,27 @@ public sealed class Iteration3TransportRepairTests
         })
         { IsBackground = true, Name = "web-timer-disposal-context" };
         thread.Start();
+        Exception? primaryFailure = null;
         try
         {
             await completion.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
+        catch (Exception exception)
+        {
+            primaryFailure = exception;
+        }
         finally
         {
-            // A sync-over-async mutant leaves RunAsync awaiting DisposeEntered on the context queue;
-            // process that diagnostic callback so it can release the gate and terminate cleanly.
-            if (!completion.Task.IsCompleted)
-            {
-                context.RunOne(TimeSpan.FromSeconds(1));
-                clock?.Timer?.ReleaseDispose();
-                await completion.Task.WaitAsync(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
-                Assert.Fail("Timer disposal blocked the caller's synchronization context.");
-            }
+            // Release FIRST so cleanup cannot itself block. Rescue any context-queued continuation,
+            // then unconditionally complete, join, and dispose without masking the primary result.
+            clock?.Timer?.ReleaseDispose();
+            if (!completion.Task.IsCompleted) context.RunOne(TimeSpan.FromSeconds(1));
             context.Complete();
-            Assert.True(thread.Join(TimeSpan.FromSeconds(10)), "The timer-disposal worker must be joined.");
+            var joined = thread.Join(TimeSpan.FromSeconds(10));
             context.Dispose();
+            if (primaryFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryFailure).Throw();
+            Assert.True(joined, "The timer-disposal worker must be joined.");
         }
     }
 
@@ -105,12 +129,14 @@ public sealed class Iteration3TransportRepairTests
         internal CancellationTokenSource Caller { get; } = new();
         internal Task<WebToolResult<WebFetchData>> Call { get; private set; } = null!;
 
-        internal static async Task<NanosecondWindow> StartAsync(long frequency, TimeSpan deadline)
+        internal static async Task<NanosecondWindow> StartAsync(
+            long frequency, TimeSpan deadline, long? started = null)
         {
             var window = new NanosecondWindow();
             try
             {
                 window.Clock.SetTimestampFrequency(frequency);
+                if (started is not null) window.Clock.SetTimestamp(started.Value);
                 var client = Create(Options(window.Handler, timeProvider: window.Clock, deadline: deadline));
                 window.Call = client.FetchAsync("https://page.example.test", window.Caller.Token);
                 await window.Handler.WaitForEntryAsync("nanosecond deadline setup");

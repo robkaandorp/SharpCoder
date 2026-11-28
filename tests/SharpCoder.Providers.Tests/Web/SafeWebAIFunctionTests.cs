@@ -355,6 +355,28 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Fact]
+    public void RegisteredPublicTool_GenericAndKeyedServiceQueries_NeverExposeInnerFunction()
+    {
+        var auxiliary = new object();
+        var keyed = new object();
+        var inner = new KeyedServiceFunction(auxiliary, keyed);
+        var registered = new SafeWebAIFunction(inner);
+        AITool publicTool = registered;
+
+        Assert.Same(registered, publicTool.GetService(typeof(SafeWebAIFunction)));
+        Assert.Same(registered, registered.GetService<SafeWebAIFunction>());
+        Assert.Same(registered, publicTool.GetService(typeof(AIFunction)));
+        Assert.Null(publicTool.GetService(typeof(SafeWebAIFunction), "key"));
+        Assert.Same(keyed, publicTool.GetService(typeof(AuxiliaryService), "key"));
+        Assert.Null(publicTool.GetService(typeof(AuxiliaryService), null)); // key-respecting absent-key control
+        Assert.Same(auxiliary, publicTool.GetService(typeof(AuxiliaryService), "other"));
+        Assert.Equal(3, inner.Calls);
+        Assert.All(inner.Queries, query => Assert.Equal(typeof(AuxiliaryService), query.Type));
+        Assert.Equal(new object?[] { "key", null, "other" }, inner.Queries.Select(query => query.Key));
+        Assert.NotSame(inner, publicTool.GetService(typeof(AIFunction)));
+    }
+
+    [Fact]
     public async Task CallerCancellation_PreCancelled_PropagatesOriginalTokenWithoutDelegateInvocation()
     {
         using var caller = new CancellationTokenSource();
@@ -437,35 +459,62 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Fact]
-    public async Task RegisteredFactoryDelegate_GenuineCallerCancellation_PreservesSameExceptionIdentity()
+    public async Task ActualRegisteredFactoryDelegates_GenuineCallerCancellation_PreserveSameExceptionIdentity()
     {
-        using var caller = new CancellationTokenSource();
-        var expected = new OperationCanceledException(
-            SecretSentinel, new SecretInvocationException(SecretSentinel), caller.Token);
-        var tool = new SafeWebAIFunction(AIFunctionFactory.Create((string query) =>
+        foreach (var name in new[] { "web_search", "web_fetch" })
         {
-            caller.Cancel();
-            throw expected;
-        }, "web_search"), requiredTextParameter: "query", optionalIntegerParameter: "max_results");
-        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.InvokeAsync(
-            new AIFunctionArguments(ValidArguments("web_search")), caller.Token).AsTask());
-        Assert.Same(expected, thrown);
-        Assert.Equal(caller.Token, thrown.CancellationToken);
+            using var caller = new CancellationTokenSource();
+            var expected = new OperationCanceledException(
+                SecretSentinel, new SecretInvocationException(SecretSentinel), caller.Token);
+            var handler = new GatedWebHandler();
+            var clock = new ThrowingTimestampProvider();
+            var tool = Tools(handler, timeProvider: clock).Tools.Cast<AIFunction>().Single(t => t.Name == name);
+            var call = tool.InvokeAsync(new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask();
+            await handler.WaitForEntryAsync($"actual {name} delegate cancellation identity");
+            clock.Fault = () =>
+            {
+                caller.Cancel();
+                throw expected; // after transport's caller check: the decorator must rethrow THIS instance
+            };
+            handler.ReleaseWithFallback();
+            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            Assert.Same(expected, thrown);
+            Assert.Equal(caller.Token, thrown.CancellationToken);
+            Assert.Equal(1, handler.SendCount);
+            Assert.Equal(1, clock.FaultCalls);
+        }
     }
 
     [Fact]
     public async Task ActualRegisteredWrapper_CallerCancellation_WinsOverUnrelatedSecretFault()
     {
-        using var caller = new CancellationTokenSource();
-        var handler = new CancellingWebHandler(new SecretInvocationException(SecretSentinel), caller.Cancel);
         foreach (var name in new[] { "web_search", "web_fetch" })
         {
-            var tool = Tools(handler).Tools.Cast<AIFunction>().Single(t => t.Name == name);
-            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.InvokeAsync(
-                new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask());
+            using var caller = new CancellationTokenSource(); // never reuse a cancelled source
+            using var unrelated = new CancellationTokenSource();
+            var secret = new OperationCanceledException(
+                SecretSentinel, new SecretInvocationException(SecretSentinel), unrelated.Token);
+            var handler = new GatedWebHandler();
+            var clock = new ThrowingTimestampProvider();
+            var tool = Tools(handler, timeProvider: clock).Tools.Cast<AIFunction>().Single(t => t.Name == name);
+            var call = tool.InvokeAsync(new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask();
+            await handler.WaitForEntryAsync($"actual {name} unrelated OCE decorator path");
+            clock.Fault = () =>
+            {
+                caller.Cancel();
+                throw secret; // after transport's caller check, not masked by handler cancellation
+            };
+            handler.ReleaseWithFallback();
+            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            Assert.NotSame(secret, thrown);
             Assert.Equal(caller.Token, thrown.CancellationToken);
             Assert.Null(thrown.InnerException);
+            Assert.Equal("The operation was canceled.", thrown.Message);
             Assert.DoesNotContain(SecretSentinel, thrown.ToString(), StringComparison.Ordinal);
+            Assert.Equal(1, handler.SendCount);
+            Assert.Equal(1, clock.FaultCalls);
         }
     }
 
@@ -627,6 +676,20 @@ public sealed class SafeWebAIFunctionTests
         }
     }
 
+    private sealed class ThrowingTimestampProvider : ManualWebTimeProvider
+    {
+        internal Action? Fault { get; set; }
+        internal int FaultCalls { get; private set; }
+        internal override void OnGetTimestamp()
+        {
+            var fault = Fault;
+            if (fault is null) return;
+            Fault = null;
+            FaultCalls++;
+            fault();
+        }
+    }
+
     private sealed class CancellingWebHandler(Exception exception, Action beforeThrow)
         : RecordingWebHandler((_, _) => Task.FromResult(Response(System.Net.HttpStatusCode.OK, JsonBody("{}"))))
     {
@@ -638,6 +701,28 @@ public sealed class SafeWebAIFunctionTests
             beforeThrow();
             throw exception;
         }
+    }
+
+    private sealed class AuxiliaryService;
+
+    private sealed class KeyedServiceFunction(object auxiliary, object keyed) : AIFunction
+    {
+        internal int Calls { get; private set; }
+        internal List<(Type Type, object? Key)> Queries { get; } = [];
+        public override string Name => "keyed-service";
+        public override string Description => "keyed-service";
+        public override object? GetService(Type serviceType, object? serviceKey = null)
+        {
+            Calls++;
+            Queries.Add((serviceType, serviceKey));
+            if (serviceType == typeof(SafeWebAIFunction)) return serviceKey is null ? null : this;
+            if (serviceType == typeof(AIFunction)) return this;
+            if (serviceType == typeof(object)) return null;
+            if (serviceType != typeof(AuxiliaryService)) return null;
+            return serviceKey switch { "key" => keyed, "other" => auxiliary, _ => null };
+        }
+        protected override ValueTask<object?> InvokeCoreAsync(
+            AIFunctionArguments arguments, CancellationToken cancellationToken) => new((object?)null);
     }
 
     private sealed class ObservingFunction : AIFunction

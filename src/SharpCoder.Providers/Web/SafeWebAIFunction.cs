@@ -68,8 +68,10 @@ internal sealed class SafeWebAIFunction : AIFunction
     {
         ArgumentNullException.ThrowIfNull(serviceType);
         if (serviceKey is null && serviceType.IsInstanceOfType(this)) return this;
+        if (serviceKey is not null && serviceType.IsInstanceOfType(this)) return null;
         var service = _inner.GetService(serviceType, serviceKey);
-        return ReferenceEquals(service, _inner) ? null : service;
+        // Never expose the wrapped invocation pipeline through a broader AIFunction service query.
+        return service is AIFunction ? null : service;
     }
 
     /// <summary>Routes compile-time generic service queries through the same containment boundary.</summary>

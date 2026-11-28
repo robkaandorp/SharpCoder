@@ -266,7 +266,6 @@ public sealed class WebRepairContractTests
     [InlineData("request")]
     [InlineData("response")]
     [InlineData("content")]
-    [InlineData("stream")]
     [InlineData("timer")]
     public async Task CleanupFault_DoesNotReplaceHttpFailure_AndOwnedResourcesAreReleased(string thrower)
     {
@@ -275,22 +274,66 @@ public sealed class WebRepairContractTests
         var handler = resources.CreateGatedHandler(HttpStatusCode.ServiceUnavailable);
         var client = Create(Options(handler, timeProvider: clock));
         var call = client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
-        await handler.WaitForEntryAsync("cleanup fault");
-        handler.ReleaseWith(HttpStatusCode.ServiceUnavailable);
-        await resources.ResponseCreated.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        resources.ThrowOnRequestDispose = thrower == "request";
-        resources.Response!.ThrowOnDispose = thrower == "response";
-        resources.Content!.ThrowOnDispose = thrower == "content";
-        resources.Stream!.ThrowOnDispose = thrower == "stream";
-        clock.ThrowOnTimerDispose = thrower == "timer";
-        var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        AssertFailure(result, WebToolErrorKind.HttpFailure);
-        AssertSafeMessage(result);
-        Assert.Equal(1, resources.RequestDisposeCalls);
-        Assert.Equal(1, resources.Response.DisposeCalls);
-        Assert.Equal(1, resources.Content.DisposeCalls);
-        Assert.Equal(0, resources.Stream.DisposeCalls); // non-success never opens/owns the body stream
-        Assert.Equal(1, clock.TimerDisposeCalls);
+        try
+        {
+            await handler.WaitForEntryAsync("cleanup fault");
+            resources.ArmCleanupFault(thrower);
+            clock.ThrowOnTimerDispose = thrower == "timer";
+            handler.ReleaseWith(HttpStatusCode.ServiceUnavailable);
+            await resources.ResponseCreated.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            AssertFailure(result, WebToolErrorKind.HttpFailure);
+            AssertSafeMessage(result);
+            Assert.Equal(1, resources.RequestDisposeCalls);
+            var response = Assert.IsType<ThrowingResponse>(resources.Response);
+            var content = Assert.IsType<ThrowingContent>(resources.Content);
+            Assert.Equal(1, response.DisposeCalls);
+            Assert.Equal(1, content.DisposeCalls);
+            Assert.NotNull(resources.Stream);
+            Assert.Equal(0, resources.Stream.DisposeCalls); // non-success never reads/disposes its body stream
+            Assert.Equal(0, resources.Stream.DisposeFaults);
+            Assert.Equal(1, clock.TimerDisposeCalls);
+            var observedFaults = thrower switch
+            {
+                "request" => resources.RequestDisposeFaults,
+                "response" => response.DisposeFaults,
+                "content" => content.DisposeFaults,
+                "timer" => clock.TimerDisposeFaults,
+                _ => throw new ArgumentOutOfRangeException(nameof(thrower)),
+            };
+            Assert.Equal(1, observedFaults); // exact selected request/response/content/timer throw
+        }
+        finally
+        {
+            handler.ReleaseWithFallback();
+        }
+    }
+
+    [Fact]
+    public async Task CleanupFault_DoesNotReplaceSuccess_ThrowingBodyStreamIsDisposedOnce()
+    {
+        var resources = new CleanupProbeResources();
+        var handler = resources.CreateGatedHandler(body: @"{""title"":""T""}");
+        var client = Create(Options(handler));
+        var call = client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+        try
+        {
+            await handler.WaitForEntryAsync("successful stream cleanup");
+            resources.ArmCleanupFault("stream");
+            handler.ReleaseWith(HttpStatusCode.OK);
+            await resources.ResponseCreated.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.True(result.IsSuccess);
+            Assert.Equal("T", result.GetRawData()!.GetRawTitle());
+            Assert.Equal(1, resources.Stream!.DisposeCalls);
+            Assert.Equal(1, resources.Stream.DisposeFaults);
+            Assert.Equal(1, resources.Content!.DisposeCalls);
+            Assert.Equal(1, resources.Response!.DisposeCalls);
+        }
+        finally
+        {
+            handler.ReleaseWithFallback();
+        }
     }
 
     [Fact]
@@ -302,14 +345,21 @@ public sealed class WebRepairContractTests
         using var caller = new CancellationTokenSource();
         var client = Create(Options(handler, timeProvider: clock));
         var call = client.FetchAsync("https://page.example.test", caller.Token);
-        await body.WaitForCompletedReadAsync();
-        clock.ThrowOnTimerDispose = true;
-        caller.Cancel();
-        body.ReleaseEof();
-        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
-        Assert.Equal(caller.Token, thrown.CancellationToken);
-        Assert.Equal(1, clock.TimerDisposeCalls);
+        try
+        {
+            await body.WaitForCompletedReadAsync();
+            clock.ThrowOnTimerDispose = true;
+            caller.Cancel();
+            body.ReleaseEof();
+            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+            Assert.Equal(caller.Token, thrown.CancellationToken);
+            Assert.Equal(1, clock.TimerDisposeCalls);
+        }
+        finally
+        {
+            body.ReleaseEof();
+        }
     }
 
     [Fact]
@@ -319,17 +369,25 @@ public sealed class WebRepairContractTests
         var handler = resources.CreateGatedHandler(body: @"{""title"":""T""}");
         var client = Create(Options(handler));
         var call = client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
-        await handler.WaitForEntryAsync("success cleanup");
-        handler.ReleaseWith(HttpStatusCode.OK);
-        await resources.ResponseCreated.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        resources.Response!.ThrowOnDispose = true;
-        resources.Content!.ThrowOnDispose = true;
-        resources.Stream!.ThrowOnDispose = true;
-        var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        Assert.True(result.IsSuccess);
-        Assert.Equal("T", result.GetRawData()!.GetRawTitle());
-        Assert.Equal(1, resources.Stream!.DisposeCalls);
-        Assert.Equal(1, resources.Content!.DisposeCalls);
-        Assert.Equal(1, resources.Response!.DisposeCalls);
+        try
+        {
+            await handler.WaitForEntryAsync("success cleanup");
+            resources.ArmCleanupFault("response");
+            handler.ReleaseWith(HttpStatusCode.OK);
+            await resources.ResponseCreated.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.True(result.IsSuccess);
+            Assert.Equal("T", result.GetRawData()!.GetRawTitle());
+            Assert.Equal(1, resources.Stream!.DisposeCalls);
+            Assert.Equal(1, resources.Content!.DisposeCalls);
+            Assert.Equal(1, resources.Response!.DisposeCalls);
+            Assert.Equal(1, resources.Response.DisposeFaults);
+            Assert.Equal(0, resources.Content!.DisposeFaults);
+            Assert.Equal(0, resources.Stream!.DisposeFaults);
+        }
+        finally
+        {
+            handler.ReleaseWithFallback();
+        }
     }
 }

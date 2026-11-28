@@ -28,7 +28,13 @@ internal class ManualWebTimeProvider : TimeProvider
         lock (_gate) return _now;
     }
 
-    public override long GetTimestamp() => Interlocked.Read(ref _utcTicks);
+    public override long GetTimestamp()
+    {
+        OnGetTimestamp();
+        return Interlocked.Read(ref _utcTicks);
+    }
+
+    internal virtual void OnGetTimestamp() { }
 
     public override long TimestampFrequency => Interlocked.Read(ref _timestampFrequency);
 
@@ -37,6 +43,8 @@ internal class ManualWebTimeProvider : TimeProvider
         Assert.True(frequency > 0);
         Interlocked.Exchange(ref _timestampFrequency, frequency);
     }
+
+    internal void SetTimestamp(long timestamp) => Interlocked.Exchange(ref _utcTicks, timestamp);
 
     internal void AdvanceTimestamps(long ticks) => Interlocked.Add(ref _utcTicks, ticks);
 
@@ -174,9 +182,14 @@ internal sealed class FaultingCleanupTimeProvider : ManualWebTimeProvider
 {
     internal bool ThrowOnTimerDispose { get; set; }
     internal int TimerDisposeCalls;
+    internal int TimerDisposeFaults { get; private set; }
     internal override void OnTimerDispose()
     {
         TimerDisposeCalls++;
-        if (ThrowOnTimerDispose) throw new IOException("TIMER_CLEANUP_SENTINEL");
+        if (ThrowOnTimerDispose)
+        {
+            TimerDisposeFaults++;
+            throw new IOException("TIMER_CLEANUP_SENTINEL");
+        }
     }
 }

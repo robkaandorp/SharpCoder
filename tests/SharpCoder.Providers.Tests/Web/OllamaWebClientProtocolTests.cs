@@ -52,6 +52,11 @@ public sealed class OllamaWebClientProtocolTests
     [InlineData("https:\\\\user:pass@web.example.test")]
     [InlineData("https:\\\\@web.example.test")]
     [InlineData("https:/\\@web.example.test/prefix")]
+    [InlineData("https:/\\web.example.test")]
+    [InlineData("https:\\/web.example.test/prefix")]
+    [InlineData("https:\\\\web.example.test")]
+    [InlineData("https:/\\web.example.test/a@b")]
+    [InlineData("HTTPS:\\\\web.example.test/prefix")]
     [InlineData("https://user%40name@web.example.test")]
     [InlineData("https:/\\user%40name@web.example.test")]
     [InlineData("https://%40@web.example.test")]
@@ -121,6 +126,34 @@ public sealed class OllamaWebClientProtocolTests
         Assert.Equal(fetchPath, handler.Requests[1].AbsolutePath);
         Assert.Equal("https", handler.Requests[0].Scheme);
         Assert.Equal("web.example.test", handler.Requests[0].Host);
+    }
+
+    [Theory]
+    [InlineData("https://[fe80::1%253]/a%2Fb@c", "https://[fe80::1%253]/a%2Fb@c/api/web_search", "https://[fe80::1%253]/a%2Fb@c/api/web_fetch")]
+    [InlineData("https://web.example.test/a%2Fb@c", "https://web.example.test/a%2Fb@c/api/web_search", "https://web.example.test/a%2Fb@c/api/web_fetch")]
+    public async Task BaseUri_OriginalDestinationProperties_ReachRealHandlerUnchanged(
+        string baseUri, string expectedSearch, string expectedFetch)
+    {
+        var handler = FetchOk();
+        var client = Create(Options(handler, baseUri: baseUri));
+        _ = await client.SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        var result = await client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+        Assert.True(result.IsSuccess);
+        Assert.Equal(2, handler.SendCount);
+        Assert.Equal(expectedSearch, handler.Requests[0].OriginalUri);
+        Assert.Equal(expectedFetch, handler.Requests[1].OriginalUri);
+        Assert.EndsWith("/a%2Fb@c/api/web_fetch", handler.Requests[1].Uri, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task BaseUri_CanonicalUppercaseScheme_RemainsAcceptedAndScopedIpv6IsNotRebuilt()
+    {
+        const string destination = "HTTPS://[fe80::1%253]/prefix/";
+        var handler = FetchOk();
+        var result = await Create(Options(handler, baseUri: destination))
+            .FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+        Assert.True(result.IsSuccess);
+        Assert.Equal(destination + "api/web_fetch", Assert.Single(handler.Requests).OriginalUri);
     }
 
     [Theory]

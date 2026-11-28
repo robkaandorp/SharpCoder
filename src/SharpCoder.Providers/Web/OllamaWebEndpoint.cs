@@ -27,8 +27,13 @@ internal static class OllamaWebEndpoint
         if (!string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The base URI must use HTTPS.");
 
-        // Parsed authority handles every slash/backslash spelling accepted by System.Uri. Include
-        // the empty delimiter itself so https://@host is rejected even though UserInfo is empty.
+        // System.Uri silently canonicalizes mixed slash/backslash authority introducers. Reject
+        // every noncanonical spelling before inspecting its lossy parsed representation.
+        var original = baseUri.OriginalString;
+        if (!original.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The base URI must use a canonical HTTPS authority introducer.");
+
+        // Include the empty delimiter so https://@host is rejected even though UserInfo is empty.
         // Encoded path data and a literal '@' in the path are outside these authority components.
         var escapedAuthority = baseUri.GetComponents(
             UriComponents.UserInfo | UriComponents.Host | UriComponents.Port, UriFormat.UriEscaped);
@@ -42,8 +47,9 @@ internal static class OllamaWebEndpoint
         var prefix = baseUri.GetComponents(UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
         if (prefix.Length != 0) prefix += "/";
 
-        var authority = baseUri.GetLeftPart(UriPartial.Authority);
-        var root = authority + "/" + prefix;
+        // Append to the FULL validated destination. Rebuilding authority through GetLeftPart drops
+        // an IPv6 scope identifier; OriginalString retains it as well as escaped path delimiters.
+        var root = original.TrimEnd('/') + "/";
         return (new Uri(root + SearchPath, UriKind.Absolute), new Uri(root + FetchPath, UriKind.Absolute));
     }
 }

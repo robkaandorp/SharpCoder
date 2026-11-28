@@ -138,7 +138,10 @@ public sealed class OllamaWebClient
 
         // This object is the sole request owner. A throwing cleanup is contained so it cannot mask
         // an already-established typed outcome or caller cancellation.
-        using var request = new SafeOwnedResource<HttpRequestMessage>(new HttpRequestMessage(HttpMethod.Post, endpoint));
+        // Supply the validated original string so HttpRequestMessage retains an IPv6 scope and
+        // escaped path delimiters instead of Uri's lossy authority canonicalization.
+        using var request = new SafeOwnedResource<HttpRequestMessage>(
+            new HttpRequestMessage(HttpMethod.Post, endpoint.OriginalString));
         request.Value.Headers.Remove("Authorization");
         request.Value.Headers.Authorization = new AuthenticationHeaderValue(BearerScheme, credential);
         request.Value.Content = new StringContent(requestJson, Encoding.UTF8, JsonMediaType);
@@ -409,7 +412,7 @@ public sealed class OllamaWebClient
             var now = _client._timeProvider.GetTimestamp();
             var frequency = _client._timeProvider.TimestampFrequency;
             // Exact cross-multiplication: no rounded TimeSpan conversion, overflow, or early expiry.
-            return (Int128)(now - _started) * TimeSpan.TicksPerSecond >=
+            return ((Int128)now - _started) * TimeSpan.TicksPerSecond >=
                    (Int128)_client._deadline.Ticks * frequency;
         }
     }

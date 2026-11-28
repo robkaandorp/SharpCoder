@@ -101,11 +101,15 @@ internal sealed class CleanupProbeResources
     internal Task ResponseCreated => _responseCreated.Task;
     internal HttpRequestMessage? Request { get; private set; }
     internal int RequestDisposeCalls => Volatile.Read(ref _requestDisposeCalls);
+    internal int RequestDisposeFaults { get; private set; }
     internal bool ThrowOnRequestDispose { get; set; }
     internal List<string> Releases { get; } = new();
     internal ThrowingResponse? Response { get; private set; }
     internal ThrowingContent? Content { get; private set; }
     internal ThrowingStream? Stream { get; private set; }
+    private string? _pendingCleanupThrower;
+
+    internal void ArmCleanupFault(string thrower) => _pendingCleanupThrower = thrower;
 
     internal GatedWebHandler CreateGatedHandler(HttpStatusCode status = HttpStatusCode.OK, string body = "{}")
     {
@@ -118,6 +122,10 @@ internal sealed class CleanupProbeResources
                 Stream = new ThrowingStream(this, Encoding.UTF8.GetBytes(body));
                 Content = new ThrowingContent(this, Stream);
                 Response = new ThrowingResponse(this, status).SetContent(Content);
+                ThrowOnRequestDispose = _pendingCleanupThrower == "request";
+                Response.ThrowOnDispose = _pendingCleanupThrower == "response";
+                Content.ThrowOnDispose = _pendingCleanupThrower == "content";
+                Stream.ThrowOnDispose = _pendingCleanupThrower == "stream";
                 _responseCreated.TrySetResult(true);
                 return Response;
             },
@@ -129,7 +137,11 @@ internal sealed class CleanupProbeResources
     {
         Record("request");
         Interlocked.Increment(ref _requestDisposeCalls);
-        if (ThrowOnRequestDispose) throw new IOException("REQUEST_CLEANUP_SENTINEL");
+        if (ThrowOnRequestDispose)
+        {
+            RequestDisposeFaults++;
+            throw new IOException("REQUEST_CLEANUP_SENTINEL");
+        }
     }
 }
 
@@ -149,6 +161,7 @@ internal sealed class ThrowingResponse(CleanupProbeResources owner, HttpStatusCo
 {
     private int _disposeCalls;
     public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+    public int DisposeFaults { get; private set; }
     public bool ThrowOnDispose { get; set; }
     public ThrowingResponse SetContent(ThrowingContent value) { Content = value; return this; }
     protected override void Dispose(bool disposing)
@@ -158,14 +171,19 @@ internal sealed class ThrowingResponse(CleanupProbeResources owner, HttpStatusCo
             if (Interlocked.Increment(ref _disposeCalls) == 1) owner.Record("response-start");
         }
         base.Dispose(disposing);
-        if (ThrowOnDispose) throw new IOException("RESPONSE_CLEANUP_SENTINEL");
+        if (ThrowOnDispose)
+        {
+            DisposeFaults++;
+            throw new IOException("RESPONSE_CLEANUP_SENTINEL");
+        }
     }
 }
 
-internal sealed class ThrowingContent(CleanupProbeResources owner, Stream stream) : PreopenedStreamContent(stream)
+    internal sealed class ThrowingContent(CleanupProbeResources owner, Stream stream) : PreopenedStreamContent(stream)
 {
     private int _disposeCalls;
     public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+    public int DisposeFaults { get; private set; }
     public bool ThrowOnDispose { get; set; }
     protected override void Dispose(bool disposing)
     {
@@ -174,7 +192,11 @@ internal sealed class ThrowingContent(CleanupProbeResources owner, Stream stream
             if (Interlocked.Increment(ref _disposeCalls) == 1) owner.Record("content");
         }
         base.Dispose(disposing);
-        if (ThrowOnDispose) throw new IOException("CONTENT_CLEANUP_SENTINEL");
+        if (ThrowOnDispose)
+        {
+            DisposeFaults++;
+            throw new IOException("CONTENT_CLEANUP_SENTINEL");
+        }
     }
 }
 
@@ -182,6 +204,7 @@ internal sealed class ThrowingStream(CleanupProbeResources owner, byte[] bytes) 
 {
     private int _disposeCalls;
     public int DisposeCalls => Volatile.Read(ref _disposeCalls);
+    public int DisposeFaults { get; private set; }
     public bool ThrowOnDispose { get; set; }
     protected override void Dispose(bool disposing)
     {
@@ -190,7 +213,11 @@ internal sealed class ThrowingStream(CleanupProbeResources owner, byte[] bytes) 
             if (Interlocked.Increment(ref _disposeCalls) == 1) owner.Record("stream");
         }
         base.Dispose(disposing);
-        if (ThrowOnDispose) throw new IOException("STREAM_CLEANUP_SENTINEL");
+        if (ThrowOnDispose)
+        {
+            DisposeFaults++;
+            throw new IOException("STREAM_CLEANUP_SENTINEL");
+        }
     }
 }
 

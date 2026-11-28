@@ -12,6 +12,7 @@ namespace SharpCoder.Providers.Tests.Web;
 internal sealed record RecordedWebRequest(
     HttpMethod Method,
     string Uri,
+    string OriginalUri,
     string Scheme,
     string Host,
     string AbsolutePath,
@@ -65,6 +66,7 @@ internal class RecordingWebHandler : HttpMessageHandler
         var snapshot = new RecordedWebRequest(
             request.Method,
             request.RequestUri?.ToString() ?? string.Empty,
+            request.RequestUri?.OriginalString ?? string.Empty,
             request.RequestUri?.Scheme ?? string.Empty,
             request.RequestUri?.Host ?? string.Empty,
             request.RequestUri?.AbsolutePath ?? string.Empty,
