@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
@@ -133,6 +134,24 @@ public sealed class OllamaWebToolsTests
         Assert.Equal(0, handler.SendCount);
         Assert.Equal(0, accessorCalls);
         Assert.Equal(WebToolErrorMessages.Validation, Assert.Single(seen));
+    }
+
+    [Fact]
+    public async Task Fetch_OmittedLinesUseOneHundred_WhileOnlyExplicitValueUsesHostCeiling()
+    {
+        var content = string.Join("\\n", Enumerable.Range(0, 120));
+        var body = "{\"title\":\"T\",\"content\":\"" + content + "\"}";
+        var omitted = await Tools(FetchOk(body), maxFetchLines: 7)
+            .FetchAsync("https://page.example.test", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(100, omitted.Split('\n').Length);
+        Assert.EndsWith("\n\nTRUNCATED", omitted, StringComparison.Ordinal);
+        Assert.Contains("\n96\n", omitted, StringComparison.Ordinal);
+        Assert.DoesNotContain("\n97\n", omitted, StringComparison.Ordinal);
+
+        var explicitOutput = await Tools(FetchOk(body), maxFetchLines: 7)
+            .FetchAsync("https://page.example.test", 100, TestContext.Current.CancellationToken);
+        Assert.Equal(7, explicitOutput.Split('\n').Length);
+        Assert.Equal("Title: T\nContent: 0\n1\n2\n3\n\nTRUNCATED", explicitOutput);
     }
 
     [Fact]
@@ -388,6 +407,121 @@ public sealed class OllamaWebToolsTests
         var output = await tools.FetchAsync("https://page.example.test", cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal("Title: T\nContent: C\n\nTRUNCATED", output);
         Assert.Equal(2050, transforms);
+    }
+
+    [Fact]
+    public async Task RegisteredAdapter_DiscardedTransformedFields_AreReclaimedBeforeLaterTransforms()
+    {
+        var observation = await ObserveDiscardedFetchFieldsAsync();
+        for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Yield();
+        }
+        // The invocation is deliberately still parked in L3's transform. The old parent-frame title,
+        // content, and earlier-link locals are observable here, not merely reclaimed at completion.
+        Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
+            "A discarded transformed field remained retained while the final transform was pending."));
+        observation.Release();
+        var result = await observation.Invocation;
+        // The final null is a deliberate late-failure control: prior partial output must be discarded.
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(result).GetString());
+        Assert.Equal(new[] { "T", "C", "L1", "L2", "L3" }, observation.Seen);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<RetentionObservation> ObserveDiscardedFetchFieldsAsync()
+    {
+        var body = "{\"title\":\"T\",\"content\":\"C\",\"links\":[\"L1\",\"L2\",\"L3\"]}";
+        var references = new List<WeakReference>();
+        var seen = new List<string>();
+        var finalTransform = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tools = Tools(FetchOk(body), (value, _) =>
+        {
+            seen.Add(value);
+            if (value == "L3")
+            {
+                finalEntered.TrySetResult(true);
+                return finalTransform.Task;
+            }
+            var transformed = new string('X', 100_000);
+            references.Add(new WeakReference(transformed));
+            return Task.FromResult<string?>(transformed);
+        }, displayBytes: OllamaWebTools.MinimumDisplayBytes);
+        var tool = Assert.IsType<SafeWebAIFunction>(tools.Tools.Single(t => t.Name == "web_fetch"));
+        var invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
+        {
+            ["url"] = "https://page.example.test",
+        }), TestContext.Current.CancellationToken).AsTask();
+        await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Equal(4, references.Count); // title, content, L1, and L2 precede the parked L3
+        return new RetentionObservation(invocation, references.ToArray(), seen,
+            () => finalTransform.TrySetResult(null));
+    }
+
+    private sealed record RetentionObservation(
+        Task<object?> Invocation,
+        WeakReference[] References,
+        List<string> Seen,
+        Action Release);
+
+    [Fact]
+    public async Task RegisteredAdapter_DiscardedSearchRows_AreReclaimedBeforeNextContentTransform()
+    {
+        var observation = await ObserveDiscardedSearchRowsAsync();
+        for (var attempt = 0; attempt < 20 && observation.References.Any(reference => reference.IsAlive); attempt++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            await Task.Yield();
+        }
+        Assert.All(observation.References, reference => Assert.False(reference.IsAlive,
+            "A transformed search field remained retained while the next row's content was pending."));
+        observation.Release();
+        var result = await observation.Invocation;
+        Assert.Equal(WebToolDisplayLiterals.TransformFailure, Assert.IsType<JsonElement>(result).GetString());
+        Assert.Equal(new[] { "T1", "U1", "C1", "T2", "U2", "C2" }, observation.Seen);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<RetentionObservation> ObserveDiscardedSearchRowsAsync()
+    {
+        var rows = string.Join(",", new[]
+        {
+            (Title: "T1", Url: "U1", Content: "C1"),
+            (Title: "T2", Url: "U2", Content: "C2"),
+        }.Select(row => "{" + string.Join(",",
+            Field("title", row.Title), Field("url", row.Url), Field("content", row.Content)) + "}"));
+        var references = new List<WeakReference>();
+        var seen = new List<string>();
+        var finalTransform = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tools = Tools(SearchOk("[" + rows + "]"), (value, _) =>
+        {
+            seen.Add(value);
+            if (value == "C2")
+            {
+                finalEntered.TrySetResult(true);
+                return finalTransform.Task;
+            }
+            var transformed = new string('X', 100_000);
+            references.Add(new WeakReference(transformed));
+            return Task.FromResult<string?>(transformed);
+        }, displayBytes: OllamaWebTools.MinimumDisplayBytes);
+        var tool = Assert.IsType<SafeWebAIFunction>(tools.Tools.Single(t => t.Name == "web_search"));
+        var invocation = tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>
+        {
+            ["query"] = "q",
+            ["max_results"] = 2,
+        }), TestContext.Current.CancellationToken).AsTask();
+        await finalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Equal(5, references.Count); // complete first row and the next title/URL are transient
+        return new RetentionObservation(invocation, references.ToArray(), seen,
+            () => finalTransform.TrySetResult(null));
     }
 
     [Fact]

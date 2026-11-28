@@ -116,42 +116,43 @@ internal sealed class SafeWebAIFunction : AIFunction
     {
         invocationArguments = arguments;
         if (_requiredTextParameter is null) return true;
-        var valid = TryGetValue(arguments, _requiredTextParameter, out var text) &&
-                    TryReadRequiredString(text) &&
-                    (_optionalIntegerParameter is null ||
-                     !TryGetValue(arguments, _optionalIntegerParameter, out var integer) ||
-                     TryReadInteger(integer, _integerIsNullable));
-        if (valid) return true;
+        // AIFunctionFactory binds these names ordinally. A differently-cased required key therefore
+        // remains missing, while a differently-cased optional key must not become bound here.
+        var requiredValid = arguments.TryGetValue(_requiredTextParameter, out var text) &&
+                            TryReadRequiredString(text);
+        var integerValid = _optionalIntegerParameter is null ||
+                           !arguments.TryGetValue(_optionalIntegerParameter, out var integer) ||
+                           TryReadInteger(integer, _integerIsNullable);
+        if (requiredValid && integerValid) return true;
 
-        var invalid = new Dictionary<string, object?>(arguments, StringComparer.Ordinal)
-        {
-            [_requiredTextParameter] = string.Empty,
-        };
-        if (_optionalIntegerParameter is not null) invalid.Remove(_optionalIntegerParameter);
+        // Validate each argument independently: a malformed required value must not erase a valid
+        // optional limit that the real delegate would otherwise bind and apply to Validation text.
+        var invalid = new Dictionary<string, object?>(arguments, StringComparer.Ordinal);
+        if (!requiredValid || !integerValid) invalid[_requiredTextParameter] = string.Empty;
+        if (!integerValid) invalid.Remove(_optionalIntegerParameter!);
         invocationArguments = new AIFunctionArguments(invalid);
         return false;
     }
 
-    private static bool TryGetValue(AIFunctionArguments arguments, string name, out object? value)
+    private static bool TryReadRequiredString(object? value)
     {
-        if (arguments.TryGetValue(name, out value)) return true;
-        foreach (var pair in arguments)
-            if (string.Equals(pair.Key, name, StringComparison.OrdinalIgnoreCase))
-            {
-                value = pair.Value;
-                return true;
-            }
-        value = null;
-        return false;
+        if (value is string text) return !string.IsNullOrWhiteSpace(text);
+        if (value is not JsonElement { ValueKind: JsonValueKind.String } element) return false;
+        try
+        {
+            // An already-parsed JsonElement can still contain malformed string data (for example an
+            // unpaired escaped surrogate). Treat that binding failure as Validation, not Unexpected.
+            return !string.IsNullOrWhiteSpace(element.GetString());
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
     }
-
-    private static bool TryReadRequiredString(object? value) => value switch
-    {
-        string text => !string.IsNullOrWhiteSpace(text),
-        JsonElement { ValueKind: JsonValueKind.String } element =>
-            !string.IsNullOrWhiteSpace(element.GetString()),
-        _ => false,
-    };
 
     private static bool TryReadInteger(object? value, bool nullable)
     {

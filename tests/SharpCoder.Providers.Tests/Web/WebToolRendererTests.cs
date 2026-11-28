@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using SharpCoder.Providers.Web;
 
 namespace SharpCoder.Providers.Tests.Web;
@@ -7,6 +8,24 @@ namespace SharpCoder.Providers.Tests.Web;
 public sealed class WebToolRendererTests
 {
     private static readonly WebToolRenderer.SearchRow Row = new("T", "U", "C");
+
+    [Fact]
+    public void Fetch_OversizedLink_BlocksLaterLink_AndReportsTruncation()
+    {
+        Assert.Equal("Title: T\nContent: C\nLinks:\n\nTRUNCATED",
+            Fetch("T", "C", [new string('L', 100), "L"], displayBytes: 64, maxLines: 10));
+        Assert.Equal("Title: T\nContent: C\nLinks:\nfirst\n\nTRUNCATED",
+            Fetch("T", "C", ["first\n" + new string('X', 100), "later"], displayBytes: 64, maxLines: 10));
+    }
+
+    [Theory]
+    [InlineData(42, "Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED")]
+    [InlineData(41, "Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED")]
+    [InlineData(43, "Title: T\nURL: U\nContent: C\n\nRESULTS-OMITTED")]
+    public void Search_OmissionBoundaries_UseExactSeparatorAndNoticeCost(int cap, string expected)
+    {
+        Assert.Equal(expected, WebToolRenderer.Search([Row], resultsOmitted: true, cap));
+    }
 
     [Fact]
     public void Fetch_Golden_TitleContentAndOneLink_IsExact()
@@ -313,6 +332,50 @@ public sealed class WebToolRendererTests
             }
         }
         Assert.Equal(875, cases);
+    }
+
+    [Fact]
+    public void LineRenderer_AfterPrefixFull_DoesNotAllocateDiscardedLineSubstrings()
+    {
+        var renderer = WebToolRenderer.CreateFetch(OllamaWebTools.MinimumDisplayBytes, 100);
+        renderer.AddField("Title: ", new string('T', 100));
+        var value = string.Join("\n", Enumerable.Repeat(new string('L', 2048), 64));
+        renderer.AddField(null, value); // establish the full-prefix state before measuring
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        renderer.AddField(null, value);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0, allocated);
+        Assert.Equal("TRUNCATED", renderer.Complete());
+        Assert.Equal(129, renderer.SourceLineCount);
+    }
+
+    [Fact]
+    public async Task RegisteredFetch_MatchesIndependentCompleteLinePrefixOracle()
+    {
+        var cases = 0;
+        var links = new[] { new string('L', 100), "L" };
+        foreach (var cap in new[] { 34, 35, 42, 43, 48, 64, 65, 90 })
+        foreach (var maxLines in new[] { 1, 2, 3, 5, 10 })
+        {
+            var tools = OllamaWebToolsTestHarness.Tools(
+                OllamaWebClientTestHarness.FetchOk(
+                    "{\"title\":\"T\",\"content\":\"C\",\"links\":[\"" + links[0] + "\",\"L\"]}"),
+                displayBytes: cap);
+            var tool = Assert.IsAssignableFrom<Microsoft.Extensions.AI.AIFunction>(tools.Tools.Single(t => t.Name == "web_fetch"));
+            var result = await tool.InvokeAsync(new Microsoft.Extensions.AI.AIFunctionArguments(
+                new Dictionary<string, object?>
+                {
+                    ["url"] = "https://page.example.test",
+                    ["max_lines"] = maxLines,
+                }), TestContext.Current.CancellationToken);
+            var json = Assert.IsType<JsonElement>(result);
+            var actual = json.GetString();
+            var expected = OracleFetch("T", "C", links, cap, maxLines);
+            Assert.True(expected == actual,
+                $"cap={cap} lines={maxLines}: expected [{expected.Replace("\n", "\\n")}] actual [{actual?.Replace("\n", "\\n")}]");
+            cases++;
+        }
+        Assert.Equal(40, cases);
     }
 
     private static string OracleFetch(string title, string content, string[] links, int cap, int maxLines)

@@ -123,18 +123,22 @@ public sealed class OllamaWebTools
             return await TransformMessageAsync(
                 WebToolDisplayLiterals.NoResults, successfulEmpty: true, int.MaxValue, cancellationToken).ConfigureAwait(false);
 
-        var rows = new List<WebToolRenderer.SearchRow>(selected);
+        var renderer = WebToolRenderer.CreateSearch(entries.Count > selected, _displayBytes);
+        var first = true;
         foreach (var entry in entries.Take(selected))
         {
-            var title = await TransformFieldAsync(entry.GetRawTitle(), cancellationToken).ConfigureAwait(false);
-            if (title is null) return WebToolDisplayLiterals.TransformFailure;
-            var url = await TransformFieldAsync(entry.GetRawUrl(), cancellationToken).ConfigureAwait(false);
-            if (url is null) return WebToolDisplayLiterals.TransformFailure;
-            var content = await TransformFieldAsync(entry.GetRawContent(), cancellationToken).ConfigureAwait(false);
-            if (content is null) return WebToolDisplayLiterals.TransformFailure;
-            rows.Add(new WebToolRenderer.SearchRow(title, url, ClipSnippet(content)));
+            if (!first) renderer.Add(string.Empty);
+            first = false;
+            if (!await TransformAndConsumeAsync(
+                    entry.GetRawTitle(), WebToolDisplayLiterals.TitlePrefix, renderer, cancellationToken)
+                    .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
+            if (!await TransformAndConsumeAsync(
+                    entry.GetRawUrl(), WebToolDisplayLiterals.UrlPrefix, renderer, cancellationToken)
+                    .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
+            if (!await TransformAndConsumeSnippetAsync(entry.GetRawContent(), renderer, cancellationToken)
+                    .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
         }
-        return WebToolRenderer.Search(rows, entries.Count > selected, _displayBytes);
+        return renderer.Complete();
     }
 
     /// <summary>
@@ -160,7 +164,7 @@ public sealed class OllamaWebTools
         cancellationToken.ThrowIfCancellationRequested();
         if (maxLines <= 0)
             return await TransformFailureAsync(WebToolErrorKind.Validation, int.MaxValue, cancellationToken).ConfigureAwait(false);
-        var selectedLines = Math.Min(maxLines ?? DefaultMaxLines, _maxFetchLines);
+        var selectedLines = maxLines is null ? DefaultMaxLines : Math.Min(maxLines.Value, _maxFetchLines);
         var result = await _client.FetchAsync(url, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (!result.IsSuccess)
@@ -172,18 +176,20 @@ public sealed class OllamaWebTools
             return await TransformMessageAsync(
                 WebToolDisplayLiterals.EmptyPage, successfulEmpty: true, selectedLines, cancellationToken).ConfigureAwait(false);
 
-        var title = await TransformFieldAsync(data.GetRawTitle(), cancellationToken).ConfigureAwait(false);
-        if (title is null) return WebToolDisplayLiterals.TransformFailure;
-        var content = await TransformFieldAsync(data.GetRawContent(), cancellationToken).ConfigureAwait(false);
-        if (content is null) return WebToolDisplayLiterals.TransformFailure;
-        var plan = WebToolRenderer.PlanFetch(title, content, _displayBytes, selectedLines);
+        var renderer = WebToolRenderer.CreateFetch(_displayBytes, selectedLines);
+        if (!await TransformAndConsumeAsync(
+                data.GetRawTitle(), WebToolDisplayLiterals.TitlePrefix, renderer, cancellationToken)
+                .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
+        if (!await TransformAndConsumeAsync(
+                data.GetRawContent(), WebToolDisplayLiterals.ContentPrefix, renderer, cancellationToken)
+                .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
+        if (rawLinks.Count != 0) renderer.Add(WebToolDisplayLiterals.LinksHeading);
         foreach (var rawLink in rawLinks)
         {
-            var link = await TransformFieldAsync(rawLink, cancellationToken).ConfigureAwait(false);
-            if (link is null) return WebToolDisplayLiterals.TransformFailure;
-            plan.AddLink(link);
+            if (!await TransformAndConsumeAsync(rawLink, prefix: null, renderer, cancellationToken)
+                    .ConfigureAwait(false)) return WebToolDisplayLiterals.TransformFailure;
         }
-        return plan.Render();
+        return renderer.Complete();
     }
 
     private async Task<string> TransformFailureAsync(
@@ -223,6 +229,38 @@ public sealed class OllamaWebTools
         }
         callerToken.ThrowIfCancellationRequested();
         return transformed;
+    }
+
+    private Task<bool> TransformAndConsumeAsync(
+        string value,
+        string? prefix,
+        WebToolRenderer.LineRenderer renderer,
+        CancellationToken callerToken) =>
+        TransformAndConsumeCoreAsync(value, prefix, renderer, callerToken);
+
+    // Keeping the large returned string in this child frame lets it become unreachable before the
+    // parent adapter awaits its next transform; no complete transformed row or link list is built.
+    private async Task<bool> TransformAndConsumeCoreAsync(
+        string value,
+        string? prefix,
+        WebToolRenderer.LineRenderer renderer,
+        CancellationToken callerToken)
+    {
+        var transformed = await TransformFieldAsync(value, callerToken).ConfigureAwait(false);
+        if (transformed is null) return false;
+        renderer.AddField(prefix, transformed);
+        return true;
+    }
+
+    private async Task<bool> TransformAndConsumeSnippetAsync(
+        string value,
+        WebToolRenderer.LineRenderer renderer,
+        CancellationToken callerToken)
+    {
+        var transformed = await TransformFieldAsync(value, callerToken).ConfigureAwait(false);
+        if (transformed is null) return false;
+        renderer.AddField(WebToolDisplayLiterals.ContentPrefix, ClipSnippet(transformed));
+        return true;
     }
 
     private static string ClipSnippet(string value)

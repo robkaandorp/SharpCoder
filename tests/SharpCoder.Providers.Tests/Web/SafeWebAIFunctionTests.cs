@@ -129,6 +129,92 @@ public sealed class SafeWebAIFunctionTests
         Assert.Equal(0, handler.SendCount);
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("null")]
+    [InlineData("wrong-kind")]
+    [InlineData("blank")]
+    public async Task InvalidRequiredFetchText_PreservesIndependentOneLineBudget(string invalidKind)
+    {
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var transforms = new List<string>();
+        var arguments = new Dictionary<string, object?> { ["max_lines"] = 1 };
+        if (invalidKind != "missing") arguments["url"] = invalidKind switch
+        {
+            "null" => null,
+            "wrong-kind" => 42,
+            _ => " \t",
+        };
+        var result = await Invoke(Tools(handler, (value, _) =>
+        {
+            transforms.Add(value);
+            return Task.FromResult<string?>("first\nsecond");
+        }, accessor: () => { credentialReads++; return Credential; }), "web_fetch", arguments);
+        Assert.Equal("TRUNCATED", result);
+        Assert.Equal(WebToolErrorMessages.Validation, Assert.Single(transforms));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
+
+        var control = await Invoke(Tools(SearchOk(), (value, _) => Task.FromResult<string?>(value)),
+            "web_fetch", new() { ["url"] = "https://page.example.test", ["max_lines"] = 1 });
+        Assert.Equal(WebToolDisplayLiterals.EmptyPage, control);
+    }
+
+    [Fact]
+    public async Task InvalidRequiredFetchText_PreservesExistingTypedTransformFailureRules()
+    {
+        foreach (var throwing in new[] { false, true })
+        {
+            var handler = SearchOk();
+            var credentialReads = 0;
+            var result = await Invoke(Tools(handler, (_, _) => throwing
+                ? throw new InvalidOperationException(SecretSentinel)
+                : Task.FromResult<string?>(null), accessor: () => { credentialReads++; return Credential; }),
+                "web_fetch", new() { ["url"] = " ", ["max_lines"] = 1 });
+            Assert.Equal(WebToolDisplayLiterals.TransformFailure, result);
+            Assert.Equal(0, credentialReads);
+            Assert.Equal(0, handler.SendCount);
+        }
+    }
+
+    [Fact]
+    public async Task DifferentlyCasedRequiredAndOptionalNames_MatchOrdinalFactoryBinding()
+    {
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var tools = Tools(handler, accessor: () => { credentialReads++; return Credential; });
+        var required = new Dictionary<string, object?>(StringComparer.Ordinal) { ["QUERY"] = "q" };
+        Assert.Equal(WebToolErrorMessages.Validation, await Invoke(tools, "web_search", required));
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
+
+        Assert.Equal("No results found.", await Invoke(tools, "web_search",
+            new Dictionary<string, object?>(StringComparer.Ordinal) { ["query"] = "q", ["MAX_RESULTS"] = 2 }));
+        Assert.Equal(1, handler.SendCount);
+        Assert.Equal(5, JsonDocument.Parse(handler.Requests[0].Body).RootElement.GetProperty("max_results").GetInt32());
+    }
+
+    [Fact]
+    public async Task MalformedParsedRequiredString_IsValidation_WhileGenuineInnerFaultRemainsUnexpected()
+    {
+        using var document = JsonDocument.Parse("{\"query\":\"\\uD800\"}");
+        var handler = SearchOk();
+        var credentialReads = 0;
+        var malformed = await Invoke(Tools(handler, accessor: () => { credentialReads++; return Credential; }),
+            "web_search", new() { ["query"] = document.RootElement.GetProperty("query").Clone() });
+        Assert.Equal(WebToolErrorMessages.Validation, malformed);
+        Assert.Equal(0, credentialReads);
+        Assert.Equal(0, handler.SendCount);
+
+        var fault = new ThrowingFunction(new InvalidOperationException(SecretSentinel));
+        var wrapped = new SafeWebAIFunction(fault, requiredTextParameter: "query", optionalIntegerParameter: "max_results");
+        Assert.Equal(WebToolDisplayLiterals.UnexpectedToolFailure,
+            await wrapped.InvokeAsync(Arguments(("query", "q")), TestContext.Current.CancellationToken));
+        Assert.Equal(1, fault.Calls);
+        Assert.Equal(0, handler.SendCount);
+    }
+
     [Fact]
     public async Task RegisteredWrapper_UnexpectedTransformFault_UsesFixedFallbackWhileMalformedValueIsValidation()
     {
@@ -529,11 +615,13 @@ public sealed class SafeWebAIFunctionTests
 
     private sealed class ThrowingFunction(Exception exception, Action? beforeThrow = null) : AIFunction
     {
+        internal int Calls { get; private set; }
         public override string Name => "throwing";
         public override string Description => "throwing";
         protected override ValueTask<object?> InvokeCoreAsync(
             AIFunctionArguments arguments, CancellationToken cancellationToken)
         {
+            Calls++;
             beforeThrow?.Invoke();
             return ValueTask.FromException<object?>(exception);
         }
