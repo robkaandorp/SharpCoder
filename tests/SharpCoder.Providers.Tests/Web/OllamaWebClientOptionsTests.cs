@@ -226,61 +226,11 @@ public sealed class OllamaWebClientOptionsTests
         }
     }
 
-    /// <summary>
-    /// ITERATION 1 DESIGN CONFIRMATION (explicitly NOT an implementation): the future registered
-    /// invocation boundary is a Providers-owned <see cref="AIFunction"/> decorator following
-    /// SharpCoder's <c>ToolAuthorizationGuard.AuthorizedAIFunction</c> precedent. It wraps the INNER
-    /// function's <c>InvokeAsync</c>, preserves all schema metadata, propagates caller cancellation,
-    /// and returns the fixed <c>Unexpected tool failure.</c> for unexpected binding/invocation faults.
-    /// It is NOT an HTTP/client abstraction and requires NO SharpCoder core reference:
-    /// <see cref="AIFunctionFactory"/> / <see cref="AIFunction"/> already ship with this project's
-    /// existing Microsoft.Extensions.AI dependency. Iteration 3 will implement and verify it.
-    /// </summary>
     [Fact]
-    public void FutureInvocationDesign_ProvidersOwnedAIFunctionDecorator_IsFeasibleWithoutCoreReference()
+    public void ProvidersInvocationDecorator_HasNoSharpCoderCoreDependency()
     {
         var referenced = typeof(OllamaWebClient).Assembly.GetReferencedAssemblies().Select(n => n.Name).ToArray();
         Assert.Contains("Microsoft.Extensions.AI.Abstractions", referenced);
         Assert.DoesNotContain("SharpCoder", referenced);
-
-        // AIFunction is the decorator base type; AIFunctionFactory.Create produces an inner function
-        // whose InvokeAsync can be wrapped by a decorator with the same schema metadata.
-        var inner = AIFunctionFactory.Create(
-            (string query) => "ok",
-            "probe",
-            "Design-confirmation probe only; never registered in this iteration.");
-        Assert.IsAssignableFrom<AIFunction>(inner);
-        Assert.Equal("probe", inner.Name);
-        Assert.False(string.IsNullOrEmpty(inner.Description));
-        Assert.True(inner.JsonSchema.ValueKind == System.Text.Json.JsonValueKind.Object);
-
-        // Schema-metadata surface that the future decorator must forward unchanged.
-        _ = inner.Name;
-        _ = inner.Description;
-        _ = inner.JsonSchema;
-        _ = inner.ReturnJsonSchema;
-        _ = inner.UnderlyingMethod;
-        _ = inner.JsonSerializerOptions;
-        _ = inner.AdditionalProperties;
-        Assert.Equal("Unexpected tool failure.", WebInvocationDesignNotes.FixedFallback);
     }
-}
-
-/// <summary>
-/// Iteration-1-only design notes for the deferred registered invocation boundary. No behavior is
-/// implemented here: iteration 3 adds the real decorator and its security matrix.
-/// </summary>
-internal static class WebInvocationDesignNotes
-{
-    internal const string FixedFallback = "Unexpected tool failure.";
-
-    // The decorator contract (deferred, iteration 3):
-    //   * Providers-owned subtype of Microsoft.Extensions.AI.AIFunction.
-    //   * InvokeCoreAsync wraps inner.InvokeAsync(AIFunctionArguments, CancellationToken).
-    //   * Forwards Name, Description, JsonSchema, ReturnJsonSchema, UnderlyingMethod,
-    //     JsonSerializerOptions, AdditionalProperties, GetService, ToString.
-    //   * Caller OperationCanceledException propagates unchanged (never a fallback).
-    //   * Every other unexpected binding/invocation fault returns exactly FixedFallback;
-    //     no dynamic type/message/log text is ever included.
-    //   * It is NOT an HTTP/client abstraction. No SharpCoder core reference is added.
 }

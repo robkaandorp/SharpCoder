@@ -53,60 +53,42 @@ internal static class WebToolRenderer
 
     private static string Render(List<string> source, int displayBytes, int maxLines, bool omission)
     {
-        // First try the complete source: an exact fit must not pay for an unused notice.
-        if (Fits(source, [], displayBytes, maxLines) && !omission)
-            return string.Join("\n", source);
+        // First try every source line with only the notices that are actually required. An exact
+        // complete fit must not pay for an unused TRUNCATED notice.
+        var omissionSuffix = omission
+            ? new List<string> { WebToolDisplayLiterals.ResultsOmitted }
+            : [];
+        if (Fits(source, omissionSuffix, displayBytes, maxLines))
+            return JoinWithSuffix(source, omissionSuffix);
 
-        var retained = new List<string>();
-        var bytes = 0;
-        var truncated = false;
-        foreach (var line in source)
-        {
-            var nextBytes = bytes + (retained.Count == 0 ? 0 : 1) + Utf8(line);
-            var candidate = new List<string>(retained) { line };
-            var reserved = new List<string>();
-            if (omission) reserved.Add(WebToolDisplayLiterals.ResultsOmitted);
-            if (omission) reserved.Add(string.Empty);
-            reserved.Add(WebToolDisplayLiterals.Truncated);
-            if (candidate.Count > maxLines || nextBytes > displayBytes || !Fits(candidate, reserved, displayBytes, maxLines))
-            {
-                truncated = true;
-                break;
-            }
-            retained = candidate;
-            bytes = nextBytes;
-        }
-
+        // Truncation is now certain. Backtrack to the longest source prefix that fits TOGETHER with
+        // the final suffix. Removing only complete lines preserves every joining LF and separator in
+        // the exact string.Join serialization; the bounded suffix alone always fits by contract.
         var suffix = new List<string>();
         if (omission) suffix.Add(WebToolDisplayLiterals.ResultsOmitted);
-        if (omission && truncated) suffix.Add(string.Empty);
-        if (truncated) suffix.Add(WebToolDisplayLiterals.Truncated);
-        while (retained.Count != 0 && !Fits(retained, suffix, displayBytes, maxLines))
-            RemoveLast(retained, ref bytes);
-        if (retained.Count != 0) Add(retained, ref bytes, string.Empty);
-        foreach (var line in suffix) Add(retained, ref bytes, line);
-        return string.Join("\n", retained);
+        if (omission) suffix.Add(string.Empty);
+        suffix.Add(WebToolDisplayLiterals.Truncated);
+
+        var retained = new List<string>(source);
+        while (!Fits(retained, suffix, displayBytes, maxLines))
+            retained.RemoveAt(retained.Count - 1);
+        return JoinWithSuffix(retained, suffix);
+    }
+
+    private static string JoinWithSuffix(List<string> retained, List<string> suffix)
+    {
+        var result = new List<string>(retained);
+        if (result.Count != 0 && result[^1].Length != 0 && suffix.Count != 0) result.Add(string.Empty);
+        result.AddRange(suffix);
+        return string.Join("\n", result);
     }
 
     private static bool Fits(List<string> retained, List<string> suffix, int displayBytes, int maxLines)
     {
         var result = new List<string>(retained);
-        if (result.Count != 0 && suffix.Count != 0) result.Add(string.Empty);
+        if (result.Count != 0 && result[^1].Length != 0 && suffix.Count != 0) result.Add(string.Empty);
         result.AddRange(suffix);
         return result.Count <= maxLines && Utf8(string.Join("\n", result)) <= displayBytes;
-    }
-
-    private static void Add(List<string> lines, ref int bytes, string line)
-    {
-        bytes += (lines.Count == 0 ? 0 : 1) + Utf8(line);
-        lines.Add(line);
-    }
-
-    private static void RemoveLast(List<string> lines, ref int bytes)
-    {
-        var index = lines.Count - 1;
-        bytes -= Utf8(lines[index]) + (index == 0 ? 0 : 1);
-        lines.RemoveAt(index);
     }
 
     private static int Utf8(string value) => Encoding.UTF8.GetByteCount(value);

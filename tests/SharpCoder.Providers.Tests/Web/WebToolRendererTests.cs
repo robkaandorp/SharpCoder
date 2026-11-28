@@ -135,19 +135,61 @@ public sealed class WebToolRendererTests
     [Fact]
     public void Fetch_MultibyteOneByteShort_DropsWholeLineWithoutSplittingUtf8()
     {
-        const string full = "Title: é\nContent: C";
+        const string full = "Title: é\nContent: CC";
         var cap = Encoding.UTF8.GetByteCount(full);
-        Assert.Equal(full, Fetch("é", "C", [], displayBytes: cap));
-        Assert.Equal("Title: é\n\nTRUNCATED", Fetch("é", "C", [], displayBytes: cap - 1));
+        Assert.Equal(full, Fetch("é", "CC", [], displayBytes: cap));
+        Assert.Equal("Title: é\n\nTRUNCATED", Fetch("é", "CC", [], displayBytes: cap - 1));
     }
 
     [Fact]
     public void Fetch_ByteCap_JoiningLfAlsoRequiresCapacity()
     {
-        const string full = "Title: T\nContent: ";
+        const string full = "Title: T\nContent: CC";
         var cap = Encoding.UTF8.GetByteCount(full);
-        Assert.Equal(full, Fetch("T", "", [], displayBytes: cap));
-        Assert.Equal("Title: T\n\nTRUNCATED", Fetch("T", "", [], displayBytes: cap - 1));
+        Assert.Equal(full, Fetch("T", "CC", [], displayBytes: cap));
+        Assert.Equal("Title: T\n\nTRUNCATED", Fetch("T", "CC", [], displayBytes: cap - 1));
+    }
+
+    [Fact]
+    public void Fetch_TruncationBoundaries_RetainLongestWholeLinePrefixAtExactFitAndOneByteShort()
+    {
+        const string title = "Title: T";
+        const string retained = title + "\n\nTRUNCATED";
+        var cap = Encoding.UTF8.GetByteCount(retained);
+        Assert.Equal(retained, Fetch("T", "CC", [], displayBytes: cap));
+        Assert.Equal(retained, Fetch("T", "CCC", [], displayBytes: cap));
+        Assert.Equal("TRUNCATED", Fetch("T", "CC", [], displayBytes: cap - 1));
+        Assert.Equal("TRUNCATED", Fetch("éééé", "CC", [], displayBytes: 16));
+    }
+
+    [Fact]
+    public void Fetch_IterativeBacktracking_RemovesOnlyLinesNeededForTheFinalSuffix()
+    {
+        const string retained = "Title: T\nContent: C\n\nTRUNCATED";
+        var cap = Encoding.UTF8.GetByteCount(retained);
+        Assert.Equal(retained, Fetch("T", "C", [new string('L', 20)], displayBytes: cap));
+        Assert.Equal("Title: T\n\nTRUNCATED", Fetch("T", "C", [new string('L', 20)], displayBytes: cap - 1));
+        Assert.Equal("Title: T\nContent: C\n\nTRUNCATED",
+            Fetch("T", "C\n", [new string('L', 20)], displayBytes: cap + 1));
+    }
+
+    [Fact]
+    public void Search_TruncationBoundaries_KeepOmissionBeforeTruncatedAtEveryNeighbor()
+    {
+        const string retained = "Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED";
+        var cap = Encoding.UTF8.GetByteCount(retained);
+        Assert.Equal(retained, WebToolRenderer.Search([Row], true, cap));
+        Assert.Equal("RESULTS-OMITTED\n\nTRUNCATED", WebToolRenderer.Search([Row], true, cap - 1));
+        Assert.Equal("RESULTS-OMITTED\n\nTRUNCATED", WebToolRenderer.Search([Row], true, 26));
+    }
+
+    [Fact]
+    public void Fetch_JoiningLfAndFinalEmptyLineBoundaries_AreCountedExactly()
+    {
+        const string withEmpty = "Title: T\nContent: CC\n";
+        Assert.Equal(withEmpty, Fetch("T", "CC\n", [], displayBytes: Encoding.UTF8.GetByteCount(withEmpty)));
+        Assert.Equal("Title: T\n\nTRUNCATED",
+            Fetch("T", "CC\n", [], displayBytes: Encoding.UTF8.GetByteCount("Title: T\n\nTRUNCATED")));
     }
 
     [Fact]
