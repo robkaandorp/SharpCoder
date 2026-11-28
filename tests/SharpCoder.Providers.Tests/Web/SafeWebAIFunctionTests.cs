@@ -190,6 +190,31 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Fact]
+    public async Task RegisteredWrapper_CustomComparerExtraKeyCollisions_DoNotReplaceValidation()
+    {
+        var handler = FetchOk("{\"title\":\"\",\"content\":\"first\\nsecond\"}");
+        var credentialReads = 0;
+        var arguments = new Dictionary<string, object?>(new RecognizedOrReferenceComparer())
+        {
+            ["url"] = "https://page.example.test",
+            ["MAX_LINES"] = 1,
+            [new string(['e', 'x', 't', 'r', 'a'])] = new object(),
+            [new string(['e', 'x', 't', 'r', 'a'])] = new object(),
+        };
+        var tools = Tools(handler, (value, _) => Task.FromResult<string?>(
+            value == WebToolErrorMessages.Validation ? "first\nsecond" : value),
+            accessor: () => { credentialReads++; return Credential; });
+
+        Assert.Equal("TRUNCATED", await Invoke(tools, "web_fetch", arguments));
+        Assert.Equal(1, credentialReads);
+        Assert.Equal(1, handler.SendCount);
+        arguments["url"] = " "; // only required text changes; the valid MAX_LINES budget remains
+        Assert.Equal("TRUNCATED", await Invoke(tools, "web_fetch", arguments));
+        Assert.Equal(1, credentialReads);
+        Assert.Equal(1, handler.SendCount);
+    }
+
+    [Fact]
     public async Task InvalidRequiredFetchText_PreservesExistingTypedTransformFailureRules()
     {
         foreach (var throwing in new[] { false, true })
@@ -763,6 +788,22 @@ public sealed class SafeWebAIFunctionTests
     }
 
     private static string ThrowSecret(string query) => throw new SecretInvocationException(SecretSentinel);
+
+    private sealed class RecognizedOrReferenceComparer : IEqualityComparer<string>
+    {
+        public bool Equals(string? x, string? y)
+        {
+            if (x is null || y is null) return ReferenceEquals(x, y);
+            if (x == "url" || y == "url") return x == "url" && y == "url";
+            if (IsLineBudget(x) && IsLineBudget(y)) return true;
+            return ReferenceEquals(x, y);
+        }
+        public int GetHashCode(string value) => value == "url" ? 1
+            : IsLineBudget(value) ? 2
+            : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(value);
+        private static bool IsLineBudget(string value) =>
+            value == "max_lines" || value == "MAX_LINES";
+    }
 
     private sealed class SecretInvocationException(string message) : InvalidOperationException(message);
 

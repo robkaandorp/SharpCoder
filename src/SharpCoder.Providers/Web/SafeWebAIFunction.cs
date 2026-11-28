@@ -118,26 +118,33 @@ internal sealed class SafeWebAIFunction : AIFunction
     {
         invocationArguments = arguments;
         if (_requiredTextParameter is null) return true;
-        // AIFunctionFactory binds these names ordinally. A differently-cased required key therefore
-        // remains missing, while a differently-cased optional key must not become bound here.
+        // Initial recognition honors the caller's dictionary comparer. A differently-cased key in
+        // an ordinal dictionary remains unrecognized; a case-insensitive dictionary can supply a
+        // recognized value, which the sanitized invalid path re-emits under the canonical name.
         var requiredValid = arguments.TryGetValue(_requiredTextParameter, out var text) &&
                             TryReadRequiredString(text);
+        object? integer = null;
         var integerValid = _optionalIntegerParameter is null ||
-                           !arguments.TryGetValue(_optionalIntegerParameter, out var integer) ||
+                           !arguments.TryGetValue(_optionalIntegerParameter, out integer) ||
                            TryReadInteger(integer, _integerIsNullable);
         if (requiredValid && integerValid) return true;
 
-        // Validate each argument independently: a malformed required value must not erase a valid
-        // optional limit that the real delegate would otherwise bind and apply to Validation text.
-        var invalid = new Dictionary<string, object?>(arguments, StringComparer.Ordinal);
-        if (!requiredValid || !integerValid) invalid[_requiredTextParameter] = string.Empty;
-        if (!integerValid)
-            invalid.Remove(_optionalIntegerParameter!);
-        else if (_optionalIntegerParameter is not null &&
-                 arguments.TryGetValue(_optionalIntegerParameter, out integer))
-            // Factory lookup is ordinal even when the caller's dictionary is case-insensitive.
-            // Re-emit a valid optional value under its canonical name on this sanitized path only.
-            invalid[_optionalIntegerParameter] = integer;
+        // Never copy unrelated caller entries: a custom comparer can distinguish extra keys which
+        // would collide under ordinal equality. Only recognized canonical parameters enter the
+        // factory-bound sanitized bag; valid calls above retain the original argument instance.
+        var invalid = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [_requiredTextParameter] = string.Empty,
+        };
+        if (_optionalIntegerParameter is not null && arguments.ContainsKey(_optionalIntegerParameter))
+        {
+            if (integerValid)
+                invalid[_optionalIntegerParameter] = integer;
+            else if (_integerIsNullable)
+                // web_fetch validates a present nonpositive value before transport. web_search's
+                // nonnullable optional instead omits the malformed value, preserving its no-send path.
+                invalid[_optionalIntegerParameter] = 0;
+        }
         invocationArguments = new AIFunctionArguments(invalid);
         return false;
     }

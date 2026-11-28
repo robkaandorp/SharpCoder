@@ -175,6 +175,32 @@ public sealed class OllamaWebClientProtocolTests
         Assert.Equal("/prefix/api/web_fetch", request.AbsolutePath);
     }
 
+    [Fact]
+    public async Task BaseUri_NonBreakingSpaceAuthority_BothBearerPostsPreserveParsedDestination()
+    {
+        const string destination = "https://example.invalid\u00A0";
+        var parsed = new Uri(destination);
+        var credentialReads = 0;
+        var handler = FetchOk();
+        var client = Create(Options(handler, baseUri: destination,
+            accessor: () => { credentialReads++; return Credential; }));
+        _ = await client.SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        _ = await client.FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, credentialReads);
+        Assert.Equal(2, handler.SendCount);
+        Assert.Equal(new[] { "/api/web_search", "/api/web_fetch" },
+            handler.Requests.Select(request => request.AbsolutePath));
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal(parsed.DnsSafeHost, request.DnsSafeHost);
+            Assert.Equal(parsed.IdnHost, request.IdnHost);
+            Assert.Equal("example.invalid ", request.IdnHost);
+            Assert.Equal(443, request.Port);
+            Assert.Equal("Bearer " + Credential, request.Authorization);
+        });
+    }
+
     [Theory]
     [InlineData("abcDEF0123456789-._~+/=")]
     [InlineData("  abcDEF  ")]

@@ -48,11 +48,26 @@ internal static class OllamaWebEndpoint
         if (prefix.Length != 0) prefix += "/";
 
         // Parsed authority accessors discard an IPv6 scope, so retain the validated authority from
-        // OriginalString. Trimming only a delimiter-free authority excludes trailing whitespace that
-        // System.Uri ignored; with a path, the normalized ESCAPED path excludes it instead.
+        // OriginalString WITHOUT Unicode trimming: U+00A0 is real parsed host data, not disposable
+        // whitespace. The normalized escaped path excludes any trailing ASCII space System.Uri ignored.
         var authorityEnd = original.IndexOfAny(['/', '?', '#'], "https://".Length);
-        var authority = authorityEnd < 0 ? original.TrimEnd() : original[..authorityEnd];
+        var authority = authorityEnd < 0 ? original : original[..authorityEnd];
+        if (authorityEnd < 0 && authority.EndsWith(' '))
+        {
+            // System.Uri discards trailing ASCII spaces in an authority. Strip only that exact
+            // character (never Unicode whitespace such as U+00A0), then verify parsed identity below.
+            authority = authority.TrimEnd(' ');
+        }
         var root = authority + "/" + prefix;
-        return (new Uri(root + SearchPath, UriKind.Absolute), new Uri(root + FetchPath, UriKind.Absolute));
+        var search = new Uri(root + SearchPath, UriKind.Absolute);
+        var fetch = new Uri(root + FetchPath, UriKind.Absolute);
+        if (!SameAuthority(baseUri, search) || !SameAuthority(baseUri, fetch))
+            throw new ArgumentException("The base URI authority cannot be preserved safely.");
+        return (search, fetch);
     }
+
+    private static bool SameAuthority(Uri expected, Uri actual) =>
+        string.Equals(expected.DnsSafeHost, actual.DnsSafeHost, StringComparison.Ordinal) &&
+        string.Equals(expected.IdnHost, actual.IdnHost, StringComparison.Ordinal) &&
+        expected.Port == actual.Port;
 }
