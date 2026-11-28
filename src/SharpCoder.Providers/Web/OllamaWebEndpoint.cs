@@ -27,18 +27,13 @@ internal static class OllamaWebEndpoint
         if (!string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The base URI must use HTTPS.");
 
-        // Uri.UserInfo is empty for BOTH "https://host" and "https://@host". Detect the '@'
-        // delimiter in the escaped authority so even empty user-info syntax is rejected. '%40'
-        // remains legal host/path data rather than being mistaken for this delimiter.
-        var original = baseUri.OriginalString;
-        var authorityStart = original.IndexOf("://", StringComparison.Ordinal);
-        if (authorityStart >= 0)
-        {
-            var authorityEnd = original.IndexOfAny(['/', '\\'], authorityStart + 3);
-            var rawAuthority = authorityEnd < 0 ? original[(authorityStart + 3)..] : original[(authorityStart + 3)..authorityEnd];
-            if (rawAuthority.Contains('@', StringComparison.Ordinal))
-                throw new ArgumentException("The base URI must not contain user info.");
-        }
+        // Parsed authority handles every slash/backslash spelling accepted by System.Uri. Include
+        // the empty delimiter itself so https://@host is rejected even though UserInfo is empty.
+        // Encoded path data and a literal '@' in the path are outside these authority components.
+        var escapedAuthority = baseUri.GetComponents(
+            UriComponents.UserInfo | UriComponents.Host | UriComponents.Port, UriFormat.UriEscaped);
+        if (baseUri.UserInfo.Length != 0 || escapedAuthority.Contains('@', StringComparison.Ordinal))
+            throw new ArgumentException("The base URI must not contain user info.");
         if (baseUri.Query.Length != 0) throw new ArgumentException("The base URI must not contain a query.");
         if (baseUri.Fragment.Length != 0) throw new ArgumentException("The base URI must not contain a fragment.");
 

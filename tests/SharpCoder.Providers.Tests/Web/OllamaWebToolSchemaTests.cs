@@ -34,7 +34,7 @@ public sealed class OllamaWebToolSchemaTests
         Assert.Equal("query", Assert.Single(schema.GetProperty("required").EnumerateArray()).GetString());
 
         var query = properties.GetProperty("query");
-        Assert.Equal(new[] { "string", "null" }, query.GetProperty("type").EnumerateArray().Select(t => t.GetString()));
+        Assert.Equal("string", query.GetProperty("type").GetString());
         Assert.Contains("Required and must not be blank", query.GetProperty("description").GetString(), StringComparison.Ordinal);
 
         var count = properties.GetProperty("max_results");
@@ -56,8 +56,9 @@ public sealed class OllamaWebToolSchemaTests
         Assert.Equal("url", Assert.Single(schema.GetProperty("required").EnumerateArray()).GetString());
 
         var url = properties.GetProperty("url");
-        Assert.Equal(new[] { "string", "null" }, url.GetProperty("type").EnumerateArray().Select(t => t.GetString()));
-        Assert.Contains("Absolute HTTPS", url.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Equal("string", url.GetProperty("type").GetString());
+        Assert.DoesNotContain("Absolute HTTPS", url.GetProperty("description").GetString(), StringComparison.Ordinal);
+        Assert.Contains("unchanged", url.GetProperty("description").GetString(), StringComparison.Ordinal);
         Assert.Contains("Required and must not be blank", url.GetProperty("description").GetString(), StringComparison.Ordinal);
 
         var lines = properties.GetProperty("max_lines");
@@ -89,6 +90,8 @@ public sealed class OllamaWebToolSchemaTests
         Assert.Same(wrapped, wrapped.GetService(typeof(AIFunction)));
         Assert.Same(wrapped, wrapped.GetService(typeof(AITool)));
         Assert.Same(wrapped, wrapped.GetService(typeof(SafeWebAIFunction)));
+        Assert.NotSame(custom, wrapped.GetService(custom.GetType()));
+        Assert.Null(wrapped.GetService(custom.GetType()));
         Assert.Null(wrapped.GetService(typeof(AIFunction), "key"));
         Assert.Throws<ArgumentNullException>(() => wrapped.GetService(null!));
         Assert.NotNull(wrapped.UnderlyingMethod);
@@ -106,6 +109,33 @@ public sealed class OllamaWebToolSchemaTests
         Assert.NotSame(inner, wrapped.GetService(typeof(AIFunction)));
         Assert.Same(wrapped, wrapped.GetService(typeof(object)));
         Assert.NotSame(inner, wrapped.GetService(typeof(object)));
+    }
+
+    [Fact]
+    public void RegisteredConcreteFactoryServiceQuery_ReturnsWrapperNeverInner()
+    {
+        foreach (var wrapper in Tools(SearchOk()).Tools.Cast<SafeWebAIFunction>())
+        {
+            var concreteType = wrapper.Inner.GetType();
+            Assert.NotEqual(typeof(SafeWebAIFunction), concreteType);
+            Assert.Same(wrapper.Inner, wrapper.Inner.GetService(concreteType)); // reproduced control
+            Assert.Null(wrapper.GetService(concreteType));
+            Assert.NotSame(wrapper.Inner, wrapper.GetService(concreteType));
+            Assert.Same(wrapper, wrapper.GetService(typeof(AIFunction))); // base-type control
+        }
+    }
+
+    [Fact]
+    public void Decorator_AuxiliaryAndKeyedServicesForward_WhileForwardedInnerIsNeverExposed()
+    {
+        var registered = Tools(SearchOk()).Tools.Cast<SafeWebAIFunction>().Single(t => t.Name == "web_search");
+        var overlay = new ForwardingServiceFunction(registered.Inner);
+        var wrapped = new SafeWebAIFunction(overlay);
+        Assert.Same(ForwardingServiceFunction.Marker, wrapped.GetService(typeof(ServiceMarker)));
+        Assert.Same(ForwardingServiceFunction.Marker, wrapped.GetService(typeof(ServiceMarker), "key"));
+        Assert.Same(wrapped, wrapped.GetService(typeof(AIFunction)));
+        Assert.NotSame(overlay, wrapped.GetService(overlay.GetType()));
+        Assert.Null(wrapped.GetService(typeof(AIFunction), "key"));
     }
 
     [Fact]
@@ -128,6 +158,17 @@ public sealed class OllamaWebToolSchemaTests
         Tools(SearchOk()).Tools.Cast<AIFunction>().Single(tool => tool.Name == name);
 
     private sealed class ServiceMarker;
+
+    private sealed class ForwardingServiceFunction(AIFunction inner) : AIFunction
+    {
+        internal static readonly ServiceMarker Marker = new();
+        public override string Name => inner.Name;
+        public override string Description => inner.Description;
+        public override object? GetService(Type serviceType, object? serviceKey = null) =>
+            serviceType == typeof(ServiceMarker) ? Marker : base.GetService(serviceType, serviceKey);
+        protected override ValueTask<object?> InvokeCoreAsync(
+            AIFunctionArguments arguments, CancellationToken cancellationToken) => inner.InvokeAsync(arguments, cancellationToken);
+    }
 
     private sealed class ServiceFunction : AIFunction
     {

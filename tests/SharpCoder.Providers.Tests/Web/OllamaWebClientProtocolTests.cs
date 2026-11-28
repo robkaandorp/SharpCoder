@@ -47,6 +47,14 @@ public sealed class OllamaWebClientProtocolTests
     [InlineData("https://user@web.example.test")]
     [InlineData("https://@web.example.test")]
     [InlineData("https://@web.example.test/prefix")]
+    [InlineData("https:/\\user:pass@web.example.test")]
+    [InlineData("https:\\/user@web.example.test")]
+    [InlineData("https:\\\\user:pass@web.example.test")]
+    [InlineData("https:\\\\@web.example.test")]
+    [InlineData("https:/\\@web.example.test/prefix")]
+    [InlineData("https://user%40name@web.example.test")]
+    [InlineData("https:/\\user%40name@web.example.test")]
+    [InlineData("https://%40@web.example.test")]
     [InlineData("https://web.example.test/api?q=1")]
     [InlineData("https://web.example.test/api?")]
     [InlineData("https://web.example.test/api#frag")]
@@ -91,6 +99,8 @@ public sealed class OllamaWebClientProtocolTests
     [InlineData("https://web.example.test/a/b", "/a/b/api/web_search", "/a/b/api/web_fetch")]
     [InlineData("https://web.example.test:8443/p", "/p/api/web_search", "/p/api/web_fetch")]
     [InlineData("https://web.example.test/a%2Fb", "/a%2Fb/api/web_search", "/a%2Fb/api/web_fetch")]
+    [InlineData("https://web.example.test/a%40b", "/a%40b/api/web_search", "/a%40b/api/web_fetch")]
+    [InlineData("https://web.example.test/a@b", "/a@b/api/web_search", "/a@b/api/web_fetch")]
     public async Task BaseUri_PathPrefix_ResolvesBothEndpointsBeneathExactlyOneSlash(
         string baseUri, string searchPath, string fetchPath)
     {

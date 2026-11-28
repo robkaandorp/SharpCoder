@@ -148,36 +148,49 @@ public sealed class OllamaWebClient
         var deadlineStart = _timeProvider.GetTimestamp();
         var deadlineCts = _deadline == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource();
         var linked = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
-        using var linkedOwner = new SafeOwnedResource<CancellationTokenSource>(linked);
-        using var deadlineOwner = new SafeOwnedResource<CancellationTokenSource>(deadlineCts!);
-
-        // Forwarding is cooperative only. Timer callbacks swallow every host registration fault,
-        // including AggregateException from CancellationTokenSource.Cancel().
-        using var deadlineRegistration = new SafeOwnedRegistration(
-            deadlineCts?.Token.Register(static state =>
-            {
-                try { ((CancellationTokenSource)state!).Cancel(); }
-                catch (Exception) { }
-            }, linked) ?? default);
-        using var timerOwner = deadlineCts is null
-            ? null
-            : new SafeOwnedResource<ITimer>(_timeProvider.CreateTimer(
-                static state =>
+        SafeOwnedRegistration? deadlineRegistration = null;
+        ITimer? timer = null;
+        try
+        {
+            // Forwarding is cooperative only. Timer callbacks swallow every host registration fault,
+            // including AggregateException from CancellationTokenSource.Cancel().
+            deadlineRegistration = new SafeOwnedRegistration(
+                deadlineCts?.Token.Register(static state =>
                 {
                     try { ((CancellationTokenSource)state!).Cancel(); }
                     catch (Exception) { }
-                }, deadlineCts, _deadline, Timeout.InfiniteTimeSpan));
+                }, linked) ?? default);
+            timer = deadlineCts is null
+                ? null
+                : _timeProvider.CreateTimer(
+                    static state =>
+                    {
+                        try { ((CancellationTokenSource)state!).Cancel(); }
+                        catch (Exception) { }
+                    }, deadlineCts, _deadline, Timeout.InfiniteTimeSpan);
 
-        var operation = new DeadlineOperation(this, deadlineStart);
-        var send = await AwaitSendAsync(request.Value, linked.Token, callerToken, operation).ConfigureAwait(false);
-        if (send.Response is null) return (null, send.Kind);
+            var operation = new DeadlineOperation(this, deadlineStart);
+            var send = await AwaitSendAsync(request.Value, linked.Token, callerToken, operation).ConfigureAwait(false);
+            if (send.Response is null) return (null, send.Kind);
 
-        // Single ownership chain: the response owns its content; content owns its source stream.
-        // We do not separately dispose content or a source stream returned by ReadAsStreamAsync.
-        using var responseOwner = new SafeOwnedResource<HttpResponseMessage>(send.Response);
-        var headers = ClassifyHeaders(send.Response, callerToken, operation);
-        if (!headers.Success) return (null, headers.Kind);
-        return await ReadBodyAsync(send.Response, linked.Token, callerToken, operation).ConfigureAwait(false);
+            // Single ownership chain: the response owns its content; content owns its source stream.
+            // We do not separately dispose content or a source stream returned by ReadAsStreamAsync.
+            using var responseOwner = new SafeOwnedResource<HttpResponseMessage>(send.Response);
+            var headers = ClassifyHeaders(send.Response, callerToken, operation);
+            if (!headers.Success) return (null, headers.Kind);
+            return await ReadBodyAsync(send.Response, linked.Token, callerToken, operation).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (timer is not null)
+            {
+                try { await timer.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception) { }
+            }
+            deadlineRegistration?.DisposeQuietly();
+            SafeOwnedResource<CancellationTokenSource>.DisposeQuietly(deadlineCts);
+            SafeOwnedResource<CancellationTokenSource>.DisposeQuietly(linked);
+        }
     }
 
     private async Task<(HttpResponseMessage? Response, WebToolErrorKind Kind)> AwaitSendAsync(
@@ -305,6 +318,7 @@ public sealed class OllamaWebClient
     {
         try
         {
+            ValidateUtf8(bytes);
             using var document = JsonDocument.Parse(bytes);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
@@ -332,6 +346,7 @@ public sealed class OllamaWebClient
     {
         try
         {
+            ValidateUtf8(bytes);
             using var document = JsonDocument.Parse(bytes);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
@@ -352,6 +367,14 @@ public sealed class OllamaWebClient
         {
             return WebToolResult<WebFetchData>.Failure(WebToolErrorKind.MalformedResponse);
         }
+    }
+
+    private static void ValidateUtf8(byte[] bytes)
+    {
+        // JsonDocument may never traverse ignored/skipped values. Strictly decode the ENTIRE capped
+        // body first so malformed UTF-8 cannot hide in an unknown field or a skipped search entry.
+        _ = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true)
+            .GetCharCount(bytes);
     }
 
     /// <summary>
@@ -384,10 +407,10 @@ public sealed class OllamaWebClient
         {
             if (_client._deadline == Timeout.InfiniteTimeSpan) return false;
             var now = _client._timeProvider.GetTimestamp();
-            var elapsedTicks = (long)Math.Round(
-                (now - _started) * (double)TimeSpan.TicksPerSecond / _client._timeProvider.TimestampFrequency,
-                MidpointRounding.AwayFromZero);
-            return elapsedTicks >= _client._deadline.Ticks;
+            var frequency = _client._timeProvider.TimestampFrequency;
+            // Exact cross-multiplication: no rounded TimeSpan conversion, overflow, or early expiry.
+            return (Int128)(now - _started) * TimeSpan.TicksPerSecond >=
+                   (Int128)_client._deadline.Ticks * frequency;
         }
     }
 
@@ -402,11 +425,7 @@ public sealed class OllamaWebClient
             if (value is null) return;
             try
             {
-                switch (value)
-                {
-                    case ITimer timer: timer.DisposeAsync().AsTask().GetAwaiter().GetResult(); break;
-                    case IDisposable disposable: disposable.Dispose(); break;
-                }
+                if (value is IDisposable disposable) disposable.Dispose();
             }
             catch (Exception) { }
         }
@@ -417,7 +436,8 @@ public sealed class OllamaWebClient
     {
         private readonly CancellationTokenRegistration _registration;
         internal SafeOwnedRegistration(CancellationTokenRegistration registration) => _registration = registration;
-        public void Dispose()
+        public void Dispose() => DisposeQuietly();
+        internal void DisposeQuietly()
         {
             try { _registration.Dispose(); }
             catch (Exception) { }

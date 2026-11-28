@@ -20,6 +20,7 @@ internal class ManualWebTimeProvider : TimeProvider
     private readonly object _gate = new();
     private DateTimeOffset _now = new(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private long _utcTicks;
+    private long _timestampFrequency = TimeSpan.TicksPerSecond;
     private int _checkpointReached;
 
     public override DateTimeOffset GetUtcNow()
@@ -29,7 +30,15 @@ internal class ManualWebTimeProvider : TimeProvider
 
     public override long GetTimestamp() => Interlocked.Read(ref _utcTicks);
 
-    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long TimestampFrequency => Interlocked.Read(ref _timestampFrequency);
+
+    internal void SetTimestampFrequency(long frequency)
+    {
+        Assert.True(frequency > 0);
+        Interlocked.Exchange(ref _timestampFrequency, frequency);
+    }
+
+    internal void AdvanceTimestamps(long ticks) => Interlocked.Add(ref _utcTicks, ticks);
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {

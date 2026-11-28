@@ -129,6 +129,61 @@ public sealed class WebRepairContractTests
     }
 
     [Fact]
+    public async Task Search_InvalidUtf8InUnknownField_ReturnsMalformedResponseBeforeUnknownFieldIsIgnored()
+    {
+        var body = Encoding.ASCII.GetBytes("{\"unknown\":\"")
+            .Concat(new byte[] { 0xFF })
+            .Concat(Encoding.ASCII.GetBytes("\",\"results\":[{\"title\":\"T\"}]}"))
+            .ToArray();
+        var result = await Create(Options(RecordingWebHandler.With(
+            HttpStatusCode.OK, new ByteArrayContent(body))))
+            .SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        AssertFailure(result, WebToolErrorKind.MalformedResponse);
+        AssertSafeMessage(result);
+    }
+
+    [Fact]
+    public async Task Search_InvalidUtf8InSkippedNonObjectEntry_ReturnsMalformedResponse()
+    {
+        var body = Encoding.ASCII.GetBytes("{\"results\":[\"")
+            .Concat(new byte[] { 0xC0, 0xAF })
+            .Concat(Encoding.ASCII.GetBytes("\",{\"title\":\"T\"}]}"))
+            .ToArray();
+        var result = await Create(Options(RecordingWebHandler.With(
+            HttpStatusCode.OK, new ByteArrayContent(body))))
+            .SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        AssertFailure(result, WebToolErrorKind.MalformedResponse);
+        AssertSafeMessage(result);
+    }
+
+    [Fact]
+    public async Task Fetch_InvalidUtf8InUnknownField_ReturnsMalformedResponseBeforeUnknownFieldIsIgnored()
+    {
+        var body = Encoding.ASCII.GetBytes("{\"title\":\"T\",\"unknown\":\"")
+            .Concat(new byte[] { 0xFF })
+            .Concat(Encoding.ASCII.GetBytes("\"}"))
+            .ToArray();
+        var result = await Create(Options(RecordingWebHandler.With(
+            HttpStatusCode.OK, new ByteArrayContent(body))))
+            .FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+        AssertFailure(result, WebToolErrorKind.MalformedResponse);
+        AssertSafeMessage(result);
+    }
+
+    [Fact]
+    public async Task ValidUtf8UnknownFieldsAndSkippedEntries_RemainSuccessfulPositiveControls()
+    {
+        var search = await Create(Options(SearchOk("[\"é\",{\"title\":\"T\",\"unknown\":\"😀\"}]")))
+            .SearchAsync("q", cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(search.IsSuccess);
+        Assert.Equal("T", Assert.Single(search.GetRawData()!.GetRawResults()).GetRawTitle());
+        var fetch = await Create(Options(FetchOk("{\"title\":\"T\",\"unknown\":\"é😀\"}")))
+            .FetchAsync("https://page.example.test", TestContext.Current.CancellationToken);
+        Assert.True(fetch.IsSuccess);
+        Assert.Equal("T", fetch.GetRawData()!.GetRawTitle());
+    }
+
+    [Fact]
     public async Task ValidUnicode_PreservesEveryAffectedFieldFamily()
     {
         const string unicode = "A\u00E9\U0001F600\u4E2D";

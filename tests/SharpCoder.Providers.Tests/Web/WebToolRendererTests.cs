@@ -187,18 +187,27 @@ public sealed class WebToolRendererTests
     [Fact]
     public void Fetch_MultibyteBoundaries_AtSeveralPositions_NeverSplitUtf8OrRetainPartialLines()
     {
-        foreach (var content in new[] { "é\nC2\nC3", "C1\né\nC3", "C1\nC2\n😀" })
+        var iterations = 0;
+        foreach (var content in new[] { "é\nC2\nC3\nC4\nC5\nC6", "C1\né\nC3\nC4\nC5\nC6", "C1\nC2\n😀\nC4\nC5\nC6" })
         {
             var full = Fetch("T", content, [], displayBytes: 1000);
-            for (var cap = OllamaWebTools.MinimumDisplayBytes; cap < Encoding.UTF8.GetByteCount(full); cap++)
+            var firstReachable = Math.Max(
+                OllamaWebTools.MinimumDisplayBytes,
+                Encoding.UTF8.GetByteCount("TRUNCATED"));
+            for (var cap = firstReachable; cap < Encoding.UTF8.GetByteCount(full); cap++)
             {
                 var output = Fetch("T", content, [], displayBytes: cap);
                 Assert.True(Encoding.UTF8.GetByteCount(output) <= cap);
                 Assert.True(output == "TRUNCATED" || output.EndsWith("\n\nTRUNCATED", StringComparison.Ordinal));
-                var prefix = output[..^"\n\nTRUNCATED".Length];
-                if (output != "TRUNCATED") Assert.StartsWith(prefix + "\n", full, StringComparison.Ordinal);
+                if (output != "TRUNCATED")
+                {
+                    var prefix = output[..^"\n\nTRUNCATED".Length];
+                    Assert.StartsWith(prefix + "\n", full, StringComparison.Ordinal);
+                }
+                iterations++;
             }
         }
+        Assert.True(iterations > 0, "The multibyte budget sweep must execute real cases.");
     }
 
     [Fact]
