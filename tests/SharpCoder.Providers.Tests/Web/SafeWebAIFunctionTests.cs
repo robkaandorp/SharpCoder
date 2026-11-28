@@ -470,19 +470,28 @@ public sealed class SafeWebAIFunctionTests
             var clock = new ThrowingTimestampProvider();
             var tool = Tools(handler, timeProvider: clock).Tools.Cast<AIFunction>().Single(t => t.Name == name);
             var call = tool.InvokeAsync(new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask();
-            await handler.WaitForEntryAsync($"actual {name} delegate cancellation identity");
-            clock.Fault = () =>
+            try
             {
-                caller.Cancel();
-                throw expected; // after transport's caller check: the decorator must rethrow THIS instance
-            };
-            handler.ReleaseWithFallback();
-            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
-            Assert.Same(expected, thrown);
-            Assert.Equal(caller.Token, thrown.CancellationToken);
-            Assert.Equal(1, handler.SendCount);
-            Assert.Equal(1, clock.FaultCalls);
+                await handler.WaitForEntryAsync($"actual {name} delegate cancellation identity");
+                clock.Fault = () =>
+                {
+                    caller.Cancel();
+                    throw expected; // after transport's caller check: the decorator must rethrow THIS instance
+                };
+                handler.ReleaseWithFallback();
+                var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+                Assert.Same(expected, thrown);
+                Assert.Equal(caller.Token, thrown.CancellationToken);
+                Assert.Equal(1, handler.SendCount);
+                Assert.Equal(1, clock.FaultCalls);
+            }
+            finally
+            {
+                handler.ReleaseWithFallback();
+                _ = await call.ContinueWith(static task => task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
         }
     }
 
@@ -499,22 +508,31 @@ public sealed class SafeWebAIFunctionTests
             var clock = new ThrowingTimestampProvider();
             var tool = Tools(handler, timeProvider: clock).Tools.Cast<AIFunction>().Single(t => t.Name == name);
             var call = tool.InvokeAsync(new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask();
-            await handler.WaitForEntryAsync($"actual {name} unrelated OCE decorator path");
-            clock.Fault = () =>
+            try
             {
-                caller.Cancel();
-                throw secret; // after transport's caller check, not masked by handler cancellation
-            };
-            handler.ReleaseWithFallback();
-            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
-            Assert.NotSame(secret, thrown);
-            Assert.Equal(caller.Token, thrown.CancellationToken);
-            Assert.Null(thrown.InnerException);
-            Assert.Equal("The operation was canceled.", thrown.Message);
-            Assert.DoesNotContain(SecretSentinel, thrown.ToString(), StringComparison.Ordinal);
-            Assert.Equal(1, handler.SendCount);
-            Assert.Equal(1, clock.FaultCalls);
+                await handler.WaitForEntryAsync($"actual {name} unrelated OCE decorator path");
+                clock.Fault = () =>
+                {
+                    caller.Cancel();
+                    throw secret; // after transport's caller check, not masked by handler cancellation
+                };
+                handler.ReleaseWithFallback();
+                var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    call.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+                Assert.NotSame(secret, thrown);
+                Assert.Equal(caller.Token, thrown.CancellationToken);
+                Assert.Null(thrown.InnerException);
+                Assert.Equal("The operation was canceled.", thrown.Message);
+                Assert.DoesNotContain(SecretSentinel, thrown.ToString(), StringComparison.Ordinal);
+                Assert.Equal(1, handler.SendCount);
+                Assert.Equal(1, clock.FaultCalls);
+            }
+            finally
+            {
+                handler.ReleaseWithFallback();
+                _ = await call.ContinueWith(static task => task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
         }
     }
 
