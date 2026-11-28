@@ -67,15 +67,34 @@ public sealed class SafeWebAIFunctionTests
     }
 
     [Theory]
-    [InlineData("web_search")]
-    [InlineData("web_fetch")]
-    public async Task RegisteredWrapper_WrongClrArgumentType_IsValidationWithoutCredentialsOrTransport(string name)
+    [InlineData("web_search", "query", "object")]
+    [InlineData("web_search", "query", "array")]
+    [InlineData("web_search", "query", "number")]
+    [InlineData("web_search", "max_results", "string")]
+    [InlineData("web_search", "max_results", "object")]
+    [InlineData("web_search", "max_results", "array")]
+    [InlineData("web_search", "max_results", "double")]
+    [InlineData("web_fetch", "url", "object")]
+    [InlineData("web_fetch", "url", "array")]
+    [InlineData("web_fetch", "url", "number")]
+    [InlineData("web_fetch", "max_lines", "string")]
+    [InlineData("web_fetch", "max_lines", "object")]
+    [InlineData("web_fetch", "max_lines", "array")]
+    [InlineData("web_fetch", "max_lines", "double")]
+    public async Task RegisteredWrapper_WrongClrArgumentType_IsValidationWithoutCredentialsOrTransport(
+        string name, string field, string kind)
     {
-        var field = name == "web_search" ? "query" : "url";
         var handler = SearchOk();
         var credentialReads = 0;
         var arguments = ValidArguments(name);
-        arguments[field] = new object();
+        arguments[field] = kind switch
+        {
+            "array" => new[] { "value" },
+            "number" => 5,
+            "double" => 1.5,
+            "string" => field == "max_lines" ? "100" : "5",
+            _ => new object(),
+        };
         var result = await Invoke(Tools(handler, accessor: () => { credentialReads++; return Credential; }), name, arguments);
         Assert.Equal(WebToolErrorMessages.Validation, result);
         Assert.Equal(0, credentialReads);
@@ -329,6 +348,39 @@ public sealed class SafeWebAIFunctionTests
         Assert.Null(thrown.InnerException);
         Assert.DoesNotContain(SecretSentinel, thrown.ToString(), StringComparison.Ordinal);
         Assert.Equal(1, handler.SendCount);
+    }
+
+    [Fact]
+    public async Task RegisteredFactoryDelegate_GenuineCallerCancellation_PreservesSameExceptionIdentity()
+    {
+        using var caller = new CancellationTokenSource();
+        var expected = new OperationCanceledException(
+            SecretSentinel, new SecretInvocationException(SecretSentinel), caller.Token);
+        var tool = new SafeWebAIFunction(AIFunctionFactory.Create((string query) =>
+        {
+            caller.Cancel();
+            throw expected;
+        }, "web_search"), requiredTextParameter: "query", optionalIntegerParameter: "max_results");
+        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.InvokeAsync(
+            new AIFunctionArguments(ValidArguments("web_search")), caller.Token).AsTask());
+        Assert.Same(expected, thrown);
+        Assert.Equal(caller.Token, thrown.CancellationToken);
+    }
+
+    [Fact]
+    public async Task ActualRegisteredWrapper_CallerCancellation_WinsOverUnrelatedSecretFault()
+    {
+        using var caller = new CancellationTokenSource();
+        var handler = new CancellingWebHandler(new SecretInvocationException(SecretSentinel), caller.Cancel);
+        foreach (var name in new[] { "web_search", "web_fetch" })
+        {
+            var tool = Tools(handler).Tools.Cast<AIFunction>().Single(t => t.Name == name);
+            var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tool.InvokeAsync(
+                new AIFunctionArguments(ValidArguments(name)), caller.Token).AsTask());
+            Assert.Equal(caller.Token, thrown.CancellationToken);
+            Assert.Null(thrown.InnerException);
+            Assert.DoesNotContain(SecretSentinel, thrown.ToString(), StringComparison.Ordinal);
+        }
     }
 
     [Fact]

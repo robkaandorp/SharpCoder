@@ -94,15 +94,25 @@ public sealed class WebToolRendererTests
     [Fact]
     public void Utf8Cap_NeverSplitsMultibyteSequenceOrPartialLogicalLine()
     {
-        var full = Fetch("é", "C", [], displayBytes: 100);
+        var full = Fetch("é", new string('C', 100), [], displayBytes: 1000);
         var byteCount = Encoding.UTF8.GetByteCount(full);
+        var iterations = 0;
         for (var cap = OllamaWebTools.MinimumDisplayBytes; cap <= byteCount + 2; cap++)
         {
-            var output = Fetch("é", "C", [], displayBytes: cap);
+            iterations++;
+            var output = Fetch("é", new string('C', 100), [], displayBytes: cap);
             Assert.True(Encoding.UTF8.GetByteCount(output) <= cap);
             Assert.Equal(Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(output)), output);
             Assert.DoesNotContain("Title: ", output.Replace("Title: é", string.Empty), StringComparison.Ordinal);
+            if (output == "TRUNCATED") continue; // notice-alone has no retained suffix to slice
+            if (output.EndsWith("\n\nTRUNCATED", StringComparison.Ordinal))
+            {
+                var prefix = output[..^"\n\nTRUNCATED".Length];
+                Assert.StartsWith(prefix + "\n", full, StringComparison.Ordinal);
+            }
+            else Assert.Equal(full, output);
         }
+        Assert.True(iterations > 50, $"Expected a substantive cap sweep, got {iterations} iterations.");
         Assert.Equal("Title: é\n\nTRUNCATED", Fetch("é", new string('C', 100), [], displayBytes: Encoding.UTF8.GetByteCount("Title: é\n\nTRUNCATED")));
     }
 
