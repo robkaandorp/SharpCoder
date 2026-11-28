@@ -104,6 +104,8 @@ public sealed class OllamaWebToolSchemaTests
         Assert.Same(ServiceFunction.Marker, wrapped.GetService(typeof(ServiceMarker), "key"));
         Assert.Same(wrapped, wrapped.GetService(typeof(AIFunction)));
         Assert.NotSame(inner, wrapped.GetService(typeof(AIFunction)));
+        Assert.Same(wrapped, wrapped.GetService(typeof(object)));
+        Assert.NotSame(inner, wrapped.GetService(typeof(object)));
     }
 
     [Fact]

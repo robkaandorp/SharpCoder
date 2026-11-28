@@ -174,6 +174,34 @@ public sealed class WebToolRendererTests
     }
 
     [Fact]
+    public void Fetch_IterativeBacktracking_RetainsTwoContentLinesBeforeSuffixFitting()
+    {
+        const string expected = "Title: T\nContent: C1\nC2\n\nTRUNCATED";
+        var cap = Encoding.UTF8.GetByteCount(expected);
+        Assert.Equal(expected, Fetch("T", "C1\nC2\nC3", [new string('L', 30)], displayBytes: cap));
+        Assert.Equal("Title: T\nContent: C1\n\nTRUNCATED",
+            Fetch("T", "C1\nC2\nC3", [new string('L', 30)], displayBytes: cap - 1));
+        Assert.True(Encoding.UTF8.GetByteCount(expected) <= cap);
+    }
+
+    [Fact]
+    public void Fetch_MultibyteBoundaries_AtSeveralPositions_NeverSplitUtf8OrRetainPartialLines()
+    {
+        foreach (var content in new[] { "é\nC2\nC3", "C1\né\nC3", "C1\nC2\n😀" })
+        {
+            var full = Fetch("T", content, [], displayBytes: 1000);
+            for (var cap = OllamaWebTools.MinimumDisplayBytes; cap < Encoding.UTF8.GetByteCount(full); cap++)
+            {
+                var output = Fetch("T", content, [], displayBytes: cap);
+                Assert.True(Encoding.UTF8.GetByteCount(output) <= cap);
+                Assert.True(output == "TRUNCATED" || output.EndsWith("\n\nTRUNCATED", StringComparison.Ordinal));
+                var prefix = output[..^"\n\nTRUNCATED".Length];
+                if (output != "TRUNCATED") Assert.StartsWith(prefix + "\n", full, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
     public void Search_TruncationBoundaries_KeepOmissionBeforeTruncatedAtEveryNeighbor()
     {
         const string retained = "Title: T\n\nRESULTS-OMITTED\n\nTRUNCATED";

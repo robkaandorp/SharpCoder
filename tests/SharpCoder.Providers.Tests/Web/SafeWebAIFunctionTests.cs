@@ -138,6 +138,8 @@ public sealed class SafeWebAIFunctionTests
         Assert.Equal(WebToolDisplayLiterals.UnexpectedToolFailure, result);
         Assert.DoesNotContain(SecretSentinel, Assert.IsType<string>(result), StringComparison.Ordinal);
         Assert.DoesNotContain(nameof(SecretInvocationException), Assert.IsType<string>(result), StringComparison.Ordinal);
+        Assert.DoesNotContain("at SharpCoder", Assert.IsType<string>(result), StringComparison.Ordinal);
+        Assert.DoesNotContain("ThrowSecret", Assert.IsType<string>(result), StringComparison.Ordinal);
         Assert.Empty(logger.Entries);
         Assert.DoesNotContain(SecretSentinel, logger.RenderedText, StringComparison.Ordinal);
     }
@@ -154,6 +156,62 @@ public sealed class SafeWebAIFunctionTests
         Assert.Empty(logger.Entries);
         Assert.DoesNotContain(SecretSentinel, logger.RenderedText, StringComparison.Ordinal);
         Assert.DoesNotContain(SecretSentinel, Assert.IsType<string>(result), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RegisteredDelegateException_WithSecret_ReturnsFixedFallbackWithoutLibraryLogDetails()
+    {
+        var logger = new RecordingLogger();
+        using var scope = logger.BeginScope(SecretSentinel);
+        var tools = Tools(SearchOk());
+        var tool = Assert.IsType<SafeWebAIFunction>(tools.Tools.Single(t => t.Name == "web_search"));
+        var wrapped = new SafeWebAIFunction(new ThrowingFunction(new SecretInvocationException(SecretSentinel)));
+        var result = Assert.IsType<string>(await wrapped.InvokeAsync(
+            new AIFunctionArguments(ValidArguments("web_search")), TestContext.Current.CancellationToken));
+        Assert.NotNull(tool); // proves the registered tools use this same decorator type.
+        Assert.Equal(WebToolDisplayLiterals.UnexpectedToolFailure, result);
+        Assert.DoesNotContain(SecretSentinel, result, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(SecretInvocationException), result, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(InvalidOperationException), result, StringComparison.Ordinal);
+        Assert.DoesNotContain("at ", result, StringComparison.Ordinal);
+        Assert.Empty(logger.Entries);
+        Assert.DoesNotContain(SecretSentinel, logger.RenderedText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FactoryBindingFailure_BeforeDelegateExecution_IsContainedAndObserved()
+    {
+        var calls = 0;
+        var inner = AIFunctionFactory.Create((int required) => { calls++; return required; }, "binding-probe");
+        var wrapped = new SafeWebAIFunction(inner);
+        var result = await wrapped.InvokeAsync(Arguments(), TestContext.Current.CancellationToken);
+        Assert.Equal(WebToolDisplayLiterals.UnexpectedToolFailure, result);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task RegisteredWrapper_ClampsValuesThroughActualInvocation()
+    {
+        var search = SearchOk();
+        await Invoke(Tools(search), "web_search", new() { ["query"] = "q", ["max_results"] = 999 });
+        Assert.Equal(10, JsonDocument.Parse(search.Requests[0].Body).RootElement.GetProperty("max_results").GetInt32());
+
+        var content = string.Join("\\n", Enumerable.Range(0, 20));
+        var output = await Invoke(Tools(FetchOk("{\"title\":\"T\",\"content\":\"" + content + "\"}"), maxFetchLines: 7),
+            "web_fetch", new() { ["url"] = "https://page.example.test", ["max_lines"] = 999 });
+        Assert.Equal("Title: T\nContent: 0\n1\n2\n3\n\nTRUNCATED", output);
+    }
+
+    [Fact]
+    public async Task Wrapper_ForwardsSameArgumentsAndCallerTokenToInnerInvokePipeline()
+    {
+        var arguments = Arguments(("query", "q"));
+        using var caller = new CancellationTokenSource();
+        var inner = new ObservingFunction();
+        var wrapped = new SafeWebAIFunction(inner);
+        Assert.Equal("ok", await wrapped.InvokeAsync(arguments, caller.Token));
+        Assert.Same(arguments, inner.Arguments);
+        Assert.Equal(caller.Token, inner.CancellationToken);
     }
 
     [Fact]
@@ -305,6 +363,21 @@ public sealed class SafeWebAIFunctionTests
         {
             beforeThrow?.Invoke();
             return ValueTask.FromException<object?>(exception);
+        }
+    }
+
+    private sealed class ObservingFunction : AIFunction
+    {
+        internal AIFunctionArguments? Arguments { get; private set; }
+        internal CancellationToken CancellationToken { get; private set; }
+        public override string Name => "observer";
+        public override string Description => "observer";
+        protected override ValueTask<object?> InvokeCoreAsync(
+            AIFunctionArguments arguments, CancellationToken cancellationToken)
+        {
+            Arguments = arguments;
+            CancellationToken = cancellationToken;
+            return new("ok");
         }
     }
 
