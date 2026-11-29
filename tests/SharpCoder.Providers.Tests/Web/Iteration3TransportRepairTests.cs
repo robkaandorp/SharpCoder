@@ -343,6 +343,20 @@ public sealed class Iteration3TransportRepairTests
         });
 
     [Fact]
+    public void TimerDriver_UnrelatedCancellationPredicate_RejectsCallerTokenAndAcceptsUnrelatedToken()
+    {
+        using var caller = new CancellationTokenSource();
+        using var unrelated = new CancellationTokenSource();
+        caller.Cancel();
+        unrelated.Cancel();
+        var callerLinked = new OperationCanceledException(caller.Token);
+        var unrelatedCancellation = new OperationCanceledException(SecretSentinel, null, unrelated.Token);
+        Assert.False(TimerDriverFixture.IsUnrelatedCallerCancellation(callerLinked, caller.Token));
+        Assert.True(TimerDriverFixture.IsUnrelatedCallerCancellation(unrelatedCancellation, caller.Token));
+        Assert.False(TimerDriverFixture.IsUnrelatedCallerCancellation(unrelatedCancellation, CancellationToken.None));
+    }
+
+    [Fact]
     public Task TimerDriver_PreFetchStartupFault_IsFirstFailureAndClosesOnlyAfterDriverJoin() =>
         RunDriverControlAsync(() => new TimerDriverFixture(faultBeforeFetch: true), async fixture =>
         {
@@ -508,6 +522,7 @@ public sealed class Iteration3TransportRepairTests
         Assert.NotNull(observedFixture);
         var unrelatedCancellation = Assert.IsType<OperationCanceledException>(observedFixture.CleanupFailure);
         // This is the real injected exception, not a secret inferred from xUnit's rejection text.
+        Assert.Same(unrelatedCancellation, observedFixture.ObservedUnrelatedCancellation);
         Assert.Contains(SecretSentinel, unrelatedCancellation.Message, StringComparison.Ordinal);
         Assert.NotEqual(observedFixture.CallerToken, unrelatedCancellation.CancellationToken);
         Assert.True(unrelatedCancellation.CancellationToken.IsCancellationRequested);
@@ -681,6 +696,7 @@ public sealed class Iteration3TransportRepairTests
         private readonly TaskCompletionSource<bool> _callPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _callerCancellationObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _outwardCancellationCaptured = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _unrelatedFaultArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _releaseRescuedDriver = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _driverFailureArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _holdBeforeCallAssignment;
@@ -778,9 +794,11 @@ public sealed class Iteration3TransportRepairTests
         internal OperationCanceledException? RetainedCallerCancellation { get; private set; }
         internal OperationCanceledException? OutwardCallerCancellation { get; private set; }
         internal bool UnrelatedCancellationOccurredBeforeOutwardCapture { get; private set; }
+        internal OperationCanceledException? ObservedUnrelatedCancellation { get; private set; }
         internal bool CallerCancellationRequestedBeforeUnrelatedFault { get; private set; }
         internal TimeoutException InjectedDriverTimeout { get; }
         internal Task DriverFailureArmed => _driverFailureArmed.Task;
+        internal Task UnrelatedFaultArmed => _unrelatedFaultArmed.Task;
         internal bool LateTimerReleaseObserved { get; private set; }
         internal Exception? CleanupFailure { get; private set; }
         internal Exception? SecondaryCleanupFailure { get; private set; }
@@ -905,28 +923,41 @@ public sealed class Iteration3TransportRepairTests
             }
         }
 
+        internal static bool IsUnrelatedCallerCancellation(
+            OperationCanceledException exception, CancellationToken callerToken) =>
+            exception.CancellationToken != callerToken && callerToken.IsCancellationRequested;
+
         private async Task CaptureOutwardCancellationFromRealUnrelatedFaultAsync(
             Task<WebToolResult<WebFetchData>> call)
         {
-            await Task.Yield();
+            _unrelatedFaultArmed.TrySetResult(true);
+            await _callerCancellationObserved.Task; // actual caller cancellation precedes the unrelated fault
             try
             {
-                CallerCancellationRequestedBeforeUnrelatedFault = CallerToken.IsCancellationRequested &&
-                    RetainedCallerCancellation is null;
-                throw new OperationCanceledException(SecretSentinel, innerException: null,
-                    new CancellationToken(canceled: true));
+                try
+                {
+                    CallerCancellationRequestedBeforeUnrelatedFault = CallerToken.IsCancellationRequested &&
+                        RetainedCallerCancellation is null;
+                    throw new OperationCanceledException(SecretSentinel, innerException: null,
+                        new CancellationToken(canceled: true));
+                }
+                catch (OperationCanceledException exception) when (IsUnrelatedCallerCancellation(exception, CallerToken))
+                {
+                    // Throw and catch occur after the actual caller-token cancellation rendezvous.
+                    ObserveUnrelatedCancellation(exception);
+                    var outward = new OperationCanceledException(CallerToken);
+                    if (outward.CancellationToken != CallerToken || outward.InnerException is not null ||
+                        !string.Equals(outward.Message, "The operation was canceled.", StringComparison.Ordinal))
+                        throw new InvalidOperationException("The outward caller OCE was not a default clean caller cancellation.", outward);
+                    OutwardCallerCancellation = outward;
+                    RetainCallerCancellation(outward);
+                    var result = await call;
+                    Assert.True(result.IsSuccess);
+                }
             }
-            catch (OperationCanceledException exception) when (exception.CancellationToken != CallerToken &&
-                CallerToken.IsCancellationRequested)
+            finally
             {
-                // Throw and catch occur after the same yield; Task cancellation cannot rewrite this exact object.
-                ObserveUnrelatedCancellation(exception);
-                var outward = new OperationCanceledException(CallerToken);
-                OutwardCallerCancellation = outward;
-                RetainCallerCancellation(outward);
                 _outwardCancellationCaptured.TrySetResult(true);
-                var result = await call;
-                Assert.True(result.IsSuccess);
             }
         }
 
@@ -969,6 +1000,12 @@ public sealed class Iteration3TransportRepairTests
 
         private void ObserveUnrelatedCancellation(OperationCanceledException exception)
         {
+            if (!CallerCancellationRequestedBeforeUnrelatedFault || OutwardCallerCancellation is not null)
+                throw new InvalidOperationException("Unrelated OCE causality was not established.", exception);
+            if (!exception.Message.Contains(SecretSentinel, StringComparison.Ordinal) ||
+                exception.CancellationToken == CallerToken || exception.InnerException is not null)
+                throw new InvalidOperationException("The actual secret-bearing unrelated OCE was replaced.", exception);
+            ObservedUnrelatedCancellation = exception;
             UnrelatedCancellationOccurredBeforeOutwardCapture = true;
             ObserveDriverFailure(exception);
         }
@@ -1010,10 +1047,15 @@ public sealed class Iteration3TransportRepairTests
                 }
                 catch (Exception exception) { RecordPrimary(exception); }
                 if (_caller.IsCancellationRequested) await _callerCancellationObserved.Task;
-                if (_faultAfterNeverEnteredRendezvous &&
-                    !await JoinAsync(_outwardCancellationCaptured.Task, TimeSpan.FromSeconds(2)))
-                    RecordPrimary(new TimeoutException("The unrelated OCE did not produce its outward caller OCE."));
                 Clock?.ReleaseCreateTimer();
+                if (_faultAfterNeverEnteredRendezvous)
+                {
+                    if (!await JoinAsync(_unrelatedFaultArmed.Task, TimeSpan.FromSeconds(2)))
+                        RecordPrimary(new TimeoutException("The unrelated OCE handler was not armed."));
+                    // Cancellation and gates are armed first; only then require the real handler's outward object.
+                    if (!await JoinAsync(_outwardCancellationCaptured.Task, TimeSpan.FromSeconds(2)))
+                        RecordPrimary(new TimeoutException("The unrelated OCE did not produce its outward caller OCE."));
+                }
                 if (!_deferLateDisposeUntilJoinTimeout) ReleaseGates();
                 else
                 {
