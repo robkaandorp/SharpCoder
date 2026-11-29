@@ -148,24 +148,184 @@ public class TurnStatusIndicatorTests
     {
         var console = TestConsoleFactory.Create();
         console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
         var ui = new ConsoleUi
         {
             MarkdownMode = MarkdownMode.Full,
             RenderConsole = console,
             StatusInteractiveOverride = true,
+            StatusClock = () => clock.Now,
+            ThinkingDelay = TimeSpan.FromSeconds(2),
         };
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var render = ui.RenderStreamAsync(
             WaitForGate(gate, TestContext.Current.CancellationToken),
             TestContext.Current.CancellationToken);
-        // Allow the 80 ms animation to paint at least one frame, then finish a text-free turn.
-        await Task.Delay(250, TestContext.Current.CancellationToken);
+        // The first two seconds of provider latency must not add any transient output. Yield
+        // once to the render loop's heartbeat before advancing the deterministic clock.
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain("thinking…", console.Output);
+        clock.Now += TimeSpan.FromSeconds(2) + TurnStatusIndicator.SpinnerFrameInterval;
+        var frame = await WaitForStatusFrameAsync(console, " thinking…", TestContext.Current.CancellationToken);
+        Assert.DoesNotContain('\n', frame);
         gate.SetResult();
         await render;
-
-        Assert.Contains(" thinking…", console.Output);
         Assert.DoesNotContain('\n', console.Output);
+    }
+
+    [Fact]
+    public void DelayedThinkingSpinner_IsClearedAndReArmedByNewOutput()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1),
+            thinkingDelay: TimeSpan.FromSeconds(2))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.ResetForTurn(clock.Now);
+        clock.Now += TimeSpan.FromMilliseconds(1999);
+        status.Tick();
+        Assert.DoesNotContain("thinking…", console.Output);
+
+        clock.Now += TimeSpan.FromMilliseconds(1);
+        status.Tick();
+        Assert.Contains("thinking…", console.Output);
+
+        // A rendered widget clears the transient frame, then starts a fresh two-second delay.
+        status.Pause(restartIdle: true);
+        var afterClear = console.Output.Length;
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.Tick();
+        Assert.Equal(afterClear, console.Output.Length);
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.Tick();
+        Assert.Contains("thinking…", console.Output[afterClear..]);
+    }
+
+    [Fact]
+    public void ConcurrentCompactionCallbacks_DoNotRestartIdleTimer()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            StatusClock = () => clock.Now,
+            ThinkingDelay = TimeSpan.FromSeconds(2),
+        };
+
+        ui.Compacting();
+        clock.Now += TimeSpan.FromSeconds(3);
+        // A second compaction callback from a background task must not postpone the spinner;
+        // its completion can race with the next turn's idle timer.
+        ui.Compacting();
+        ui.Compacted(new CompactionResult(100, 50, 4, 2));
+        ui.StatusForTests.Tick();
+
+        Assert.Contains("thinking…", console.Output);
+    }
+
+    [Fact]
+    public async Task NewOutput_ClearsLiveSpinnerBeforeItIsRendered()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            StatusClock = () => clock.Now,
+            ThinkingDelay = TimeSpan.FromSeconds(2),
+        };
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var render = ui.RenderStreamAsync(
+            SpinnerThenOutputScript(gate, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+        clock.Now += TimeSpan.FromSeconds(2);
+        await WaitForStatusFrameAsync(console, "thinking…", TestContext.Current.CancellationToken);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var afterSpinner = console.Output.Length;
+        gate.SetResult();
+        await render.WaitAsync(cts.Token);
+
+        var tail = console.Output[afterSpinner..];
+        var outputAt = tail.IndexOf("fresh output", StringComparison.Ordinal);
+        Assert.True(outputAt >= 0, "expected newly rendered output");
+        var clearSequence = tail[..outputAt];
+        // The transient row must be erased before the new widget is rendered.
+        Assert.Contains("\r", clearSequence);
+        Assert.DoesNotContain('\n', clearSequence);
+    }
+
+    [Fact]
+    public void DelayedThinkingSpinner_IsSuppressedWhileToolCallIsDisplayed()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1),
+            thinkingDelay: TimeSpan.Zero)
+        {
+            InteractiveOverride = true,
+        };
+
+        status.ResetForTurn(clock.Now);
+        status.BeginToolCall("read_file: src/LongRunning.cs");
+        for (var i = 0; i < 20; i++)
+        {
+            clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
+            status.Tick();
+        }
+
+        Assert.Contains("read_file: src/LongRunning.cs", console.Output);
+        Assert.DoesNotContain("thinking…", console.Output);
+        status.EndToolCall();
+        clock.Now += TimeSpan.FromSeconds(3);
+        status.Tick();
+        Assert.DoesNotContain("thinking…", console.Output);
+    }
+
+    [Fact]
+    public async Task ProviderWaitAfterToolRound_ShowsDelayedSpinnerAgain()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            StatusClock = () => clock.Now,
+            ThinkingDelay = TimeSpan.FromSeconds(2),
+        };
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var render = ui.RenderStreamAsync(
+            ToolThenProviderWaitScript(ready, nextRequest, TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
+        await ready.Task.WaitAsync(TestContext.Current.CancellationToken);
+        await WaitForStatusFrameAsync(console, "Read", TestContext.Current.CancellationToken);
+
+        // While waiting for the next provider request, the tool line is gone and a fresh two-second
+        // idle period brings the thinking spinner back without any streaming updates.
+        Assert.DoesNotContain("thinking…", console.Output);
+        clock.Now += TimeSpan.FromSeconds(2) + TurnStatusIndicator.SpinnerFrameInterval;
+        await WaitForStatusFrameAsync(console, "thinking…", TestContext.Current.CancellationToken);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        nextRequest.SetResult();
+        await render.WaitAsync(cts.Token);
     }
 
     [Fact]
@@ -465,9 +625,9 @@ public class TurnStatusIndicatorTests
         cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => render);
 
-        // The pre-token spinner is stopped and its single transient line erased on cancellation.
+        // Cancelling before the delayed spinner appears must leave the terminal untouched.
         Assert.DoesNotContain('\n', console.Output);
-        Assert.Contains(new string(' ', 40), console.Output);
+        Assert.DoesNotContain("thinking…", console.Output);
     }
 
     private static async IAsyncEnumerable<StreamingUpdate> LongBufferedScript(
@@ -542,6 +702,41 @@ public class TurnStatusIndicatorTests
             Result = "ok",
             Elapsed = TimeSpan.FromSeconds(2),
         });
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> SpinnerThenOutputScript(
+        TaskCompletionSource gate,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await gate.Task.WaitAsync(ct);
+        yield return StreamingUpdate.TextDelta("fresh output\n");
+        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "fresh output" });
+    }
+
+    private static async IAsyncEnumerable<StreamingUpdate> ToolThenProviderWaitScript(
+        TaskCompletionSource ready,
+        TaskCompletionSource nextRequest,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        yield return StreamingUpdate.ToolStarted(new ToolCallUpdate
+        {
+            Name = "read_file",
+            CallId = "call-1",
+            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/Short.cs" },
+        });
+        yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
+        {
+            Name = "read_file",
+            CallId = "call-1",
+            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/Short.cs" },
+            Result = "ok",
+            Elapsed = TimeSpan.FromMilliseconds(10),
+        });
+        ready.TrySetResult();
+        // The provider request after the tool round produces no streaming updates. The render
+        // loop is awaiting MoveNextAsync here, so only its heartbeat can animate the spinner.
+        await nextRequest.Task.WaitAsync(ct);
         yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
     }
 

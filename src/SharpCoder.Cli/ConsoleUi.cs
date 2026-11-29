@@ -11,7 +11,7 @@ namespace SharpCoder.Cli;
 
 /// <summary>
 /// Spectre.Console-based renderer for the CLI: banner, configuration summary, streaming
-/// responses with a "thinking" spinner, tool-call narration, and result/session summaries.
+/// responses with a delayed "thinking" spinner, tool-call narration, and result/session summaries.
 /// All agent-facing output flows through here so the interactive and one-shot paths share
 /// the same look and feel.
 /// </summary>
@@ -27,10 +27,6 @@ public sealed class ConsoleUi
     /// library's own defaults rather than duplicating the magic 0.8 in the UI.
     /// </summary>
     internal static readonly double DefaultCompactionThreshold = new SharpCoder.AgentOptions().CompactionThreshold;
-
-    // Braille spinner frames used while waiting for the first token.
-    private static readonly string[] SpinnerFrames =
-        { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
     /// <summary>How assistant markdown is rendered. Set by the caller from <c>--markdown</c>.</summary>
     public MarkdownMode MarkdownMode { get; set; } = MarkdownMode.Auto;
@@ -58,11 +54,8 @@ public sealed class ConsoleUi
     /// </summary>
     public IAnsiConsole RenderConsole { get; init; } = AnsiConsole.Console;
 
-    /// <summary>Consumed by the injected-console spinner and status channel shared by one turn.</summary>
+    /// <summary>Coordinates transient status frames with every other rendered widget.</summary>
     private readonly object _turnOutputGate = new();
-    private CancellationTokenSource? _spinnerCts;
-    private Task? _spinnerTask;
-    private bool _spinnerStopped;
 
     /// <summary>Deterministic clock for status refreshes. Production uses UTC wall-clock time.</summary>
     internal Func<DateTimeOffset>? StatusClock { get; init; }
@@ -102,6 +95,9 @@ public sealed class ConsoleUi
     /// </summary>
     internal bool EnableCursorVisibility { get; init; }
 
+    /// <summary>Overrides the delayed spinner's idle timeout for deterministic tests.</summary>
+    internal TimeSpan? ThinkingDelay { get; init; }
+
     /// <summary>Overrides terminal capability detection for deterministic cursor tests.</summary>
     internal bool? CursorVisibilityOverride { get; init; }
 
@@ -123,7 +119,8 @@ public sealed class ConsoleUi
         RenderConsole,
         StatusClock,
         StatusRefreshInterval,
-        _turnOutputGate)
+        _turnOutputGate,
+        ThinkingDelay)
     {
         EnableGenerationStatus = EnableGenerationStatus,
         InteractiveOverride = StatusInteractiveOverride,
@@ -250,10 +247,14 @@ public sealed class ConsoleUi
     public void Compacting()
     {
         // A compaction callback can fire while RenderStreamAsync is awaiting its next update.
-        // Stop the pre-token spinner before painting compaction status.
-        StopSpinner();
+        // Compaction status takes priority over any delayed idle spinner. Preserve the original
+        // idle deadline when callbacks overlap so a long compaction still shows activity.
         lock (_turnOutputGate)
+        {
+            var idleSince = Status.IdleSince;
             Status.BeginCompaction();
+            Status.RestoreIdle(idleSince);
+        }
     }
 
     /// <summary>Dim note shown when compaction finishes.</summary>
@@ -293,8 +294,8 @@ public sealed class ConsoleUi
     }
 
     /// <summary>
-    /// Consumes a streaming execution, rendering deltas as they arrive. A transient spinner or
-    /// generation/compaction status is cleared before widgets and final markdown. Returns the
+    /// Consumes a streaming execution, rendering deltas as they arrive. A delayed idle spinner
+    /// is cleared before new model output, tool status, widgets, and final markdown. Returns the
     /// final result, or <c>null</c> if the stream ended without one.
     /// </summary>
     public async Task<AgentResult?> RenderStreamAsync(IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
@@ -315,26 +316,20 @@ public sealed class ConsoleUi
     {
         var receivedText = false;
         var status = Status;
+        status.ResetForTurn(CurrentStatusTime());
         var writer = new StreamingMarkdownWriter(
             RenderConsole,
             MarkdownMode,
-            () => PauseStatus(status));
+            () => PauseStatus(status, restartIdle: true));
         var toolRenderer = new StructuredToolCallRenderer(
             RenderConsole,
             ToolDisplay,
             writer.EffectiveMode == MarkdownMode.Raw,
             status,
             DefaultBashTimeoutMs);
-        using var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        lock (_turnOutputGate)
-        {
-            _spinnerStopped = false;
-            _spinnerCts = spinnerCts;
-            _spinnerTask = Task.Run(
-                () => Spin(spinnerCts.Token, RenderConsole, status),
-                CancellationToken.None);
-        }
         var rawMode = writer.EffectiveMode == MarkdownMode.Raw;
+        if (EnableGenerationStatus)
+            TickStatus(status);
         var structuredSeen = false;
         var expectingLegacyResultLine = false;
         AgentResult? result = null;
@@ -345,18 +340,24 @@ public sealed class ConsoleUi
             try
             {
                 while (await timer.WaitForNextTickAsync(heartbeatCts.Token).ConfigureAwait(false))
+                {
+                    // The host's clock is deliberately not restarted on an ordinary heartbeat:
+                    // that would postpone the spinner forever. A fresh wait is started explicitly
+                    // by each stream update or turn boundary.
                     TickStatus(status);
+                }
             }
             catch (OperationCanceledException) { }
         }, CancellationToken.None);
-        // Paint "generating 0 chars" immediately when configured, before the first provider
-        // token arrives. Otherwise a long prefill/reasoning wait is indistinguishable from a hang.
-        if (EnableGenerationStatus)
-            TickStatus(status);
         try
         {
             await foreach (var update in updates.WithCancellation(ct).ConfigureAwait(false))
             {
+                // Provider waits, compaction, and tool execution can all happen between stream
+                // updates. Start a fresh idle period for the next wait; each event-specific case
+                // below clears an active spinner before rendering its own output.
+                lock (_turnOutputGate)
+                    status.NoteWaiting(CurrentStatusTime());
                 switch (update.Kind)
                 {
                     case StreamingUpdateKind.TextDelta when update.Text is { Length: > 0 } text:
@@ -381,21 +382,16 @@ public sealed class ConsoleUi
                             break;
                         }
                         expectingLegacyResultLine = false;
-                        status.Tick();
-                        var recreateAfterSpinnerClear = status.IsTransient && !_spinnerStopped;
-                        StopSpinner();
                         receivedText = true;
-                        // A buffering markdown writer may emit no widget for this delta; recreate
-                        // the transient status after the spinner's clear sequence.
                         writer.Append(text);
-                        if (recreateAfterSpinnerClear)
-                            status.NoteText(0);
-                        status.Tick();
+                        // A buffering markdown writer may emit no widget for this delta. Retire
+                        // any pause it caused, preserving the idle timer started by NoteText.
+                        lock (_turnOutputGate)
+                            status.NoteWaiting();
                         break;
                     case StreamingUpdateKind.ToolCallStarted when update.ToolCall is { } started:
                         structuredSeen = true;
                         PauseStatus(status);
-                        StopSpinner();
                         // The markdown writer buffers prose until a complete block. Flush it here so
                         // the tool line appears after the reasoning that preceded the call, not before.
                         writer.FlushPending();
@@ -407,6 +403,10 @@ public sealed class ConsoleUi
                         PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Finished(finished);
+                        // After the completed tool widget, the agent sends results back to the
+                        // provider without emitting stream updates. Start the next idle wait now.
+                        lock (_turnOutputGate)
+                            status.NoteWaiting(CurrentStatusTime());
                         break;
                     case StreamingUpdateKind.RoundProgress when update.Progress is { } progress:
                         structuredSeen = true;
@@ -414,10 +414,15 @@ public sealed class ConsoleUi
                         PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Progress(progress);
+                        lock (_turnOutputGate)
+                            status.NoteWaiting(CurrentStatusTime());
                         break;
                     case StreamingUpdateKind.Completed:
                         result = update.Result;
-                        status.Tick();
+                        PauseStatus(status);
+                        break;
+                    default:
+                        PauseStatus(status);
                         break;
                 }
             }
@@ -426,7 +431,6 @@ public sealed class ConsoleUi
         {
             heartbeatCts.Cancel();
             try { await heartbeat.ConfigureAwait(false); } catch (OperationCanceledException) { }
-            StopSpinner();
             PauseStatus(status);
             writer.Flush();
             if (receivedText && rawMode)
@@ -518,43 +522,13 @@ public sealed class ConsoleUi
     /// <summary>Clears the terminal.</summary>
     public void Clear() => AnsiConsole.Clear();
 
-    private static void ClearSpinnerLine(IAnsiConsole console)
-    {
-        // Overwrite whatever the spinner drew with spaces, then return to column 0.
-        TerminalStatusWriter.ClearLine(console, length: 40);
-    }
-
-    private async Task Spin(CancellationToken ct, IAnsiConsole console, TurnStatusIndicator status)
-    {
-        // No animation when output is redirected — raw frames would just be log noise.
-        if (!status.IsInteractive)
-            return;
-        var i = 0;
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                var frame = SpinnerFrames[i++ % SpinnerFrames.Length];
-                lock (_turnOutputGate)
-                {
-                    if (ct.IsCancellationRequested)
-                        break;
-                    TerminalStatusWriter.WriteFrame(console, $"{frame} thinking…");
-                }
-                await Task.Delay(TurnStatusIndicator.SpinnerFrameInterval, ct).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Normal: spinner stopped because output started or the turn ended.
-        }
-    }
-
-    private void PauseStatus(TurnStatusIndicator status)
+    private void PauseStatus(TurnStatusIndicator status, bool restartIdle = false)
     {
         lock (_turnOutputGate)
-            status.Pause();
+            status.Pause(restartIdle);
     }
+
+    private DateTimeOffset CurrentStatusTime() => StatusClock?.Invoke() ?? DateTimeOffset.UtcNow;
 
     /// <summary>
     /// Clears transient status before an independently rendered interactive prompt. The prompt
@@ -563,7 +537,6 @@ public sealed class ConsoleUi
     /// </summary>
     private void BeginInteractivePrompt()
     {
-        StopSpinner();
         lock (_turnOutputGate)
         {
             // The authorization prompt is a direct input request; force the cursor visible even
@@ -571,8 +544,6 @@ public sealed class ConsoleUi
             if (CanControlCursor)
                 CursorVisibility.ShowForInput(force: true);
             Status.BeginPromptPause();
-            // The heartbeat can be waiting on this lock; stop it before another tick is released.
-            _spinnerCts?.Cancel();
         }
     }
 
@@ -653,42 +624,6 @@ public sealed class ConsoleUi
         {
             if (!status.IsPromptPaused && !status.BeginGeneration())
                 status.Tick();
-        }
-    }
-
-    private void StopSpinner()
-    {
-        if (_spinnerCts is null)
-            return;
-
-        IAnsiConsole console;
-        lock (_turnOutputGate)
-        {
-            // Idempotent: the spinner line is cleared exactly once — either when the first
-            // delta arrives, or here in the finally block for spinner-only (no text) runs.
-            console = RenderConsole;
-            if (_spinnerCts is null)
-                return;
-            _spinnerCts.Cancel();
-            _spinnerCts = null;
-            _spinnerStopped = true;
-        }
-
-        try
-        {
-            _spinnerTask?.Wait(TimeSpan.FromSeconds(1));
-        }
-        catch (AggregateException)
-        {
-            // Spinner faults are cosmetic and must never fail a turn.
-        }
-
-        lock (_turnOutputGate)
-        {
-            Status.Pause();
-            if (Status.IsInteractive && !Status.IsPromptPaused)
-                ClearSpinnerLine(console);
-            _spinnerTask = null;
         }
     }
 }
