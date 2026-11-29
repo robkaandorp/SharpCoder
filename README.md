@@ -83,6 +83,30 @@ All locally invokable tools are guarded: built-in bash, file-operation and skill
 
 This callback boundary covers only tools SharpCoder registers for the model. Trusted host entry points are outside it and must be authorized by the host when needed: direct use of raw `FileTools`, host-retained unwrapped custom functions, and public `SubAgentManager.StartAsync`.
 
+## Web tools
+
+`SharpCoder.Providers` includes an Ollama web transport and optional model-tool adapter. The host configures the HTTPS backend endpoint, owns the `HttpClient` and supplies a credential accessor; successful transport DTOs remain host-only. To expose `web_search` and `web_fetch`, provide a mandatory output transform and pass the adapter's tools to your agent or other `IChatClient` consumer:
+
+```csharp
+using SharpCoder.Providers.Web;
+
+var webClient = new OllamaWebClient(new OllamaWebClientOptions
+{
+    BaseUri = new Uri("https://ollama.example/"),
+    HttpClient = httpClient, // Host-created and host-owned.
+    CredentialAccessor = () => credentialProvider.GetToken()
+});
+
+var webTools = new OllamaWebTools(webClient, new OllamaWebToolsOptions
+{
+    OutputTransform = (value, cancellationToken) => RedactAsync(value, cancellationToken)
+});
+
+var tools = webTools.Tools; // web_search, web_fetch
+```
+
+Queries and fetch URLs reach the configured backend before output transformation. Hosts must authorize backend access and input disclosure, and define egress/redirect/TLS/logging policy, redaction, and prompt-injection handling. The transform governs model output only; it does not authorize requests. Apply any general `AgentOptions.AuthorizeTool` policy separately. This section documents the root README; `SharpCoder.Providers` has a separate packed README.
+
 ## Sessions
 
 Sessions provide persistent, multi-turn conversations. The agent remembers prior turns and builds on them:
