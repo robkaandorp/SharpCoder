@@ -83,6 +83,30 @@ All locally invokable tools are guarded: built-in bash, file-operation and skill
 
 This callback boundary covers only tools SharpCoder registers for the model. Trusted host entry points are outside it and must be authorized by the host when needed: direct use of raw `FileTools`, host-retained unwrapped custom functions, and public `SubAgentManager.StartAsync`.
 
+## Web tools
+
+`SharpCoder.Providers` includes an Ollama web transport and optional model-tool adapter. The host configures the HTTPS backend endpoint, owns the `HttpClient` and supplies a credential accessor; successful transport DTOs remain host-only. To expose `web_search` and `web_fetch`, provide a mandatory output transform and pass the adapter's tools to your agent or other `IChatClient` consumer:
+
+```csharp
+using SharpCoder.Providers.Web;
+
+var webClient = new OllamaWebClient(new OllamaWebClientOptions
+{
+    BaseUri = new Uri("https://ollama.example/"),
+    HttpClient = httpClient, // Host-created and host-owned.
+    CredentialAccessor = () => credentialProvider.GetToken()
+});
+
+var webTools = new OllamaWebTools(webClient, new OllamaWebToolsOptions
+{
+    OutputTransform = (value, cancellationToken) => RedactAsync(value, cancellationToken)
+});
+
+var tools = webTools.Tools; // web_search, web_fetch
+```
+
+Queries and fetch URLs reach the configured backend before output transformation. Hosts must authorize backend access and input disclosure, and define egress/redirect/TLS/logging policy, redaction, and prompt-injection handling. The transform governs model output only; it does not authorize requests. Apply any general `AgentOptions.AuthorizeTool` policy separately. This section documents the root README; `SharpCoder.Providers` has a separate packed README.
+
 ## Sessions
 
 Sessions provide persistent, multi-turn conversations. The agent remembers prior turns and builds on them:
@@ -302,6 +326,9 @@ var options = new AgentOptions
 
     // Enable shell command execution (default: false — security risk!)
     EnableBash = false,
+    // Which shell execute_bash_command launches (default: Auto —
+    // pwsh → powershell.exe → cmd.exe on Windows; bash → /bin/sh on Linux/macOS)
+    BashShell = SharpCoder.ShellPreference.Auto,
 
     // File system tools (default: true)
     EnableFileOps = true,
@@ -328,7 +355,9 @@ var options = new AgentOptions
     // Context management
     MaxContextTokens = 100_000,   // model's context window
     CompactionThreshold = 0.8,    // compact at 80% usage
-    CompactionRetainRecent = 10,  // keep last 10 messages verbatim
+    CompactionRetainRecent = 2,     // floor: always keep at least this many recent messages
+    CompactionRetainTokens = 16_000, // keep as many recent messages as fit in 16k tokens
+    EnableToolResultElision = true,  // stub out bulky old tool results instead of summarizing them
     EnableAutoCompaction = true,  // enabled by default
 
     // Optional: separate (cheaper) model for context compaction summaries
@@ -360,6 +389,23 @@ var options = new AgentOptions
 | `grep` | Search file contents with regex | `EnableFileOps` |
 | `execute_bash_command` | Run shell commands | `EnableBash` |
 | `list_skills` / `load_skill` | Discover and load project skills | `EnableSkills` |
+
+On Windows the command runs under PowerShell 7+ (`pwsh`) when it is installed, falling
+back to Windows PowerShell (`powershell.exe`), then to `cmd.exe` if neither is present. On
+Linux and macOS it uses `bash` found on `PATH`, falling back to `/bin/sh`. Shells are located via `PATH`, never via fixed install locations. The shell is resolved once when the
+agent is built; if the configured shell cannot be found, construction throws instead of failing
+on the first command. On PowerShell the command is executed with a UTF-8 console encoding prelude
+and a `-EncodedCommand` wrapper, so Unicode in the command and in output round-trips correctly and
+no shell quoting rules leak into your command text; output is UTF-8. Cmdlet error records are
+emitted by PowerShell as CLIXML on stderr (e.g. `#< CLIXML`), which is how PowerShell surfaces
+them when nobody is attached to the console — that is normal, not corruption. Prefer
+`pwsh`/PowerShell syntax (`Get-ChildItem`, `;`) over cmd.exe syntax; `&&`/`||` only work in
+PowerShell 7+. To force a specific shell set `BashShell` (`SharpCoder.ShellPreference.Pwsh`,
+`PowerShell`, `Cmd`, `Bash`, or `Auto`) — or `BashShellPath` for an arbitrary executable such as
+Git Bash or WSL bash. On cmd.exe the command tail is passed through verbatim after
+`/d /s /c ` (cmd.exe does not understand .NET argument quoting). If you set
+`BashShellArgsFormat`, its output is split on whitespace with quote-grouping and no escape
+processing — it is not a shell-quoted string.
 
 `execute_bash_command` accepts an optional `timeout_ms` tool argument: a positive integer in milliseconds for that invocation. If omitted or `null`, the instance-configured default applies (normally 120000 ms); for example, `900000` provides a 15-minute budget. Zero or negative values are rejected before process launch, and each invocation starts a fresh shell process. The original C# caller signature remains compatible. Each stdout and stderr stream is capped at about 50,000 characters; for full output, redirect it to a file and use `grep` or `tail` to inspect it. A valid tool call is:
 
@@ -413,8 +459,8 @@ Long-running sessions can exceed model context limits. SharpCoder automatically 
 
 - Triggered when tokens exceed `CompactionThreshold × MaxContextTokens`
 - Uses exact token counts from the most recent API round-trip (`LastKnownContextTokens`) when available; falls back to heuristic estimate (`~4 chars per token`) before the first API call. When tools are invoked, the token count reflects the final round's context size — not the sum across all internal tool-call round-trips.
-- Older messages are summarized into a single `[CONTEXT SUMMARY]` message
-- Recent messages (count controlled by `CompactionRetainRecent`) are kept verbatim
+- Two-stage: old **tool-result bodies and attachments are first elided** (replaced by a one-line stub naming the tool, its arguments and the payload size — re-run the tool to recover the content). If elision alone brings the history back under the threshold, no summarization call is made at all; otherwise the remaining old messages are summarized into a single `[CONTEXT SUMMARY]` message
+- Recent messages are kept verbatim within a token budget: as many newest messages as fit in `CompactionRetainTokens` (default 16,000, capped at half the compaction threshold), but always at least `CompactionRetainRecent` (default 2) messages, and never split mid tool-call/tool-result group
 - **Leading system messages are preserved** — all consecutive `ChatRole.System` messages at the start of the history are kept intact and are never included in the summary. Callers do not need to re-add the system prompt after compaction.
 - Key decisions, findings, and file paths are preserved in the summary
 - **Automatic recovery** — If an API call fails due to context overflow (`model_max_prompt_tokens_exceeded`), the agent force-compacts the session and retries once
@@ -444,10 +490,116 @@ Run `dotnet build` to compile the solution.
 
 The agent calls `list_skills` to discover what's available and `load_skill` to read the full instructions.
 
+## Command-line interface
+
+The repository includes a small terminal front-end over the library, in `src/SharpCoder.Cli` (not shipped to NuGet). It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`.
+
+```bash
+dotnet run --project src/SharpCoder.Cli -- \
+    --model ollama-local/llama3 "Summarize this repository"
+
+# interactive session (default)
+dotnet run --project src/SharpCoder.Cli
+```
+
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write and bash tools, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`).
+
+#### REPL commands
+
+| Command | Description |
+| --- | --- |
+| `/help` | Show the in-REPL command table |
+| `/save [path]` | Save the session (defaults to the `--save` path). Reports the path it wrote |
+| `/session` | Show session statistics: id, message/tool/token counts, context window and compaction point |
+| `/markdown [mode]` | Show or set markdown rendering (`auto`, `live`, `full`, `raw`) |
+| `/verbose [on\|off]` | Show or set tool display: compact one-liners (default) or full panels |
+| `/clear` | Clear the screen (does not clear the conversation history) |
+| `/exit`, `/quit`, `/q` | Save (if `--save`) and exit |
+
+Per-turn autosaves from `--save` are silent; only an explicit `/save` prints a confirmation. Session files are written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
+
+### Structured tool updates
+
+The CLI renders tool calls in two modes, switched with `/verbose [on|off]` (or `--verbose` at startup):
+
+- **Compact** (default) — one line per call (two for bash), driven by structured `ToolCallFacts` rather than by scraping result text. Each line is **two columns**: the icon, label and subject (a filename, search pattern or skill name) flush **left**, and the metrics + elapsed time flush **right** at the terminal margin. This keeps the numbers in a fixed column across a stream of calls, so they are easy to scan. A width-aware path emphasises the filename and elides directories from the left when needed. Examples at 80 columns:
+
+  ```
+  🔧 ✓ Read  src/SharpCoder.Cli/ConsoleUi.cs     138–210 · 4,182 chars · 8ms
+  🔧 ✓ Edit  src/SharpCoder.Cli/Program.cs          1× · −27/+41 chars · 4ms
+  🔧 ✓ Write CHANGELOG.md                                 2,910 chars · 2ms
+  🔧 ✓ Grep  FlushPending  *.cs               7 matches in 3 files · 41ms
+  🔧 ✓ Skill build                                                   1ms
+  🔧 ✓ Bash  ⏱ 2m (default) timeout                        1.4s · exit 0
+              dotnet build SharpCoder.slnx --nologo -v q
+  ```
+
+  `read_file` shows the line range and characters read; `edit_file` shows occurrences replaced plus characters removed/added; `glob`/`grep` show match and file counts; `load_skill`/`list_skills` show the skill name or count; bash shows the effective timeout (human-readable, "(default)" when it came from `--bash-timeout`) on the left and elapsed time + exit code on the right, with the command on a second line. Unknown/custom tools fall back to a generic one-liner. On very narrow terminals whole metric segments are dropped (keeping the elapsed time) so the filename never vanishes and the line never wraps. Errors are red with `✗`.
+
+- **Verbose** — one Spectre panel per call with all arguments, the full untruncated result, running/success/error status, elapsed time, and a round/step progress line. Useful for build/test logs.
+
+In `--markdown raw` mode (redirected output) neither mode writes anything, so `SharpCoder.Cli run "..." > out.txt` contains only the model's text. The compact/verbose choice applies only to tool-call display; markdown rendering of assistant prose is controlled separately by `--markdown`.
+
+These come from the library's additive `AgentOptions.EmitStructuredToolUpdates` flag. When enabled on the manual streaming tool loop, `CodingAgent` emits `StreamingUpdateKind.ToolCallStarted`, `ToolCallCompleted` and `RoundProgress` updates carrying `ToolCallUpdate` (full arguments, untruncated result, error flag, elapsed time) and `RoundProgressUpdate`. The flag defaults to `false`; the pre-existing markdown text narration is still emitted unchanged, so existing hosts that only read `TextDelta` see exactly the same output:
+
+```csharp
+var options = new AgentOptions
+{
+    ShowToolCallsInStream = true,
+    EmitStructuredToolUpdates = true,
+};
+
+await foreach (var update in agent.ExecuteStreamingAsync(session, task))
+{
+    if (update.Kind == StreamingUpdateKind.ToolCallCompleted && update.ToolCall is { } t)
+        Console.WriteLine($"{t.Name}: {t.Result} ({t.Elapsed.TotalMilliseconds:n0} ms, error={t.IsError})");
+}
+```
+
+The flag has no effect on the default streaming path, where `FunctionInvokingChatClient` owns the tool loop and individual invocations are not observable.
+
+### Tool confirmation
+
+By default the CLI asks for consent before `write_file`, `edit_file` and `execute_bash_command` run. The prompt shows the tool name and its arguments; answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Read/search tools and skills are never prompted. A denial is returned to the agent as a refusal — the tool does not run and no file or command is affected.
+
+`--confirm-tools` selects the mode:
+
+| Mode | Behavior |
+| --- | --- |
+| `auto` (default) | Prompt on an interactive terminal; auto-allow when input or output is redirected, so `SharpCoder.Cli run … > out.txt` never hangs |
+| `always` | Prompt even when redirected; EOF / no answer denies (fail closed) |
+| `never` | Allow all guarded calls without asking — for CI and trusted batches |
+
+`-y` / `--yes` is an alias for `never`. The startup configuration table shows the effective mode. Note that `--read-only` and `--no-writes` remove the write tools entirely, which is a stronger guarantee than prompting.
+
+### Startup environment context
+
+By default the CLI adds a compact **environment context** block to the agent's system prompt so the model knows its surroundings without probing: OS/architecture, .NET runtime and SDK version, work directory, git branch / status / last commit, a bounded top-level workspace listing, and the enabled tool set (including the resolved shell and read-only state). It is a startup snapshot — the agent should re-check with a tool if state may have changed. Everything is best-effort with short timeouts (a missing toolchain or a non-git directory reports `unavailable`) and the output is capped (20 git-status lines, 40 workspace entries, 4,000 characters per command), so it cannot consume a meaningful share of the context window. Use `--no-env-context` to disable it; the startup configuration table shows the effective setting.
+
+### Markdown rendering
+
+Assistant output is rendered as markdown in the terminal. The CLI renders complete blocks as they finish arriving, so output still streams live; tool-call notes are shown as dim one-liners. It understands headings, paragraphs, bold/italic/strikethrough, inline code, fenced code blocks (with language label), ordered/unordered/task lists, blockquotes, tables, links, and horizontal rules.
+
+`--markdown` selects how much processing happens. It defaults to `auto`, which uses `live` on an interactive terminal and `raw` when output is redirected or piped (so `SharpCoder.Cli … > out.txt` stays plain text):
+
+| Mode | Behavior |
+| --- | --- |
+| `live` | Render each block as soon as it is complete (default on a TTY) |
+| `full` | Buffer the whole turn and render once at the end |
+| `raw` | No processing; the model's bytes are written verbatim |
+| `auto` | `live` on a TTY, `raw` otherwise (default) |
+
+`/markdown` in the interactive REPL shows or changes the mode for the rest of the session.
+
+The CLI sets the context window used for compaction decisions to **1,000,000 tokens by default** (the library default is 100,000), and keeps up to **16,000 tokens** of recent conversation verbatim when compacting (`--retain-tokens`); older tool results are first replaced with one-line elision stubs, and only if that is not enough is the remainder summarized. Override it with `--context-tokens` — accepts a raw number or a `k`/`m` suffix (e.g. `--context-tokens 200000`, `--context-tokens 200k`, `--context-tokens 1m`). Compaction triggers at 80% of the configured window. Set this to your model's real window: set it too low and the agent compacts long before it needs to; set it too high and a smaller model fails with context-overflow errors (the agent then force-compacts and retries once, at the cost of the failed request and a more aggressive compaction than pre-emptive one).
+
+The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is deliberately **not** in `SharpCoder.slnx` (CI builds the solution with the .NET 10 SDK); build it directly with `dotnet build src/SharpCoder.Cli` until CI moves to .NET 11.
+
 ## Security
 
 - **Path traversal protection** — all file operations are confined to `WorkDirectory`
-- **Bash disabled by default** — opt in explicitly with `EnableBash = true`
+- **Bash disabled by default** — opt in explicitly with `EnableBash = true` (CLI: `--bash`)
+- **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the write tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
 - **No sandboxing for bash** — when enabled, the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
 
 ## License

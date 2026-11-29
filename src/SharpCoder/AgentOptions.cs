@@ -49,10 +49,30 @@ public sealed class AgentOptions
     public bool EnableBash { get; set; } = false;
 
     /// <summary>
+    /// Selects which shell <c>execute_bash_command</c> launches. Defaults to
+    /// <see cref="SharpCoder.ShellPreference.Auto"/>: on Windows it prefers PowerShell 7+
+    /// (<c>pwsh</c>) when found on PATH, then Windows PowerShell (<c>powershell.exe</c>),
+    /// then <c>cmd.exe</c>; on Linux/macOS it prefers <c>bash</c> from PATH and falls back to
+    /// <c>/bin/sh</c>. <see cref="SharpCoder.ShellPreference.PowerShell"/>,
+    /// <see cref="SharpCoder.ShellPreference.Pwsh"/> and <see cref="SharpCoder.ShellPreference.Cmd"/>
+    /// are Windows-only and throw <see cref="System.InvalidOperationException"/> elsewhere.
+    /// <see cref="SharpCoder.ShellPreference.Bash"/> is valid on both platforms (bash from PATH on
+    /// Windows, e.g. Git for Windows or WSL).
+    /// <para>
+    /// The shell is resolved once, when the agent is constructed, not per command.
+    /// If the requested shell cannot be found, construction throws <see cref="System.InvalidOperationException"/>;
+    /// a misconfigured <see cref="BashShell"/> fails fast at startup rather than on the first command.
+    /// </para>
+    /// In <see cref="SharpCoder.ShellPreference.Auto"/> on Unix, falling back to <c>/bin/sh</c> is only
+    /// an option when no <c>bash</c> is found on PATH.
+    /// Ignored when <see cref="BashShellPath"/> is set.
+    /// </summary>
+    public SharpCoder.ShellPreference BashShell { get; set; } = SharpCoder.ShellPreference.Auto;
+
+    /// <summary>
     /// Optional shell executable override used by <c>execute_bash_command</c>. When set,
-    /// this path is used instead of the platform default (<c>cmd.exe</c> on Windows,
-    /// <c>/bin/bash</c> elsewhere). Typical uses on Windows: <c>bash.exe</c> (WSL),
-    /// <c>C:\Program Files\Git\bin\bash.exe</c> (Git Bash), or <c>pwsh.exe</c>.
+    /// this path is used instead of <see cref="BashShell"/>. Typical uses on Windows: <c>bash.exe</c> (WSL),
+    /// <c>C:\Program Files\Git\bin\bash.exe</c> (Git Bash), or a fully pinned <c>pwsh.exe</c> path.
     /// <para>
     /// When overriding, also set <see cref="BashShellArgsFormat"/> if the shell's flag
     /// for passing a single command string is not <c>-c "..."</c>.
@@ -61,12 +81,23 @@ public sealed class AgentOptions
     public string? BashShellPath { get; set; }
 
     /// <summary>
-    /// Optional formatter that converts the LLM-supplied command string into the
-    /// arguments passed to <see cref="BashShellPath"/>. Receives the raw command,
-    /// returns the full argument string. Defaults to <c>-c "{command}"</c> with
-    /// double-quote escaping (bash-style) when <see cref="BashShellPath"/> is set.
+    /// Optional formatter that converts the LLM-supplied command string into the argument
+    /// string passed to <see cref="BashShellPath"/>. The returned string is split on whitespace
+    /// into individual arguments; runs of single- or double-quoted text are grouped into one
+    /// argument (quote characters are dropped) and there is no escape processing —
+    /// <c>\</c> is not special. When <see cref="BashShellPath"/> is set without this formatter,
+    /// the command is passed as a single argument after <c>-c</c>.
     /// </summary>
     public Func<string, string>? BashShellArgsFormat { get; set; }
+
+    /// <summary>
+    /// Default whole-capture timeout for <c>execute_bash_command</c>, in milliseconds. The model can
+    /// still override it per call with <c>timeout_ms</c>. Values less than or equal to zero use
+    /// 120000. Defaults to <c>120000</c>, preserving the previous hard-coded behaviour. The
+    /// effective value (and whether the default was used) is reported in
+    /// <see cref="ToolCallFacts.TimeoutMs"/> / <see cref="ToolCallFacts.TimeoutIsDefault"/>.
+    /// </summary>
+    public int BashTimeoutMs { get; set; } = 120000;
 
     /// <summary>Registers tools for reading files and searching paths and contents. File paths are checked for lexical containment within <see cref="WorkDirectory"/>, but symlinks and reparse points are not resolved, so a workspace link can allow a read or search to reach a file outside the workspace. Defaults to <see langword="true"/>.</summary>
     public bool EnableFileOps { get; set; } = true;
@@ -96,8 +127,34 @@ public sealed class AgentOptions
     /// <summary>Fraction of MaxContextTokens at which automatic compaction triggers (0.0–1.0).</summary>
     public double CompactionThreshold { get; set; } = 0.8;
 
-    /// <summary>Number of recent messages to keep verbatim during compaction.</summary>
-    public int CompactionRetainRecent { get; set; } = 10;
+    /// <summary>
+    /// Minimum number of recent messages to keep verbatim during compaction — a floor, not a target.
+    /// The token budget <see cref="CompactionRetainTokens"/> usually keeps more (or fewer large)
+    /// messages; this value is only the lower bound. Defaults to 2.
+    /// </summary>
+    public int CompactionRetainRecent { get; set; } = 2;
+
+    /// <summary>
+    /// Token budget for the verbatim tail retained during compaction. The newest messages are kept
+    /// until adding one more would exceed this budget (never fewer than <see cref="CompactionRetainRecent"/>
+    /// messages are kept). The effective budget is further capped at half the compaction threshold
+    /// (<see cref="MaxContextTokens"/> × <see cref="CompactionThreshold"/>), which guarantees a full
+    /// context-half of headroom after compaction and prevents retain-and-recompact thrashing when
+    /// recent messages are huge (e.g. large tool results). Defaults to 16,000 tokens.
+    /// </summary>
+    public int CompactionRetainTokens { get; set; } = 16_000;
+
+    /// <summary>
+    /// When enabled, compaction can first elide the most expensive content of messages older than
+    /// the retained tail — tool-result bodies (replaced by a one-line stub naming the tool and the
+    /// number of characters, so the model can re-run the tool to recover the data) and image/PDF
+    /// attachments — before falling back to LLM summarization. Elision only short-circuits
+    /// summarization when it buys a substantial amount of headroom; otherwise it would discard old
+    /// tool data and re-trigger compaction a few turns later without ever producing a summary.
+    /// Elision never touches the retained tail, user or assistant text. Defaults to
+    /// <see langword="false"/> so a threshold-triggered compaction produces a durable summary.
+    /// </summary>
+    public bool EnableToolResultElision { get; set; }
 
     /// <summary>Enable automatic context compaction when approaching token limits.</summary>
     public bool EnableAutoCompaction { get; set; } = true;
@@ -242,6 +299,22 @@ public sealed class AgentOptions
     /// <c>FunctionInvokingChatClient</c> as a black box).
     /// </summary>
     public bool ShowToolCallsInStream { get; set; }
+
+    /// <summary>
+    /// When <c>true</c>, the manual streaming tool loop (<see cref="ShowToolCallsInStream"/>)
+    /// additionally emits structured <see cref="StreamingUpdateKind.ToolCallStarted"/>,
+    /// <see cref="StreamingUpdateKind.ToolCallCompleted"/> and
+    /// <see cref="StreamingUpdateKind.RoundProgress"/> updates carrying full tool arguments,
+    /// untruncated results, error state and elapsed time. The markdown-formatted text narration
+    /// from <see cref="ShowToolCallsInStream"/> is still emitted unchanged, so existing hosts that
+    /// only consume <see cref="StreamingUpdateKind.TextDelta"/> see exactly the same bytes.
+    /// <para>
+    /// Has no effect when <see cref="ShowToolCallsInStream"/> is <c>false</c>: on that path
+    /// <c>FunctionInvokingChatClient</c> owns the tool loop and SharpCoder cannot observe individual
+    /// invocations. Defaults to <c>false</c>.
+    /// </para>
+    /// </summary>
+    public bool EmitStructuredToolUpdates { get; set; }
 
     /// <summary>
     /// Optional <see cref="IChatClient"/> to use for context compaction summaries.
