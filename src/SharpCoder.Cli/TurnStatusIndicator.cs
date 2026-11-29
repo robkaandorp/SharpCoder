@@ -20,7 +20,13 @@ namespace SharpCoder.Cli;
 internal sealed class TurnStatusIndicator
 {
     private const string CompactingLabel = "↻ compacting context…";
-    private static readonly TimeSpan ToolStatusRefresh = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Shared frame interval for the thinking spinner, streaming heartbeat, and in-flight tool
+    /// spinner. Generation/compaction elapsed counters still use their one-second refresh.
+    /// </summary>
+    internal static readonly TimeSpan SpinnerFrameInterval = TimeSpan.FromMilliseconds(80);
+
     private const int MaxToolLabelLength = 120;
     private const int StatusFramePrefixWidth = 20;
 
@@ -132,7 +138,7 @@ internal sealed class TurnStatusIndicator
     }
 
     /// <summary>
-    /// Shows an in-flight tool call immediately and starts a low-frequency elapsed spinner. No
+    /// Shows an in-flight tool call immediately and starts the shared 80 ms spinner. No
     /// permanent line is written for compact/raw output; only the transient cursor line is used.
     /// </summary>
     public void BeginToolCall(string label)
@@ -148,10 +154,10 @@ internal sealed class TurnStatusIndicator
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
-            if (!PromptPaused)
-                _paused = false;
-            else
+            if (PromptPaused)
                 return; // An interactive prompt owns the terminal; do not paint a tool frame.
+            _paused = false;
+            Paint(now, force: true);
         }
     }
 
@@ -233,7 +239,8 @@ internal sealed class TurnStatusIndicator
             var now = _clock();
             if (_kind == StatusKind.ToolCall)
                 _toolFrame++;
-            Paint(now, force: false, intervalOverride: _kind == StatusKind.ToolCall ? ToolStatusRefresh : null);
+            Paint(now, force: false,
+                intervalOverride: _kind == StatusKind.ToolCall ? SpinnerFrameInterval : null);
         }
     }
 

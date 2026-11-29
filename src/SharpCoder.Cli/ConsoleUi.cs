@@ -294,7 +294,7 @@ public sealed class ConsoleUi
         using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var heartbeat = Task.Run(async () =>
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+            using var timer = new PeriodicTimer(TurnStatusIndicator.SpinnerFrameInterval);
             try
             {
                 while (await timer.WaitForNextTickAsync(heartbeatCts.Token).ConfigureAwait(false))
@@ -495,7 +495,7 @@ public sealed class ConsoleUi
                         break;
                     TerminalStatusWriter.WriteFrame(console, $"{frame} thinking…");
                 }
-                await Task.Delay(80, ct).ConfigureAwait(false);
+                await Task.Delay(TurnStatusIndicator.SpinnerFrameInterval, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

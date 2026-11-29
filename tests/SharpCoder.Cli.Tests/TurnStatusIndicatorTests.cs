@@ -307,7 +307,7 @@ public class TurnStatusIndicatorTests
         status.BeginToolCall("execute_bash_command: " + new string('x', 300));
         for (var i = 0; i < 20; i++)
         {
-            clock.Now += TimeSpan.FromMilliseconds(250);
+            clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
             status.Tick();
         }
         status.EndToolCall();
@@ -318,6 +318,36 @@ public class TurnStatusIndicatorTests
         Assert.Contains("execute_bash_command", notices[0]);
         Assert.True(notices[0].Length <= 120);
         Assert.DoesNotContain("… generating", console.Output);
+    }
+
+    [Fact]
+    public void ToolSpinner_RepaintsAtThinkingSpinnerCadenceWithoutNewlines()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        console.Profile.Width = 80;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.BeginToolCall("execute_bash_command: sleep 10");
+        for (var i = 0; i < 10; i++)
+        {
+            clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
+            status.Tick();
+        }
+        status.EndToolCall();
+
+        var frames = console.Output
+            .Split('\r', StringSplitOptions.RemoveEmptyEntries)
+            .Where(frame => frame.Contains("sleep 10", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(TimeSpan.FromMilliseconds(80), TurnStatusIndicator.SpinnerFrameInterval);
+        Assert.Equal(11, frames.Length); // one immediate frame plus ten heartbeat frames
+        Assert.All(frames, frame => Assert.True(frame.Length < console.Profile.Width));
+        Assert.DoesNotContain('\n', console.Output);
     }
 
     [Fact]
