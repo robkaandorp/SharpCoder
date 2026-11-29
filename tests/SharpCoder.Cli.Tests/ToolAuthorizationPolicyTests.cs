@@ -40,6 +40,8 @@ public class ToolAuthorizationPolicyTests
     [InlineData("write_file")]
     [InlineData("edit_file")]
     [InlineData("execute_bash_command")]
+    [InlineData("web_search")]
+    [InlineData("web_fetch")]
     public void SensitiveTools_WithoutPromptContext_FailClosed(string toolName)
     {
         var prompter = new ScriptedPrompter(ToolConfirmationAnswer.Yes);

@@ -109,8 +109,9 @@ public sealed class CliOptions
     public bool VerboseToolResults { get; init; }
 
     /// <summary>
-    /// How the CLI asks for consent before a side-effecting tool call (<c>write_file</c>,
-    /// <c>edit_file</c>, <c>execute_bash_command</c>). Defaults to
+    /// How the CLI asks for consent before a workspace-changing, shell, or network-facing tool
+    /// call (<c>write_file</c>, <c>edit_file</c>, <c>execute_bash_command</c>,
+    /// <c>web_search</c>, <c>web_fetch</c>). Defaults to
     /// <see cref="ToolConfirmationMode.Auto"/>: prompt on an interactive terminal, auto-allow when
     /// input or output is redirected so scripted runs never hang.
     /// </summary>
@@ -118,6 +119,20 @@ public sealed class CliOptions
 
     /// <summary>True when <c>-v</c>/<c>--version</c> was passed; the caller should print the version and exit.</summary>
     public bool ShowVersion { get; init; }
+
+    /// <summary>
+    /// When <see langword="true"/>, do not register the model-facing <c>web_search</c> /
+    /// <c>web_fetch</c> tools even though <c>OLLAMA_API_KEY</c> is present. Set by
+    /// <c>--no-web-tools</c>.
+    /// </summary>
+    public bool NoWebTools { get; init; }
+
+    /// <summary>
+    /// Whether the two Ollama web tools will be registered: a non-blank <c>OLLAMA_API_KEY</c> was
+    /// present when the command line was parsed and <c>--no-web-tools</c> was not passed. The
+    /// decision is a startup snapshot; the credential itself is re-read for every tool call.
+    /// </summary>
+    public bool WebToolsEnabled { get; init; }
 
     /// <summary>
     /// Hide the terminal cursor while an agent turn renders, showing it whenever user input is
@@ -166,10 +181,12 @@ public sealed class CliOptions
                                       The model can still override it per call with timeout_ms.
                 --no-env-context      Do not add the startup environment snapshot (OS, SDK, git
                                       state, workspace layout, enabled tools) to the system prompt.
+                --no-web-tools        Disable web_search/web_fetch even when OLLAMA_API_KEY is set.
                 --confirm-tools <mode>
-                                      Consent for write_file, edit_file and execute_bash_command:
-                                      auto (default — prompt on a terminal, auto-allow when piped),
-                                      always (prompt even when piped; EOF denies), never (allow all).
+                                      Consent for write_file, edit_file, execute_bash_command and
+                                      the web tools: auto (default — prompt on a terminal,
+                                      auto-allow when piped), always (prompt even when piped; EOF
+                                      denies), never (allow all).
                 -y, --yes             Alias for --confirm-tools never (CI / trusted batches).
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
@@ -182,7 +199,10 @@ public sealed class CliOptions
         ENVIRONMENT
             LLM_PROVIDER              Default provider when --model is absent (default: copilot).
             GITHUB_TOKEN / GH_TOKEN   Token for the copilot and github providers.
-            OLLAMA_API_KEY            Required for the ollama-cloud provider.
+            OLLAMA_API_KEY            Required for the ollama-cloud provider. Also enables
+                                      web_search/web_fetch against https://ollama.com when set.
+            OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool
+                                      backend; independent of OLLAMA_URL and the chat provider.
             OLLAMA_URL                Base URL for ollama-local (default: http://localhost:11434).
 
         EXAMPLES
@@ -197,7 +217,15 @@ public sealed class CliOptions
     /// Parses a command line. Returns <c>null</c> for <c>-h</c>/<c>--help</c> (caller should print
     /// <see cref="HelpText"/> and exit). Throws <see cref="ArgumentException"/> on invalid input.
     /// </summary>
-    public static CliOptions? Parse(string[] args)
+    public static CliOptions? Parse(string[] args) => Parse(
+        args,
+        Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
+
+    /// <summary>
+    /// Test seam: parses with an explicitly supplied <c>OLLAMA_API_KEY</c> value instead of
+    /// mutating process-wide environment state.
+    /// </summary>
+    internal static CliOptions? Parse(string[] args, string? ollamaApiKey)
     {
         var command = Command.Chat;
         var commandSeen = false;
@@ -219,6 +247,7 @@ public sealed class CliOptions
         var confirmTools = ToolConfirmationMode.Auto;
         var showVersion = false;
         var hideCursor = true;
+        var noWebTools = false;
         var positionals = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -285,6 +314,9 @@ public sealed class CliOptions
                 case "--no-env-context":
                     noEnvContext = true;
                     break;
+                case "--no-web-tools":
+                    noWebTools = true;
+                    break;
                 case "--confirm-tools":
                     confirmTools = ParseConfirmTools(RequireValue(args, ref i, arg));
                     break;
@@ -343,6 +375,8 @@ public sealed class CliOptions
             NoEnvContext = noEnvContext,
             ConfirmTools = confirmTools,
             HideCursor = hideCursor,
+            NoWebTools = noWebTools,
+            WebToolsEnabled = !noWebTools && !string.IsNullOrWhiteSpace(ollamaApiKey),
             ContextTokens = contextTokens,
             RetainTokens = retainTokens,
             BashTimeoutMs = bashTimeoutMs,

@@ -1,3 +1,4 @@
+using System.Globalization;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests;
@@ -72,6 +73,43 @@ public class ConfigurationTableTests
     }
 
     [Fact]
+    public void Configuration_ReportsWebToolsAndBackend()
+    {
+        var enabled = RenderWebTools(enabled: true, webBackend: "https://web.example.test:8443");
+        var disabled = RenderWebTools(enabled: false, webBackend: null);
+
+        Assert.Contains("Web tools", enabled);
+        Assert.Contains("enabled", enabled);
+        Assert.Contains("web_search/web_fetch", enabled);
+        Assert.Contains("https://web.example.test:8443", enabled);
+        Assert.Contains("Web tools", disabled);
+        Assert.Contains("disabled", disabled);
+    }
+
+    private static string RenderWebTools(bool enabled, string? webBackend)
+    {
+        var console = TestConsoleFactory.Create(width: 120);
+        var ui = new ConsoleUi { RenderConsole = console };
+
+        ui.Configuration(
+            model: "copilot/test-model",
+            workDirectory: "/repo",
+            maxSteps: 25,
+            enableBash: false,
+            readOnly: false,
+            noEnvContext: false,
+            confirmTools: ToolConfirmationMode.Auto,
+            reasoning: null,
+            contextTokens: 200_000,
+            shell: SharpCoder.ShellPreference.Auto,
+            savePath: null,
+            webToolsEnabled: enabled,
+            webBackend: webBackend);
+
+        return console.Output;
+    }
+
+    [Fact]
     public void Configuration_UsesSuppliedCompactionThresholdNotHardCodedValue()
     {
         var console = TestConsoleFactory.Create(width: 120);
@@ -92,8 +130,10 @@ public class ConfigurationTableTests
             compactionThreshold: 0.5);
 
         // 200,000 * 0.5 = 100,000; the old hard-coded 0.8 would have printed 160,000.
-        Assert.Contains("100,000", console.Output);
-        Assert.DoesNotContain("160,000", console.Output);
+        // Culture comes from the test module initializer, but use its separator explicitly here.
+        var separator = CultureInfo.CurrentCulture.NumberFormat.NumberGroupSeparator;
+        Assert.Contains($"100{separator}000", console.Output);
+        Assert.DoesNotContain($"160{separator}000", console.Output);
     }
 
     [Fact]
@@ -105,7 +145,8 @@ public class ConfigurationTableTests
 
         ui.ShowSessionStats(session, contextTokens: 200_000, compactionThreshold: 0.5);
 
-        Assert.Contains("100,000", console.Output);
-        Assert.DoesNotContain("160,000", console.Output);
+        var separator = CultureInfo.CurrentCulture.NumberFormat.NumberGroupSeparator;
+        Assert.Contains($"100{separator}000", console.Output);
+        Assert.DoesNotContain($"160{separator}000", console.Output);
     }
 }

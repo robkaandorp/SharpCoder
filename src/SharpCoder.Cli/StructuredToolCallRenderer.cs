@@ -62,8 +62,13 @@ internal sealed class StructuredToolCallRenderer
             "glob" or "grep" => ToolDisplayFormatters.Argument(detail.Arguments, "pattern"),
             "load_skill" => ToolDisplayFormatters.Argument(detail.Arguments, "name"),
             "execute_bash_command" => ToolDisplayFormatters.Argument(detail.Arguments, "command"),
+            "web_search" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
+            "web_fetch" => ToolDisplayFormatters.Argument(detail.Arguments, "url"),
             _ => null,
         };
+        // Keep the status label as plain text: TurnStatusIndicator writes transient frames raw
+        // (and ConsoleUi escapes recorded notices), so Spectre markup here would be shown verbatim.
+        // Compact finished lines escape dynamic subjects separately through CompactSubject.
         var label = string.IsNullOrWhiteSpace(subject) ? detail.Name : $"{detail.Name}: {subject}";
         if (detail.Name == "execute_bash_command")
         {
@@ -134,6 +139,8 @@ internal sealed class StructuredToolCallRenderer
             "list_skills" => SkillsParts(facts),
             "glob" => GlobParts(args, facts),
             "grep" => GrepParts(args, facts),
+            "web_search" => WebSearchParts(args),
+            "web_fetch" => WebFetchParts(args),
             _ => GenericParts(detail),
         };
 
@@ -273,6 +280,14 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Bold(subject), $"{count}{files}");
     }
 
+    // CompactSubject escapes and clips both forms, so a query/URL containing Spectre brackets
+    // stays literal in the finished compact line.
+    private static (CompactSubject, string) WebSearchParts(IReadOnlyDictionary<string, object?> args) =>
+        (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"), string.Empty);
+
+    private static (CompactSubject, string) WebFetchParts(IReadOnlyDictionary<string, object?> args) =>
+        (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"), string.Empty);
+
     private static (CompactSubject, string) GenericParts(ToolCallUpdate detail)
     {
         var parts = detail.Arguments.Take(3)
@@ -290,6 +305,8 @@ internal sealed class StructuredToolCallRenderer
         "glob" => "Glob",
         "grep" => "Grep",
         "execute_bash_command" => "Bash",
+        "web_search" => "Search",
+        "web_fetch" => "Fetch",
         _ => Markup.Escape(name),
     };
 

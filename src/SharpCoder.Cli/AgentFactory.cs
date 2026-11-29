@@ -17,10 +17,15 @@ public sealed class AgentFactory : IAsyncDisposable
     private readonly EnvironmentDigest _environmentDigest;
     private readonly Func<string?, IChatClient> _clientFactory;
     private readonly IToolConfirmationPrompter _confirmationPrompter;
+    private readonly Func<string?> _webCredentialAccessor;
+    private readonly HttpMessageHandler? _webHandler;
+    private readonly string? _webBaseUrl;
 
     private IChatClient? _client;
     private CodingAgent? _agent;
     private AgentOptions? _agentOptions;
+    private OllamaWebToolBundle? _webTools;
+    private string? _webBackend;
 
     public AgentFactory(CliOptions options, ConsoleUi ui)
         : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
@@ -33,7 +38,10 @@ public sealed class AgentFactory : IAsyncDisposable
         ConsoleUi ui,
         EnvironmentDigest environmentDigest,
         Func<string?, IChatClient>? clientFactory = null,
-        IToolConfirmationPrompter? confirmationPrompter = null)
+        IToolConfirmationPrompter? confirmationPrompter = null,
+        Func<string?>? webCredentialAccessor = null,
+        HttpMessageHandler? webHandler = null,
+        string? webBaseUrl = null)
     {
         _options = options;
         _ui = ui;
@@ -44,6 +52,10 @@ public sealed class AgentFactory : IAsyncDisposable
                 Spectre.Console.AnsiConsole.Console,
                 ui.BeginInteractivePromptAction,
                 ui.EndInteractivePromptAction);
+        _webCredentialAccessor = webCredentialAccessor
+            ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
+        _webHandler = webHandler;
+        _webBaseUrl = webBaseUrl;
     }
 
     /// <summary>
@@ -98,6 +110,18 @@ public sealed class AgentFactory : IAsyncDisposable
         if (_options.BashTimeoutMs is { } bashTimeoutMs)
             agentOptions.BashTimeoutMs = bashTimeoutMs;
 
+        // Web tools are independent of the selected chat provider: OLLAMA_API_KEY is the key for
+        // Ollama's cloud web API. Registration is a startup decision; the credential accessor is
+        // called once per invocation, so removing/rotating the variable takes effect immediately.
+        if (_options.WebToolsEnabled)
+        {
+            var webBaseUri = ResolveWebBaseUri(_webBaseUrl);
+            _webBackend = GetWebBackend(webBaseUri);
+            _webTools = OllamaWebToolBundle.Create(_webCredentialAccessor, webBaseUri, _webHandler);
+            foreach (var tool in _webTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
 
@@ -116,6 +140,49 @@ public sealed class AgentFactory : IAsyncDisposable
         return (_agent, session);
     }
 
+    /// <summary>
+    /// Resolves the host-selected web backend. A malformed override fails startup with an
+    /// actionable message rather than silently falling back to the public endpoint.
+    /// </summary>
+    private static Uri ResolveWebBaseUri(string? webBaseUrl)
+    {
+        var raw = webBaseUrl ?? Environment.GetEnvironmentVariable(OllamaWebToolBundle.BaseUriVariable);
+        if (string.IsNullOrWhiteSpace(raw)) return OllamaWebToolBundle.DefaultBaseUri;
+        // Reject raw whitespace, non-HTTPS spellings, queries, fragments and noncanonical
+        // authority spellings before Uri silently discards or rewrites them. The bundle performs
+        // an independent component-level validation before any request can be sent.
+        if (raw != raw.Trim() ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            uri.UserInfo.Length != 0 ||
+            uri.GetComponents(UriComponents.UserInfo | UriComponents.Host | UriComponents.Port,
+                UriFormat.UriEscaped).Contains('@', StringComparison.Ordinal) ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0)
+        {
+            // Never echo the raw environment value: it could carry user info, a query token or
+            // terminal escapes. StartupErrorHints names the variable and the required URL shape.
+            throw new InvalidOperationException(
+                $"{OllamaWebToolBundle.BaseUriVariable} must be a canonical absolute HTTPS URL.");
+        }
+        return uri;
+    }
+
+    /// <summary>
+    /// Derives the display authority from parsed URI components only. <c>OriginalString</c> may
+    /// contain parser-discarded trailing whitespace which must never reach the configuration table.
+    /// </summary>
+    private static string GetWebBackend(Uri baseUri)
+    {
+        var host = baseUri.HostNameType == UriHostNameType.IPv6
+            ? "[" + baseUri.DnsSafeHost + "]"
+            : baseUri.DnsSafeHost;
+        var port = baseUri.IsDefaultPort
+            ? string.Empty
+            : ":" + baseUri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return "https://" + host + port;
+    }
+
     /// <summary>Prints the resolved configuration table.</summary>
     public void ShowConfiguration() =>
         _ui.Configuration(
@@ -132,7 +199,9 @@ public sealed class AgentFactory : IAsyncDisposable
             savePath: _options.SavePath,
             resolvedShell: _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,
-            bashTimeoutMs: _options.BashTimeoutMs);
+            bashTimeoutMs: _options.BashTimeoutMs,
+            webToolsEnabled: _options.WebToolsEnabled,
+            webBackend: _webBackend);
 
     public async ValueTask DisposeAsync()
     {
@@ -140,5 +209,6 @@ public sealed class AgentFactory : IAsyncDisposable
             await _agent.DisposeAsync().ConfigureAwait(false);
         if (_client is IDisposable disposable)
             disposable.Dispose();
+        _webTools?.Dispose();
     }
 }

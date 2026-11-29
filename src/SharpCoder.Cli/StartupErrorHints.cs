@@ -13,7 +13,10 @@ internal static class StartupErrorHints
         if (string.IsNullOrEmpty(message))
             return null;
 
-        // Missing credentials: name the exact variable(s) to set.
+        // More specific web-backend errors must win so a malformed URL is not mistaken for an
+        // OLLAMA_API_KEY/OLLAMA_URL problem. Missing credentials name their exact variable below.
+        if (Contains(message, "OLLAMA_WEB_URL"))
+            return "Set OLLAMA_WEB_URL to an absolute HTTPS URL, or unset it to use https://ollama.com/.";
         if (Contains(message, "OLLAMA_API_KEY"))
             return "Set OLLAMA_API_KEY (or choose a different --model provider).";
         if (Contains(message, "GH_TOKEN") || Contains(message, "GITHUB_TOKEN"))

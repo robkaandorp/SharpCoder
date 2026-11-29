@@ -27,9 +27,10 @@ internal interface IToolConfirmationPrompter
 
 /// <summary>
 /// Implements <c>AgentOptions.AuthorizeTool</c> for the CLI. Only the side-effecting tools are
-/// prompted; read/search tools are allowed immediately. Decisions are returned to SharpCoder's
-/// fail-closed authorization boundary, so a denial produces a model-visible refusal without the
-/// tool running.
+/// prompted; read/search tools are allowed immediately. Web tools are guarded because they disclose
+/// a model-chosen query or URL to an external backend and return untrusted remote content.
+/// Decisions are returned to SharpCoder's fail-closed authorization boundary, so a denial produces
+/// a model-visible refusal without the tool running.
 /// </summary>
 /// <remarks>
 /// The callback can be invoked concurrently (parent agent plus sub-agent tools), so all shared
@@ -37,12 +38,17 @@ internal interface IToolConfirmationPrompter
 /// </remarks>
 internal sealed class ToolAuthorizationPolicy
 {
-    /// <summary>Tools whose calls can change the workspace or the host and therefore need consent.</summary>
+    /// <summary>
+    /// Tools whose calls can change the workspace or disclose data to / fetch content from an
+    /// external backend, and therefore need consent. Local reads and skills are never guarded.
+    /// </summary>
     internal static readonly HashSet<string> SensitiveTools = new(StringComparer.Ordinal)
     {
         "write_file",
         "edit_file",
         "execute_bash_command",
+        "web_search",
+        "web_fetch",
     };
 
     private readonly IToolConfirmationPrompter _prompter;
@@ -75,8 +81,9 @@ internal sealed class ToolAuthorizationPolicy
     {
         ct.ThrowIfCancellationRequested();
 
-        // Reads never need consent — prompting for every read_file/glob/grep would make the REPL
-        // unusable. Only the three side-effecting built-ins are guarded.
+        // Local reads never need consent — prompting for every read_file/glob/grep would make the
+        // REPL unusable. Only workspace changes, shell execution and network-facing web tools are
+        // guarded.
         if (!SensitiveTools.Contains(toolName))
             return ToolAuthorizationDecision.Allow;
         if (_mode == ToolConfirmationMode.Never)

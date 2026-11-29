@@ -187,7 +187,9 @@ public sealed class ConsoleUi
         string? savePath,
         string? resolvedShell = null,
         double? compactionThreshold = null,
-        int? bashTimeoutMs = null)
+        int? bashTimeoutMs = null,
+        bool webToolsEnabled = false,
+        string? webBackend = null)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -219,10 +221,13 @@ public sealed class ConsoleUi
         table.AddRow("Env context", noEnvContext
             ? "[dim]off (--no-env-context)[/]"
             : "[dim]on (OS, SDK, git, workspace, tools in system prompt)[/]");
+        table.AddRow("Web tools", webToolsEnabled
+            ? $"[{Warn}]enabled[/] [dim](web_search/web_fetch → {Markup.Escape(webBackend ?? "https://ollama.com")})[/]"
+            : "[dim]disabled (no OLLAMA_API_KEY, or --no-web-tools)[/]");
         table.AddRow("Tool confirmation", confirmTools switch
         {
             ToolConfirmationMode.Never => "[dim]off (all guarded calls allowed)[/]",
-            ToolConfirmationMode.Always => $"[{Warn}]always[/] [dim](every write/bash call)[/]",
+            ToolConfirmationMode.Always => $"[{Warn}]always[/] [dim](every guarded call)[/]",
             _ => $"[{Warn}]auto[/] [dim](interactive: prompt; piped: allow)[/]",
         });
         table.AddRow("Cursor", EnableCursorVisibility
