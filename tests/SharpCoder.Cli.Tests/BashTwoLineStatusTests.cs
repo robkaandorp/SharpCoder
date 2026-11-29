@@ -219,7 +219,8 @@ public class BashTwoLineStatusTests
 
         async Task AuthorizeAsync()
         {
-            var decision = await policy.AuthorizeAsync(
+            var decision = await BlockingPromptTestHelpers.AuthorizeOnDedicatedThreadAsync(
+                policy,
                 AuthorizationContext("execute_bash_command", ("command", "sleep 10")),
                 TestContext.Current.CancellationToken);
             Assert.True(decision.IsAllowed);

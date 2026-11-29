@@ -404,9 +404,10 @@ public class TurnStatusIndicatorTests
             ui.BeginInteractivePromptAction,
             ui.EndInteractivePromptAction);
         var beforePrompt = console.Output.Length;
-        var prompt = Task.Run(() => prompter.Ask(
+        var prompt = BlockingPromptTestHelpers.AskOnDedicatedThreadAsync(
+            prompter,
             AuthorizationContext("execute_bash_command", ("command", "printf '%s\n' 'HEAD' && git log -3")),
-            TestContext.Current.CancellationToken));
+            TestContext.Current.CancellationToken);
         await promptEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
         var renderedOutput = console.Output;
 

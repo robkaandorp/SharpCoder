@@ -27,6 +27,12 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- MTP reads this file from the project directory. Short hung-test diagnostics make a stuck
+       test visible quickly instead of leaving the CLI test host quietly waiting. -->
+  <ItemGroup>
+    <Content Include="testconfig.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\SharpCoder.Cli\SharpCoder.Cli.csproj" />
   </ItemGroup>

@@ -222,7 +222,8 @@ public class TerminalCursorVisibilityTests
         await Task.Yield();
         yield return StreamingUpdate.TextDelta("Hello");
         var context = AuthorizationContext();
-        Assert.True((await policy.AuthorizeAsync(context, ct)).IsAllowed);
+        Assert.True((await BlockingPromptTestHelpers.AuthorizeOnDedicatedThreadAsync(
+            policy, context, ct)).IsAllowed);
         yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "Hello" });
     }
 
