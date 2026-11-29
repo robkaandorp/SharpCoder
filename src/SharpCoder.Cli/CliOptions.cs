@@ -119,6 +119,13 @@ public sealed class CliOptions
     /// <summary>True when <c>-v</c>/<c>--version</c> was passed; the caller should print the version and exit.</summary>
     public bool ShowVersion { get; init; }
 
+    /// <summary>
+    /// Hide the terminal cursor while an agent turn renders, showing it whenever user input is
+    /// requested. Enabled by default; <c>--show-cursor</c> disables the behavior. Raw/piped and
+    /// non-ANSI output are never touched.
+    /// </summary>
+    public bool HideCursor { get; init; } = true;
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -164,6 +171,9 @@ public sealed class CliOptions
                                       auto (default — prompt on a terminal, auto-allow when piped),
                                       always (prompt even when piped; EOF denies), never (allow all).
                 -y, --yes             Alias for --confirm-tools never (CI / trusted batches).
+                --show-cursor         Keep the terminal cursor visible during agent output.
+                                      By default it is shown for input and hidden while
+                                      rendering an interactive turn.
                 --session <file>      Resume a saved session (JSON).
                 --save <file>         Save the session to a file after every turn and on exit.
             -v, --version             Print the version and exit.
@@ -208,6 +218,7 @@ public sealed class CliOptions
         var noEnvContext = false;
         var confirmTools = ToolConfirmationMode.Auto;
         var showVersion = false;
+        var hideCursor = true;
         var positionals = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -281,6 +292,9 @@ public sealed class CliOptions
                 case "--yes":
                     confirmTools = ToolConfirmationMode.Never;
                     break;
+                case "--show-cursor":
+                    hideCursor = false;
+                    break;
                 case "--session":
                     sessionPath = RequireValue(args, ref i, arg);
                     break;
@@ -328,6 +342,7 @@ public sealed class CliOptions
             VerboseToolResults = verboseToolResults,
             NoEnvContext = noEnvContext,
             ConfirmTools = confirmTools,
+            HideCursor = hideCursor,
             ContextTokens = contextTokens,
             RetainTokens = retainTokens,
             BashTimeoutMs = bashTimeoutMs,

@@ -52,7 +52,9 @@ internal static class Program
             MarkdownMode = options.Markdown,
             VerboseToolResults = options.VerboseToolResults,
             DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
+            EnableCursorVisibility = options.HideCursor,
         };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);
 
         await using var factory = new AgentFactory(options, ui);
@@ -81,19 +83,32 @@ internal static class Program
             var active = _activeTurn;
             if (active is { IsCancellationRequested: false })
             {
+                // Show the cursor while cancellation is reported; the turn's finally and the
+                // normal process-exit hook restore it again if control returns to the REPL.
+                ui.RestoreCursor();
                 ui.Info("cancelling…");
                 active.Cancel();
             }
             else
             {
                 SaveSessionToDisk(ui, session, options.SavePath);
+                ui.RestoreCursor();
                 Environment.Exit(0);
             }
         };
 
-        return options.Command == Command.Run
-            ? await RunOnceAsync(agent, session, options, ui).ConfigureAwait(false)
-            : await ChatAsync(agent, session, options, ui).ConfigureAwait(false);
+        int exitCode;
+        try
+        {
+            exitCode = options.Command == Command.Run
+                ? await RunOnceAsync(agent, session, options, ui).ConfigureAwait(false)
+                : await ChatAsync(agent, session, options, ui).ConfigureAwait(false);
+        }
+        finally
+        {
+            ui.RestoreCursor();
+        }
+        return exitCode;
     }
 
     private static readonly string Version = (
@@ -104,9 +119,18 @@ internal static class Program
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
     private static async Task<int> RunOnceAsync(CodingAgent agent, AgentSession session, CliOptions options, ConsoleUi ui)
     {
-        var exitCode = await ExecuteTurnAsync(agent, session, options.Task!, ui).ConfigureAwait(false);
-        // One-shot runs have no REPL to be noisy in, but keep the confirmation for consistency.
-        await SaveSessionAsync(ui, session, options.SavePath).ConfigureAwait(false);
+        var hideCursor = ui.BeginCursorHiddenTurn();
+        int exitCode;
+        try
+        {
+            exitCode = await ExecuteTurnAsync(agent, session, options.Task!, ui).ConfigureAwait(false);
+            // One-shot runs have no REPL to be noisy in, but keep the confirmation for consistency.
+            await SaveSessionAsync(ui, session, options.SavePath).ConfigureAwait(false);
+        }
+        finally
+        {
+            ui.EndCursorHiddenTurn(hideCursor);
+        }
         return exitCode;
     }
 
@@ -116,8 +140,16 @@ internal static class Program
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
         {
-            await ExecuteTurnAsync(agent, session, initial, ui).ConfigureAwait(false);
-            await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+            var hideCursor = ui.BeginCursorHiddenTurn();
+            try
+            {
+                await ExecuteTurnAsync(agent, session, initial, ui).ConfigureAwait(false);
+                await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                ui.EndCursorHiddenTurn(hideCursor);
+            }
         }
 
         ui.Info("Interactive session — /help for commands, /exit to quit.");
@@ -126,7 +158,16 @@ internal static class Program
         while (true)
         {
             AnsiConsole.Markup("[green]❯[/] ");
-            var line = Console.ReadLine();
+            ui.BeginReplInput();
+            string? line;
+            try
+            {
+                line = Console.ReadLine();
+            }
+            finally
+            {
+                ui.EndReplInput();
+            }
             if (line is null) // Ctrl+D / end of redirected input
             {
                 AnsiConsole.WriteLine();
@@ -134,19 +175,27 @@ internal static class Program
             }
 
             var input = line.Trim();
-            if (input.Length == 0)
-                continue;
-
-            if (input.StartsWith('/'))
+            var hideCursor = ui.BeginCursorHiddenTurn();
+            try
             {
-                if (await HandleSlashCommandAsync(input, ui, session, options).ConfigureAwait(false))
-                    break;
-                continue;
-            }
+                if (input.Length == 0)
+                    continue;
 
-            await ExecuteTurnAsync(agent, session, input, ui).ConfigureAwait(false);
-            // Per-turn autosaves are silent; an explicit /save still reports the path.
-            await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+                if (input.StartsWith('/'))
+                {
+                    if (await HandleSlashCommandAsync(input, ui, session, options).ConfigureAwait(false))
+                        break;
+                    continue;
+                }
+
+                await ExecuteTurnAsync(agent, session, input, ui).ConfigureAwait(false);
+                // Per-turn autosaves are silent; an explicit /save still reports the path.
+                await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                ui.EndCursorHiddenTurn(hideCursor);
+            }
         }
 
         await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);

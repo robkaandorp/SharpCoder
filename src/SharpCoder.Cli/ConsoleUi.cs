@@ -96,9 +96,24 @@ public sealed class ConsoleUi
     /// <summary>Enables bounded in-flight tool notices in tests using a recorded console.</summary>
     internal bool EnableRecordedToolNotices { get; init; }
 
+    /// <summary>
+    /// Opts into hiding the terminal cursor while the agent renders a turn. The REPL prompt and
+    /// tool authorization prompts temporarily show it so the user can see where input goes.
+    /// </summary>
+    internal bool EnableCursorVisibility { get; init; }
+
+    /// <summary>Overrides terminal capability detection for deterministic cursor tests.</summary>
+    internal bool? CursorVisibilityOverride { get; init; }
+
     private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
 
     private TurnStatusIndicator? _status;
+
+    /// <summary>Owns terminal cursor visibility across turns and interactive prompts.</summary>
+    internal TerminalCursorVisibilityScope CursorVisibility =>
+        _cursorVisibility ??= new TerminalCursorVisibilityScope(RenderConsole, CursorVisibilityOverride);
+
+    private TerminalCursorVisibilityScope? _cursorVisibility;
 
     /// <summary>Deterministic test seam for the shared status channel.</summary>
     internal TurnStatusIndicator StatusForTests => Status;
@@ -210,6 +225,9 @@ public sealed class ConsoleUi
             ToolConfirmationMode.Always => $"[{Warn}]always[/] [dim](every write/bash call)[/]",
             _ => $"[{Warn}]auto[/] [dim](interactive: prompt; piped: allow)[/]",
         });
+        table.AddRow("Cursor", EnableCursorVisibility
+            ? "[dim]hidden while rendering, shown for input[/]"
+            : "[dim]always visible (--show-cursor)[/]");
         if (savePath is not null)
             table.AddRow("Session file", Markup.Escape(savePath));
         RenderConsole.Write(table);
@@ -275,6 +293,20 @@ public sealed class ConsoleUi
     /// final result, or <c>null</c> if the stream ended without one.
     /// </summary>
     public async Task<AgentResult?> RenderStreamAsync(IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
+    {
+        var hideCursor = BeginCursorHiddenTurn();
+        try
+        {
+            return await RenderStreamCoreAsync(updates, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndCursorHiddenTurn(hideCursor);
+        }
+    }
+
+    private async Task<AgentResult?> RenderStreamCoreAsync(
+        IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
     {
         var receivedText = false;
         var status = Status;
@@ -529,6 +561,10 @@ public sealed class ConsoleUi
         StopSpinner();
         lock (_turnOutputGate)
         {
+            // The authorization prompt is a direct input request; force the cursor visible even
+            // if an earlier REPL-input ownership counter was not perfectly balanced.
+            if (CanControlCursor)
+                CursorVisibility.ShowForInput(force: true);
             Status.BeginPromptPause();
             // The heartbeat can be waiting on this lock; stop it before another tick is released.
             _spinnerCts?.Cancel();
@@ -539,7 +575,11 @@ public sealed class ConsoleUi
     private void EndInteractivePrompt()
     {
         lock (_turnOutputGate)
+        {
             Status.EndPromptPause();
+            if (CanControlCursor)
+                CursorVisibility.HideAfterInput(force: true);
+        }
     }
 
     /// <summary>Action form used by independently rendered confirmation prompts.</summary>
@@ -547,6 +587,60 @@ public sealed class ConsoleUi
 
     /// <summary>Action form used by independently rendered confirmation prompts.</summary>
     internal Action EndInteractivePromptAction => EndInteractivePrompt;
+
+    /// <summary>Shows the terminal cursor before the REPL reads a line of user input.</summary>
+    internal void BeginReplInput()
+    {
+        if (!CanControlCursor)
+            return;
+        lock (_turnOutputGate)
+            CursorVisibility.ShowForInput(force: true);
+    }
+
+    /// <summary>
+    /// Ends one REPL input focus. The cursor stays hidden through any following slash-command or
+    /// agent output; <see cref="EndCursorHiddenTurn"/> restores it once that output is complete.
+    /// </summary>
+    internal void EndReplInput()
+    {
+        if (!CanControlCursor)
+            return;
+        lock (_turnOutputGate)
+            CursorVisibility.HideAfterInput(force: true);
+    }
+
+    /// <summary>Hides the cursor for an entire REPL action and its final summary.</summary>
+    internal bool BeginCursorHiddenTurn()
+    {
+        if (!CanControlCursor)
+            return false;
+        lock (_turnOutputGate)
+            CursorVisibility.HideForTurn();
+        return true;
+    }
+
+    /// <summary>Releases one cursor-hidden action and restores the cursor when none remain.</summary>
+    internal void EndCursorHiddenTurn(bool acquired)
+    {
+        if (!EnableCursorVisibility || !acquired)
+            return;
+        lock (_turnOutputGate)
+            CursorVisibility.ReleaseTurn();
+    }
+
+    private bool CanControlCursor =>
+        EnableCursorVisibility &&
+        CursorVisibility.Enabled &&
+        EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw;
+
+    /// <summary>Restores the terminal cursor on shutdown, even if a turn ended abnormally.</summary>
+    internal void RestoreCursor()
+    {
+        if (!EnableCursorVisibility || !CursorVisibility.Enabled)
+            return;
+        lock (_turnOutputGate)
+            CursorVisibility.Restore();
+    }
 
     private void TickStatus(TurnStatusIndicator status)
     {
