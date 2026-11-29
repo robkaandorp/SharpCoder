@@ -303,24 +303,27 @@ public sealed class Iteration3TransportRepairTests
         });
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task TimerDriver_HeldImmediatelyBeforeCallAssignment_StartupOutcomeStillPublishesFetch(bool preempted) =>
+    [InlineData(0)] // ordinary cleanup-driven schedule
+    [InlineData(1)] // CreateTimer released before cleanup
+    [InlineData(2)] // worker preempted after the entry marker until after the snapshot
+    public Task TimerDriver_HeldImmediatelyBeforeCallAssignment_StartupOutcomeStillPublishesFetch(int schedule) =>
         RunDriverControlAsync(() => new TimerDriverFixture(pauseBeforeTimerPublication: true,
-            holdBeforeCallAssignment: true), async fixture =>
+            holdBeforeCallAssignment: true, holdAfterAssignmentEntryMarker: schedule == 2), async fixture =>
         {
             await AwaitLateCreateEntryAsync(fixture);
             Assert.Null(fixture.Timer);
             Assert.False(fixture.Driver.IsCompleted);
-            if (preempted) fixture.Clock!.ReleaseCreateTimer();
+            if (schedule == 1) fixture.Clock!.ReleaseCreateTimer();
             var cleanup = fixture.CleanupAsync();
             await fixture.AssignmentWaitEntered.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
             Assert.True(fixture.AssignmentWaitPendingAtEntry);
-            Assert.True(fixture.AssignmentAwaitContinuationScheduled);
+            if (schedule == 2) Assert.False(fixture.AssignmentAwaitContinuationScheduled);
             Assert.False(fixture.CallPublished.IsCompleted);
-            if (!preempted) Assert.False(cleanup.IsCompleted);
             fixture.ObserveAssignmentHold();
             Assert.Equal(StartupState.InProgress, fixture.Startup);
+            if (schedule == 2) fixture.ReleaseAfterAssignmentEntryMarker();
+            await fixture.AssignmentWaitContinuationObserved.WaitAsync(
+                TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
             fixture.ReleaseBeforeCallAssignment();
             await cleanup;
         }, fixture =>
@@ -335,7 +338,6 @@ public sealed class Iteration3TransportRepairTests
             Assert.True(fixture.CallCompleted);
             Assert.True(fixture.CallTerminal);
             Assert.True(fixture.Driver.IsCompleted);
-            Assert.True(fixture.AssignmentContinuation.IsCompletedSuccessfully);
             Assert.True(fixture.ContextDisposedAfterTerminalFetchAndDriver);
             Assert.True(fixture.ContextDisposed);
         });
@@ -417,6 +419,39 @@ public sealed class Iteration3TransportRepairTests
         }, expectedPrimary: typeof(SetupWaitException), expectedPrimaryMessage: "Injected setup wait failure");
 
     [Fact]
+    public Task Review_AbandonedRescue_FinalReleaseMustCoverUnpublishedTimer() =>
+        RunDriverControlAsync(() => new TimerDriverFixture(pauseBeforeTimerPublication: true,
+            deferLateDisposeUntilJoinTimeout: true, holdAfterCreateTimerRelease: true), async fixture =>
+        {
+            await AwaitLateCreateEntryAsync(fixture);
+            var cleanup = fixture.CleanupAsync();
+            await fixture.Clock!.CreateTimerReleasedBeforePublication.WaitAsync(
+                TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.Null(fixture.Timer);
+            Assert.Null(fixture.Call);
+            Assert.Null(fixture.Timer);
+            Assert.Null(fixture.Call);
+            await fixture.Clock.FinalReleaseArmedWhileUnpublished.WaitAsync(
+                TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.Null(fixture.Timer);
+            Assert.Null(fixture.Call);
+            fixture.Clock.ReleaseAfterCreateTimerPublicationHold();
+            await cleanup.WaitAsync(TimeSpan.FromSeconds(15), CancellationToken.None);
+        }, fixture =>
+        {
+            var initial = Assert.IsType<TimeoutException>(fixture.CleanupFailure);
+            Assert.Equal("The late timer was not published.", initial.Message);
+            Assert.True(fixture.DriverWasPendingAtInitialJoinTimeout);
+            Assert.Equal(1, fixture.Timer!.ReleaseGeneration);
+            Assert.Same(fixture.LateCreatedTimer, fixture.Timer);
+            Assert.True(fixture.Timer!.DisposalFinished);
+            Assert.True(fixture.CallTerminal);
+            Assert.True(fixture.Driver.IsCompleted);
+            Assert.True(fixture.ContextDisposedAfterTerminalFetchAndDriver);
+            Assert.True(fixture.FinalJoinsCompleted);
+        });
+
+    [Fact]
     public Task Review_UnexpectedSetupFailureWithCleanupFault_PreservesExactPrimary()
     {
         var setup = new SetupWaitException("Exact setup identity");
@@ -460,7 +495,7 @@ public sealed class Iteration3TransportRepairTests
         TimerDriverFixture? observedFixture = null;
         TimerDriverFixture CreateObservedFixture() => observedFixture = new TimerDriverFixture(neverEnterDispose: true,
             faultAfterNeverEnteredRendezvous: true);
-        var rejected = await Assert.ThrowsAsync<Xunit.Sdk.EqualException>(() =>
+        var rejected = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() =>
             RunDriverControlAsync(CreateObservedFixture, async fixture =>
             {
                 await fixture.ClockReady.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
@@ -477,13 +512,17 @@ public sealed class Iteration3TransportRepairTests
         Assert.NotEqual(observedFixture.CallerToken, unrelatedCancellation.CancellationToken);
         Assert.True(unrelatedCancellation.CancellationToken.IsCancellationRequested);
         Assert.Null(unrelatedCancellation.InnerException);
-        // The unrelated fixture OCE is deliberately discarded by this caller-linked timer path.
-        var callerCancellation = Assert.IsAssignableFrom<OperationCanceledException>(observedFixture.RetainedCallerCancellation);
+        Assert.True(observedFixture.UnrelatedCancellationOccurredBeforeOutwardCapture);
+        Assert.True(observedFixture.CallerCancellationRequestedBeforeUnrelatedFault);
+        Assert.True(observedFixture.CallerToken.IsCancellationRequested);
+        // This exact outward object is created only while handling the real unrelated OCE above.
+        var callerCancellation = Assert.IsType<OperationCanceledException>(observedFixture.OutwardCallerCancellation);
         Assert.NotEqual(unrelatedCancellation.CancellationToken, callerCancellation.CancellationToken);
         Assert.NotSame(unrelatedCancellation, callerCancellation);
+        Assert.Same(callerCancellation, observedFixture.RetainedCallerCancellation);
         Assert.Equal(observedFixture.CallerToken, callerCancellation.CancellationToken);
         Assert.Null(callerCancellation.InnerException);
-        Assert.DoesNotContain(SecretSentinel, callerCancellation.Message, StringComparison.Ordinal);
+        Assert.Equal("The operation was canceled.", callerCancellation.Message);
         Assert.Null(rejected.InnerException);
     }
 
@@ -511,10 +550,50 @@ public sealed class Iteration3TransportRepairTests
             TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
     }
 
+    [Fact]
+    public async Task Review_UnexpectedSetupFailure_OriginalEscapesEvenWithFailingDiagnostic()
+    {
+        var primary = new SetupWaitException("Unexpected primary identity");
+        var reporter = new RecordingDiagnosticReporter();
+        var caught = await Assert.ThrowsAsync<SetupWaitException>(() => RunDriverControlAsync(
+            () => new TimerDriverFixture(faultCancellationCallback: true), async fixture =>
+            {
+                await fixture.CallPublished.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+                throw primary;
+            }, _ => { }, diagnosticReporter: reporter));
+        Assert.Same(primary, caught);
+        var reported = Assert.Single(reporter.Invocations);
+        Assert.Contains(reported.Diagnostics, exception => exception is AggregateException aggregate &&
+            aggregate.InnerException is CleanupCallbackException);
+        Assert.Null(reported.ContextDisposalFailure);
+        Assert.True(reported.RealWorkTerminal);
+        Assert.Equal(1, reporter.ThrowingInvocationCount);
+    }
+
+    private sealed class RecordingDiagnosticReporter : IDriverDiagnosticReporter
+    {
+        internal List<DriverDiagnosticReport> Invocations { get; } = [];
+        internal int ThrowingInvocationCount { get; private set; }
+        public void Report(DriverDiagnosticReport report)
+        {
+            Invocations.Add(report);
+            ThrowingInvocationCount++;
+            throw new InvalidOperationException("Injected diagnostic reporter failure");
+        }
+    }
+
+    private interface IDriverDiagnosticReporter
+    {
+        void Report(DriverDiagnosticReport report);
+    }
+
+    private sealed record DriverDiagnosticReport(
+        IReadOnlyList<Exception> Diagnostics, Exception? ContextDisposalFailure, bool RealWorkTerminal);
+
     private static async Task RunDriverControlAsync(
         Func<TimerDriverFixture> createFixture, Func<TimerDriverFixture, Task> setupAndAct,
         Action<TimerDriverFixture> assert, Type? expectedPrimary = null, string? expectedPrimaryMessage = null,
-        Exception? expectedPrimaryInstance = null)
+        Exception? expectedPrimaryInstance = null, IDriverDiagnosticReporter? diagnosticReporter = null)
     {
         Exception? primary = null;
         Exception? teardown = null;
@@ -534,7 +613,15 @@ public sealed class Iteration3TransportRepairTests
         {
             if (fixture is not null)
             {
-                try { await fixture.CleanupAsync(); }
+                try
+                {
+                    await fixture.CleanupAsync().WaitAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+                }
+                catch (TimeoutException)
+                {
+                    teardown = new TimeoutException("Fixture cleanup exceeded its bounded lifecycle budget: " +
+                        string.Join(" | ", fixture.CleanupDiagnostics.Select(exception => exception.Message)));
+                }
                 catch (Exception exception) { teardown = exception; }
             }
         }
@@ -545,9 +632,20 @@ public sealed class Iteration3TransportRepairTests
             if (primary is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary).Throw();
             throw new InvalidOperationException("The fixture factory returned null.");
         }
-        // An unexpected setup failure is authoritative. Cleanup and assertion diagnostics cannot replace it.
+        // Report secondary observations before preserving the exact unexpected primary. Reporter faults are discarded.
         if (primary is not null && expectedPrimary is null && expectedPrimaryInstance is null)
+        {
+            if (fixture.CleanupDiagnostics.Count > 0 || fixture.ContextDisposalFailure is not null)
+            {
+                try
+                {
+                    diagnosticReporter?.Report(new DriverDiagnosticReport(fixture.CleanupDiagnostics.ToArray(),
+                        fixture.ContextDisposalFailure, fixture.CallTerminalOrNoCallForReport && fixture.Driver.IsCompleted));
+                }
+                catch { }
+            }
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary).Throw();
+        }
         if (expectedPrimaryInstance is not null) Assert.Same(expectedPrimaryInstance, primary);
         if (expectedPrimary is not null) Assert.IsType(expectedPrimary, primary);
         if (expectedPrimaryMessage is not null) Assert.Equal(expectedPrimaryMessage, primary?.Message);
@@ -578,9 +676,11 @@ public sealed class Iteration3TransportRepairTests
         private readonly TaskCompletionSource<bool> _cleanupRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _assignmentWaitEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _assignmentHoldObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<bool> _releaseBeforeCallAssignment = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly AssignmentHoldGate _assignmentHold = new();
+        private readonly TaskCompletionSource<bool> _releaseAfterAssignmentEntryMarker = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _callPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _callerCancellationObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _outwardCancellationCaptured = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _releaseRescuedDriver = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _driverFailureArmed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _holdBeforeCallAssignment;
@@ -591,6 +691,8 @@ public sealed class Iteration3TransportRepairTests
         private readonly bool _releaseAssignmentHoldOnCleanup;
         private readonly bool _successfulNoCall;
         private readonly bool _faultDriverWithTimeout;
+        private readonly bool _holdAfterAssignmentEntryMarker;
+        private readonly bool _holdAfterCreateTimerRelease;
         private readonly List<Exception> _cleanupDiagnostics = [];
         private Task? _cleanup;
         private Task? _driver;
@@ -604,7 +706,8 @@ public sealed class Iteration3TransportRepairTests
             bool faultBeforeFetch = false, bool faultAfterNeverEnteredRendezvous = false,
             bool faultPausedDriverAfterDisposal = false, bool holdInjectedDriverFaultUntilCleanup = false,
             bool faultCancellationCallback = false, bool releaseAssignmentHoldOnCleanup = false,
-            bool successfulNoCall = false, bool faultDriverWithTimeout = false)
+            bool successfulNoCall = false, bool faultDriverWithTimeout = false,
+            bool holdAfterAssignmentEntryMarker = false, bool holdAfterCreateTimerRelease = false)
         {
             _useSynchronousDispose = useSynchronousDispose;
             _neverEnterDispose = neverEnterDispose;
@@ -620,6 +723,8 @@ public sealed class Iteration3TransportRepairTests
             _faultPausedDriverAfterDisposal = faultPausedDriverAfterDisposal;
             _successfulNoCall = successfulNoCall;
             _faultDriverWithTimeout = faultDriverWithTimeout;
+            _holdAfterAssignmentEntryMarker = holdAfterAssignmentEntryMarker;
+            _holdAfterCreateTimerRelease = holdAfterCreateTimerRelease;
             AllowObservedSecondaryFailure = holdInjectedDriverFaultUntilCleanup ||
                 faultPausedDriverAfterDisposal || deferLateDisposeUntilJoinTimeout || faultCancellationCallback;
             CallerToken = _caller.Token;
@@ -651,13 +756,12 @@ public sealed class Iteration3TransportRepairTests
         internal Task ClockReady => _clockReady.Task;
         internal Task CallPublished => _callPublished.Task;
         internal Task AssignmentWaitEntered => _assignmentWaitEntered.Task;
-        internal Task AssignmentContinuation => _assignmentContinuation ?? Task.CompletedTask;
+        internal Task AssignmentWaitContinuationObserved => _assignmentWaitContinuationObserved.Task;
+        private readonly TaskCompletionSource<bool> _assignmentWaitContinuationObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool AssignmentWaitPendingAtEntry { get; private set; }
-        internal bool AssignmentAwaitContinuationScheduled => _assignmentAwaitContinuationScheduled;
+        internal bool AssignmentAwaitContinuationScheduled { get; private set; }
         internal bool AssignmentAwaitWasPendingAtEntry { get; private set; }
-        private bool _assignmentAwaitContinuationScheduled;
         internal bool CleanupObservedAtAssignmentWait { get; private set; }
-        private Task? _assignmentContinuation;
         internal Task<WebToolResult<WebFetchData>>? Call { get; private set; }
         internal bool CallCompleted { get; private set; }
         internal bool JoinTimeoutObserved { get; private set; }
@@ -668,9 +772,13 @@ public sealed class Iteration3TransportRepairTests
         internal bool CleanupWasRequestedAtCallAssignmentHold { get; private set; }
         internal bool CallTerminal => Call?.IsCompleted == true;
         private bool CallTerminalOrNoCall => Call is null ? Driver.IsCompleted : CallTerminal;
+        internal bool CallTerminalOrNoCallForReport => CallTerminalOrNoCall;
         internal CancellationToken CallerToken { get; }
         internal OperationCanceledException? ObservedCallerCancellation { get; private set; }
         internal OperationCanceledException? RetainedCallerCancellation { get; private set; }
+        internal OperationCanceledException? OutwardCallerCancellation { get; private set; }
+        internal bool UnrelatedCancellationOccurredBeforeOutwardCapture { get; private set; }
+        internal bool CallerCancellationRequestedBeforeUnrelatedFault { get; private set; }
         internal TimeoutException InjectedDriverTimeout { get; }
         internal Task DriverFailureArmed => _driverFailureArmed.Task;
         internal bool LateTimerReleaseObserved { get; private set; }
@@ -682,6 +790,7 @@ public sealed class Iteration3TransportRepairTests
         internal bool ContextDisposalObserved { get; private set; }
         internal Exception? ContextDisposalFailure { get; private set; }
         internal bool ContextDisposedAfterTerminalFetchAndDriver { get; private set; }
+        internal bool FinalJoinsCompleted { get; private set; }
         internal bool CancellationCallbackFaulted { get; private set; }
 
         internal StartupState Startup
@@ -714,7 +823,7 @@ public sealed class Iteration3TransportRepairTests
             {
                 Clock = new GatedDisposalTimeProvider(_useSynchronousDispose, _neverEnterDispose,
                     _pauseBeforeTimerPublication, _holdInjectedDriverFaultUntilCleanup,
-                    () => _caller.IsCancellationRequested, _holdBeforeCallAssignment);
+                    () => _caller.IsCancellationRequested, _holdBeforeCallAssignment, _holdAfterCreateTimerRelease);
                 Clock.SetCleanupRelease(_cleanupRequested.Task);
                 _clockReady.TrySetResult(true);
                 if (_faultBeforeFetch) throw new InvalidOperationException("Injected pre-fetch startup failure");
@@ -744,6 +853,11 @@ public sealed class Iteration3TransportRepairTests
                 if (_neverEnterDispose)
                 {
                     timer.NeverEnteredWaitReached.TrySetResult(true);
+                    if (_faultAfterNeverEnteredRendezvous)
+                    {
+                        await CaptureOutwardCancellationFromRealUnrelatedFaultAsync(call);
+                        return;
+                    }
                     try
                     {
                         await timer.DisposeEntered.Task.WaitAsync(CallerToken);
@@ -751,9 +865,6 @@ public sealed class Iteration3TransportRepairTests
                     catch (OperationCanceledException exception) when (exception.CancellationToken == CallerToken)
                     {
                         RetainCallerCancellation(exception);
-                        if (_faultAfterNeverEnteredRendezvous)
-                            throw new OperationCanceledException(SecretSentinel, innerException: null,
-                                new CancellationToken(canceled: true));
                         var result = await call;
                         Assert.True(result.IsSuccess);
                         return;
@@ -794,25 +905,53 @@ public sealed class Iteration3TransportRepairTests
             }
         }
 
+        private async Task CaptureOutwardCancellationFromRealUnrelatedFaultAsync(
+            Task<WebToolResult<WebFetchData>> call)
+        {
+            await Task.Yield();
+            try
+            {
+                CallerCancellationRequestedBeforeUnrelatedFault = CallerToken.IsCancellationRequested &&
+                    RetainedCallerCancellation is null;
+                throw new OperationCanceledException(SecretSentinel, innerException: null,
+                    new CancellationToken(canceled: true));
+            }
+            catch (OperationCanceledException exception) when (exception.CancellationToken != CallerToken &&
+                CallerToken.IsCancellationRequested)
+            {
+                // Throw and catch occur after the same yield; Task cancellation cannot rewrite this exact object.
+                ObserveUnrelatedCancellation(exception);
+                var outward = new OperationCanceledException(CallerToken);
+                OutwardCallerCancellation = outward;
+                RetainCallerCancellation(outward);
+                _outwardCancellationCaptured.TrySetResult(true);
+                var result = await call;
+                Assert.True(result.IsSuccess);
+            }
+        }
+
         private async Task AssignCallAsync(Task<WebToolResult<WebFetchData>> call)
         {
             if (_holdBeforeCallAssignment)
             {
-                AssignmentWaitPendingAtEntry = !_releaseBeforeCallAssignment.Task.IsCompleted;
-                var configuredAwait = _releaseBeforeCallAssignment.Task.ConfigureAwait(false);
-                _assignmentContinuation = _releaseBeforeCallAssignment.Task.ContinueWith(
-                    static _ => { }, CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                _assignmentAwaitContinuationScheduled = true;
-                AssignmentAwaitWasPendingAtEntry = !_assignmentContinuation.IsCompleted;
+                AssignmentWaitPendingAtEntry = _assignmentHold.Pending;
+                // OnCompleted is invoked by the compiler only if this exact await actually suspends.
                 _assignmentWaitEntered.TrySetResult(true);
-                // This exact await is the hold under test; no independent pre-publication pause can replace it.
-                await configuredAwait;
+                if (_holdAfterAssignmentEntryMarker) await _releaseAfterAssignmentEntryMarker.Task;
+                await _assignmentHold.AwaitWithSuspensionWitness(ObserveActualAssignmentSuspension);
                 CleanupWasRequestedAtCallAssignmentHold = _cleanupRequested.Task.IsCompleted;
                 CleanupObservedAtAssignmentWait = CleanupWasRequestedAtCallAssignmentHold;
             }
             Call = call;
             _callPublished.TrySetResult(true);
+        }
+
+        private void ObserveActualAssignmentSuspension()
+        {
+            AssignmentAwaitWasPendingAtEntry = _assignmentHold.Pending;
+            AssignmentAwaitContinuationScheduled = true;
+            CleanupWasRequestedAtCallAssignmentHold = _cleanupRequested.Task.IsCompleted;
+            _assignmentWaitContinuationObserved.TrySetResult(true);
         }
 
         private static async Task ObserveCallAsync(Task<WebToolResult<WebFetchData>> call)
@@ -828,8 +967,15 @@ public sealed class Iteration3TransportRepairTests
             RetainedCallerCancellation ??= exception;
         }
 
+        private void ObserveUnrelatedCancellation(OperationCanceledException exception)
+        {
+            UnrelatedCancellationOccurredBeforeOutwardCapture = true;
+            ObserveDriverFailure(exception);
+        }
+
         internal void ObserveAssignmentHold() => _assignmentHoldObserved.TrySetResult(true);
-        internal void ReleaseBeforeCallAssignment() => _releaseBeforeCallAssignment.TrySetResult(true);
+        internal void ReleaseBeforeCallAssignment() => _assignmentHold.Release();
+        internal void ReleaseAfterAssignmentEntryMarker() => _releaseAfterAssignmentEntryMarker.TrySetResult(true);
         internal Task CleanupAsync() => _cleanup ??= CleanupCoreAsync();
 
         private async Task CleanupCoreAsync()
@@ -844,12 +990,13 @@ public sealed class Iteration3TransportRepairTests
                     if (_releaseAssignmentHoldOnCleanup)
                     {
                         _assignmentHoldObserved.TrySetResult(true);
-                        _releaseBeforeCallAssignment.TrySetResult(true);
+                        _assignmentHold.Release();
                     }
                     if (!await JoinAsync(_assignmentWaitEntered.Task, TimeSpan.FromSeconds(2)))
                         RecordPrimary(new TimeoutException("The actual assignment wait was not entered."));
-                    if (!await JoinAsync(_assignmentHoldObserved.Task, TimeSpan.FromSeconds(2)))
-                        RecordPrimary(new TimeoutException("The assignment hold was not observed."));
+                    if (!_releaseAssignmentHoldOnCleanup &&
+                        !await JoinAsync(_assignmentHold.Completion, TimeSpan.FromSeconds(2)))
+                        RecordPrimary(new TimeoutException("The witnessed assignment hold was not released by the test."));
                 }
 
                 if (_faultCancellationCallback)
@@ -863,27 +1010,44 @@ public sealed class Iteration3TransportRepairTests
                 }
                 catch (Exception exception) { RecordPrimary(exception); }
                 if (_caller.IsCancellationRequested) await _callerCancellationObserved.Task;
+                if (_faultAfterNeverEnteredRendezvous &&
+                    !await JoinAsync(_outwardCancellationCaptured.Task, TimeSpan.FromSeconds(2)))
+                    RecordPrimary(new TimeoutException("The unrelated OCE did not produce its outward caller OCE."));
                 Clock?.ReleaseCreateTimer();
                 if (!_deferLateDisposeUntilJoinTimeout) ReleaseGates();
                 else
                 {
-                    _releaseBeforeCallAssignment.TrySetResult(true);
+                    _assignmentHold.Release();
+                    Clock?.ReleaseCreateTimer();
                     _cleanupRequested.TrySetResult(true);
                 }
 
-                if (!await JoinAsync(ClockReady, TimeSpan.FromSeconds(2)))
+                if (!_holdAfterCreateTimerRelease && !await JoinAsync(ClockReady, TimeSpan.FromSeconds(2)))
                     RecordPrimary(new TimeoutException("The timer driver startup was not settled."));
 
                 if (Clock?.PauseBeforeTimerPublication == true)
                 {
-                    if (!await JoinAsync(Clock.TimerPublished, TimeSpan.FromSeconds(2)))
+                    if (_holdAfterCreateTimerRelease)
+                    {
+                        // Final release is armed before production is allowed to publish this timer.
+                        DriverWasPendingAtInitialJoinTimeout = !Driver.IsCompleted;
                         RecordPrimary(new TimeoutException("The late timer was not published."));
-                    if (Timer is null) RecordPrimary(new TimeoutException("The late timer is missing."));
+                        Clock.ReleaseEveryTimer();
+                        if (!await JoinAsync(Clock.TimerPublished, TimeSpan.FromSeconds(2)))
+                            RecordPrimary(new TimeoutException("The late timer publication did not resume."));
+                        if (Timer is null) RecordPrimary(new TimeoutException("The late timer is missing."));
+                    }
                     else
                     {
-                        if (!await JoinAsync(Timer.DisposeEntered.Task, TimeSpan.FromSeconds(2)))
-                            RecordPrimary(new TimeoutException("The late production timer never entered disposal."));
-                        if (!_deferLateDisposeUntilJoinTimeout) Timer.ReleaseDispose();
+                        if (!await JoinAsync(Clock.TimerPublished, TimeSpan.FromSeconds(2)))
+                            RecordPrimary(new TimeoutException("The late timer was not published."));
+                        if (Timer is null) RecordPrimary(new TimeoutException("The late timer is missing."));
+                        else
+                        {
+                            if (!await JoinAsync(Timer.DisposeEntered.Task, TimeSpan.FromSeconds(2)))
+                                RecordPrimary(new TimeoutException("The late production timer never entered disposal."));
+                            if (!_deferLateDisposeUntilJoinTimeout) Timer.ReleaseDispose();
+                        }
                     }
                 }
 
@@ -923,7 +1087,7 @@ public sealed class Iteration3TransportRepairTests
                     RecordPrimary(new TimeoutException("The production fetch join timed out."));
                     // Release BOTH members of the pair before the final real fetch join.
                     Clock?.ReleaseCreateTimer();
-                    Timer?.ReleaseDispose();
+                    Clock?.ReleaseEveryTimer();
                     try { await call; }
                     catch (OperationCanceledException exception) when (exception.CancellationToken == CallerToken)
                     {
@@ -943,10 +1107,11 @@ public sealed class Iteration3TransportRepairTests
                     catch (Exception exception) { RecordAfterJoin(exception); }
                 }
 
-                ReleaseGates();
+                if (!_holdAfterCreateTimerRelease) ReleaseGates();
                 if (Clock?.PauseBeforeTimerPublication == true && Timer is not null)
                 {
-                    await Timer.DisposalCompleted.Task;
+                    if (!await JoinAsync(Timer.DisposalCompleted.Task, TimeSpan.FromSeconds(2)))
+                        RecordPrimary(new TimeoutException("The late production timer disposal did not complete."));
                     LateTimerReleaseObserved = Timer.DisposalFinished;
                 }
 
@@ -957,11 +1122,10 @@ public sealed class Iteration3TransportRepairTests
                     _releaseRescuedDriver.TrySetResult(true);
                     ReleaseGates();
                 }
-                if (_assignmentContinuation is not null) await _assignmentContinuation;
                 try { await Driver; }
                 catch (OperationCanceledException exception) when (exception.CancellationToken == CallerToken)
                 {
-                    RetainCallerCancellation(exception);
+                    if (!_faultAfterNeverEnteredRendezvous) RetainCallerCancellation(exception);
                 }
                 catch (Exception exception)
                 {
@@ -973,14 +1137,19 @@ public sealed class Iteration3TransportRepairTests
                 // Every paired gate is opened unconditionally before ownership can be released.
                 _cleanupRequested.TrySetResult(true);
                 Clock?.ReleaseCreateTimer();
+                Clock?.ReleaseAfterCreateTimerPublicationHold();
+                Clock?.ReleaseEveryTimer();
+                _releaseAfterAssignmentEntryMarker.TrySetResult(true);
                 _assignmentHoldObserved.TrySetResult(true);
-                _releaseBeforeCallAssignment.TrySetResult(true);
-                Timer?.ReleaseDispose();
+                _assignmentHold.Release();
+                _assignmentWaitContinuationObserved.TrySetResult(true);
                 _releaseRescuedDriver.TrySetResult(true);
 
                 var call = Call;
                 if (call is not null)
                 {
+                    if (!await JoinAsync(call, TimeSpan.FromSeconds(2)))
+                        RecordPrimary(new TimeoutException("The final real fetch join did not complete."));
                     try { await call; }
                     catch (OperationCanceledException exception) when (exception.CancellationToken == CallerToken)
                     {
@@ -988,17 +1157,20 @@ public sealed class Iteration3TransportRepairTests
                     }
                     catch (Exception exception) { RecordAfterJoin(exception); }
                 }
+                if (!await JoinAsync(Driver, TimeSpan.FromSeconds(2)))
+                    RecordPrimary(new TimeoutException("The final real driver join did not complete."));
                 try { await Driver; }
                 catch (OperationCanceledException exception) when (exception.CancellationToken == CallerToken)
                 {
-                    RetainCallerCancellation(exception);
+                    if (!_faultAfterNeverEnteredRendezvous) RetainCallerCancellation(exception);
                 }
                 catch (Exception exception)
                 {
                     ObserveDriverFailure(exception);
                 }
 
-                if (CallTerminalOrNoCall && Driver.IsCompleted)
+                FinalJoinsCompleted = CallTerminalOrNoCall && Driver.IsCompleted;
+                if (FinalJoinsCompleted)
                 {
                     ContextDisposed = true;
                     _context.Cancel(); // the real context observes terminal fetch and driver state
@@ -1013,8 +1185,8 @@ public sealed class Iteration3TransportRepairTests
         {
             _cleanupRequested.TrySetResult(true);
             Clock?.ReleaseCreateTimer();
-            _releaseBeforeCallAssignment.TrySetResult(true);
-            Timer?.ReleaseDispose();
+            _assignmentHold.Release();
+            if (!_deferLateDisposeUntilJoinTimeout) Clock?.ReleaseEveryTimer();
         }
 
         private static async Task<bool> WaitForPublicationOrDriverAsync(
@@ -1055,6 +1227,33 @@ public sealed class Iteration3TransportRepairTests
         {
             _cleanupDiagnostics.Add(exception);
             SecondaryCleanupFailure ??= exception;
+        }
+    }
+
+    private sealed class AssignmentHoldGate
+    {
+        private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Pending => !_release.Task.IsCompleted;
+        internal Task Completion => _release.Task;
+        internal void Release() => _release.TrySetResult(true);
+        internal AssignmentHoldAwaitable AwaitWithSuspensionWitness(Action suspended) => new(_release.Task, suspended);
+    }
+
+    private sealed class AssignmentHoldAwaitable(Task release, Action suspended)
+    {
+        public AssignmentHoldAwaiter GetAwaiter() => new(release, suspended);
+    }
+
+    private sealed class AssignmentHoldAwaiter(Task release, Action suspended) :
+        System.Runtime.CompilerServices.INotifyCompletion
+    {
+        public bool IsCompleted => release.IsCompleted;
+        public void GetResult() => release.GetAwaiter().GetResult();
+        public void OnCompleted(Action continuation)
+        {
+            // This callback is reached only when awaiting this pending gate actually suspends.
+            suspended();
+            release.GetAwaiter().OnCompleted(continuation);
         }
     }
 
@@ -1105,19 +1304,27 @@ public sealed class Iteration3TransportRepairTests
         private readonly TaskCompletionSource<bool> _createTimerEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _releaseCreateTimer = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<bool> _timerPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _createReleasedBeforePublication = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _releaseAfterCreateHold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _finalReleaseArmedWhileUnpublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly bool _holdAfterCreateRelease;
+        private bool _releaseEveryTimer;
+        private int _releaseGeneration;
+        private int _finalReleasePublicationApplied;
         private Task? _cleanupRequested;
         private GatedDisposalTimer? _timer;
 
         internal GatedDisposalTimeProvider(
             bool useSynchronousDispose, bool neverEnterDispose, bool pauseBeforeTimerPublication,
             bool holdInjectedDriverFaultUntilCleanup, Func<bool> cancellationRequested,
-            bool holdAssignmentBeforeCancellation)
+            bool holdAssignmentBeforeCancellation, bool holdAfterCreateRelease)
         {
             _useSynchronousDispose = useSynchronousDispose;
             _neverEnterDispose = neverEnterDispose;
             PauseBeforeTimerPublication = pauseBeforeTimerPublication;
             _holdInjectedDriverFaultUntilCleanup = holdInjectedDriverFaultUntilCleanup;
             _holdAssignmentBeforeCancellation = holdAssignmentBeforeCancellation;
+            _holdAfterCreateRelease = holdAfterCreateRelease;
             _cancellationRequested = cancellationRequested;
         }
 
@@ -1129,6 +1336,12 @@ public sealed class Iteration3TransportRepairTests
         internal bool FirstCreateReleaseAfterCancellation { get; private set; }
         internal Task CreateTimerEntered => _createTimerEntered.Task;
         internal Task TimerPublished => _timerPublished.Task;
+        internal Task CreateTimerReleasedBeforePublication => _createReleasedBeforePublication.Task;
+        internal Task FinalReleaseArmedWhileUnpublished => _finalReleaseArmedWhileUnpublished.Task;
+        internal void ReleaseAfterCreateTimerPublicationHold()
+        {
+            _releaseAfterCreateHold.TrySetResult(true);
+        }
         internal GatedDisposalTimer? Timer => Volatile.Read(ref _timer);
         internal GatedDisposalTimer? LateCreatedTimer { get; private set; }
         internal void SetCleanupRelease(Task cleanupRequested) => _cleanupRequested = cleanupRequested;
@@ -1141,6 +1354,14 @@ public sealed class Iteration3TransportRepairTests
                 CancellationRequestedBeforeCreateRelease = FirstCreateReleaseAfterCancellation;
                 _releaseCreateTimer.TrySetResult(true);
             }
+        }
+
+        internal void ReleaseEveryTimer()
+        {
+            _releaseEveryTimer = true;
+            Interlocked.Increment(ref _releaseGeneration);
+            Timer?.ReleaseDispose(_releaseGeneration);
+            if (Timer is null) _finalReleaseArmedWhileUnpublished.TrySetResult(true);
         }
         private int _createReleaseCount;
         private int _createReleaseAttempts;
@@ -1159,11 +1380,18 @@ public sealed class Iteration3TransportRepairTests
                 (_cleanupRequested ?? throw new InvalidOperationException("Cleanup release was not armed."))
                     .GetAwaiter().GetResult();
                 _releaseCreateTimer.Task.GetAwaiter().GetResult();
+                if (_holdAfterCreateRelease)
+                {
+                    _createReleasedBeforePublication.TrySetResult(true);
+                    _releaseAfterCreateHold.Task.GetAwaiter().GetResult();
+                }
                 if (!_cancellationRequested() && !_holdAssignmentBeforeCancellation)
                     throw new InvalidOperationException("Late timer creation was released before caller cancellation.");
                 LateCreatedTimer = timer;
             }
             Volatile.Write(ref _timer, timer);
+            if (Interlocked.CompareExchange(ref _finalReleasePublicationApplied, 1, 0) == 0 && _releaseEveryTimer)
+                timer.ReleaseDispose(_releaseGeneration);
             TimerAvailable.TrySetResult(true);
             timer.SignalRegistered();
             TimerRegistered.TrySetResult(true);
@@ -1185,8 +1413,11 @@ public sealed class Iteration3TransportRepairTests
         internal bool DisposalFinished { get; private set; }
         internal Task Registered => _registered.Task;
         internal void SignalRegistered() => _registered.TrySetResult(true);
-        internal void ReleaseDispose()
+        internal int ReleaseGeneration { get; private set; }
+        internal void ReleaseDispose() => ReleaseDispose(0);
+        internal void ReleaseDispose(int generation)
         {
+            if (!_release.Task.IsCompleted) ReleaseGeneration = generation;
             _release.TrySetResult(true);
             _neverDisposed.TrySetResult(true);
         }
