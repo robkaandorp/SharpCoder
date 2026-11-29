@@ -19,24 +19,26 @@ internal sealed class StructuredToolCallRenderer
     private readonly ToolDisplayMode _mode;
     private readonly bool _raw;
     private readonly int _width;
+    private readonly int _defaultBashTimeoutMs;
 
     /// <summary>Number of completed tool calls rendered this turn.</summary>
     public int CompletedCount { get; private set; }
 
     public StructuredToolCallRenderer(IAnsiConsole console, ToolDisplayMode mode, bool raw,
-        TurnStatusIndicator? status = null)
+        TurnStatusIndicator? status = null, int? defaultBashTimeoutMs = null)
     {
         _console = console;
         _status = status;
         _mode = mode;
         _raw = raw;
         _width = Math.Max(40, console.Profile.Width);
+        _defaultBashTimeoutMs = defaultBashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs;
     }
 
     /// <summary>
-    /// Shows the current tool call immediately in every display mode. Compact/raw output uses a
-    /// transient one-line status so stdout's permanent content stays unchanged; verbose output
-    /// keeps its in-flight panel shell.
+    /// Shows the current tool call immediately in every display mode. Compact Bash calls use a
+    /// transient two-line preview of their final result; other calls use a one-line status.
+    /// Verbose output keeps its in-flight panel shell.
     /// </summary>
     public void Started(ToolCallUpdate detail)
     {
@@ -63,7 +65,20 @@ internal sealed class StructuredToolCallRenderer
             _ => null,
         };
         var label = string.IsNullOrWhiteSpace(subject) ? detail.Name : $"{detail.Name}: {subject}";
-        _status?.BeginToolCall(label);
+        if (detail.Name == "execute_bash_command")
+        {
+            var command = ToolDisplayFormatters.Argument(detail.Arguments, "command") ?? string.Empty;
+            var explicitTimeout = ParseTimeoutMs(ToolDisplayFormatters.Argument(detail.Arguments, "timeout_ms"));
+            var bash = new BashToolStart(
+                command,
+                explicitTimeout ?? _defaultBashTimeoutMs,
+                explicitTimeout is null);
+            _status?.BeginToolCall(label, bash);
+        }
+        else
+        {
+            _status?.BeginToolCall(label);
+        }
     }
 
     public void Finished(ToolCallUpdate detail)
@@ -189,27 +204,21 @@ internal sealed class StructuredToolCallRenderer
     private void RenderBash(string status, string label,
         ToolCallFacts? facts, IReadOnlyDictionary<string, object?> args, string elapsed)
     {
-        var timeout = facts?.TimeoutMs is { } ms
-            ? ToolDisplayFormatters.Timeout(ms) + (facts.TimeoutIsDefault == true ? " (default)" : string.Empty)
-            : "unknown";
-        var exit = facts?.TimedOut == true
-            ? "[red]timed out[/]"
-            : facts?.ExitCode is { } code
-                ? (code == 0 ? "[green]exit 0[/]" : $"[red]exit {code}[/]")
-                : "[dim]exit ?[/]";
-        var exitPlain = facts?.TimedOut == true
-            ? "timed out"
-            : facts?.ExitCode is { } exitCode ? $"exit {exitCode}" : "exit ?";
-        var command = ToolDisplayFormatters.Argument(args, "command");
-        var commandWidth = Math.Max(20, _width - 14);
-
-        // Same two columns as the other tools: the effective timeout on the left, the
-        // elapsed time and colour-coded exit status flush right.
-        RenderColumns(status, label, CompactSubject.Plain($"⏱ {timeout} timeout"),
-            $"{elapsed} · {exitPlain}", $"{Markup.Escape(elapsed)} · {exit}");
-        if (!string.IsNullOrWhiteSpace(command))
-            _console.MarkupLine($"     [dim]{ToolDisplayFormatters.Clip(command, commandWidth)}[/]");
+        var lines = BashToolLineFormatter.Completed(status, label, facts, args, elapsed, _width);
+        _console.MarkupLine(lines.SummaryMarkup);
+        if (lines.CommandPlain.Length > 0)
+            _console.MarkupLine(lines.CommandMarkup);
     }
+
+    /// <summary>
+    /// Parses the optional display-only timeout argument. Execution validation remains in
+    /// <c>BashTools</c>; an unusable value simply falls back to the resolved default for the preview.
+    /// </summary>
+    private static long? ParseTimeoutMs(string? value) =>
+        long.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var ms) && ms > 0
+            ? ms
+            : null;
 
     /// <summary>File read/edit/write share the same subject: an emphasised, compact file path.</summary>
     private (CompactSubject, string) ReadFileParts(IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)

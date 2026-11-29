@@ -76,6 +76,9 @@ public sealed class ConsoleUi
     /// </summary>
     internal bool EnableGenerationStatus { get; init; }
 
+    /// <summary>Resolved default Bash timeout for the two-line in-flight Bash preview.</summary>
+    internal int DefaultBashTimeoutMs { get; init; } = new SharpCoder.AgentOptions().BashTimeoutMs;
+
     /// <summary>
     /// Lets compaction notices use the injected console even in raw mode. Production raw mode
     /// writes them to stderr instead; this seam is only for the recorded-console regression test.
@@ -96,6 +99,9 @@ public sealed class ConsoleUi
     private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
 
     private TurnStatusIndicator? _status;
+
+    /// <summary>Deterministic test seam for the shared status channel.</summary>
+    internal TurnStatusIndicator StatusForTests => Status;
 
     /// <summary>The status channel shared by compaction callbacks and the streaming render loop.</summary>
     private TurnStatusIndicator Status => _status ??= new TurnStatusIndicator(
@@ -277,7 +283,11 @@ public sealed class ConsoleUi
             MarkdownMode,
             () => PauseStatus(status));
         var toolRenderer = new StructuredToolCallRenderer(
-            RenderConsole, ToolDisplay, writer.EffectiveMode == MarkdownMode.Raw, status);
+            RenderConsole,
+            ToolDisplay,
+            writer.EffectiveMode == MarkdownMode.Raw,
+            status,
+            DefaultBashTimeoutMs);
         using var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lock (_turnOutputGate)
         {
@@ -347,11 +357,10 @@ public sealed class ConsoleUi
                         break;
                     case StreamingUpdateKind.ToolCallStarted when update.ToolCall is { } started:
                         structuredSeen = true;
-                        status.Tick();
+                        PauseStatus(status);
                         StopSpinner();
                         // The markdown writer buffers prose until a complete block. Flush it here so
                         // the tool line appears after the reasoning that preceded the call, not before.
-                        PauseStatus(status);
                         writer.FlushPending();
                         toolRenderer.Started(started);
                         break;

@@ -51,6 +51,7 @@ internal static class Program
         {
             MarkdownMode = options.Markdown,
             VerboseToolResults = options.VerboseToolResults,
+            DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
         };
         ui.ShowBanner(Version);
 
