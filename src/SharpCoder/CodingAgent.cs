@@ -642,6 +642,7 @@ public sealed class CodingAgent : IAsyncDisposable
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
         var messages = BuildMessages(session, userMessage, images);
+        var activeUserMessage = messages[messages.Count - 1];
         var diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
 
         // One recording wrapper for the whole execution: it records every round (all of them are
@@ -697,6 +698,7 @@ public sealed class CodingAgent : IAsyncDisposable
                     if (session != null && await _compactor.ForceCompactAsync(session, _options, recorder, ct))
                     {
                         messages = BuildMessages(session, userMessage, images); // rebuild from compacted session
+                        activeUserMessage = messages[messages.Count - 1];
                         continue; // retry the round
                     }
                 }
@@ -849,7 +851,11 @@ public sealed class CodingAgent : IAsyncDisposable
             // Mid-loop compaction: check before next API call. Its summary calls are recorded
             // into this execution's summary (UsageSource.Compaction); with a null session the
             // recorder reports them to OnUsage only.
-            await _compactor.CompactIfNeededAsync(session, messages, _options, recorder, ct);
+            // The active user message must survive mid-loop summarization: the next provider
+            // round is still fulfilling this task, and a prompt containing only a summary and
+            // tool messages may cause the provider to return no continuation.
+            await _compactor.CompactIfNeededAsync(
+                session, messages, _options, recorder, activeUserMessage, ct);
         }
 
         // Update session from the authoritative messages list.

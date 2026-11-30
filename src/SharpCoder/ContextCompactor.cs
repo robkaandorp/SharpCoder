@@ -19,6 +19,9 @@ public sealed class ContextCompactor
     private readonly IChatClient _client;
     private readonly ILogger _logger;
 
+    /// <summary>Prefix identifying an assistant message that replaces compacted history.</summary>
+    private const string SummaryHeaderPrefix = "[CONTEXT SUMMARY";
+
     /// <summary>Creates a compactor that uses the specified chat client for summaries.</summary>
     /// <param name="client">The chat client used to generate summaries.</param>
     /// <param name="logger">Optional logger for compaction diagnostics; when <see langword="null"/>, logging is disabled.</param>
@@ -128,7 +131,8 @@ public sealed class ContextCompactor
         {
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 session.MessageHistory, startIndex, null, options,
-                substituteNullSummary: true, ResolveRecorder(recorder, session, options), ct);
+                substituteNullSummary: true, ResolveRecorder(recorder, session, options),
+                protectedMessage: null, ct);
 
             if (!compacted) return false;
 
@@ -298,7 +302,8 @@ public sealed class ContextCompactor
         {
             var (compacted, compactedMessages, summaryOldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, messages.Count - splitPoint, options,
-                substituteNullSummary: false, ResolveRecorder(recorder, session, options), ct);
+                substituteNullSummary: false, ResolveRecorder(recorder, session, options),
+                protectedMessage: null, ct);
 
             if (!compacted) return false;
 
@@ -399,7 +404,8 @@ public sealed class ContextCompactor
             // filtered catch below.
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, null, options,
-                substituteNullSummary: false, ResolveRecorder(recorder, session, options), ct);
+                substituteNullSummary: false, ResolveRecorder(recorder, session, options),
+                protectedMessage: null, ct);
 
             if (!compacted) return false;
 
@@ -467,7 +473,7 @@ public sealed class ContextCompactor
         IList<ChatMessage> messages,
         AgentOptions options,
         CancellationToken ct = default)
-        => CompactIfNeededAsync(session, messages, options, recorder: null, ct);
+        => CompactIfNeededAsync(session, messages, options, recorder: null, protectedMessage: null, ct);
 
     /// <summary>
     /// Overload of <see cref="CompactIfNeededAsync(AgentSession?, IList{ChatMessage}, AgentOptions, CancellationToken)"/>
@@ -477,11 +483,27 @@ public sealed class ContextCompactor
     /// <see cref="AgentOptions.OnUsage"/> and the recorder's own summary — there is no session to
     /// update.
     /// </summary>
+    internal Task<bool> CompactIfNeededAsync(
+        AgentSession? session,
+        IList<ChatMessage> messages,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        CancellationToken ct)
+        => CompactIfNeededAsync(session, messages, options, recorder, protectedMessage: null, ct);
+
+    /// <summary>
+    /// Streaming-tool-loop overload that additionally preserves <paramref name="protectedMessage"/>
+    /// (the active user turn) verbatim. The protected message is restored after the generated
+    /// summary when summarization consumed it, so the provider's next request still has a valid
+    /// user task. Direct callers of the public live-list overload pass <c>null</c> and retain the
+    /// existing behavior.
+    /// </summary>
     internal async Task<bool> CompactIfNeededAsync(
         AgentSession? session,
         IList<ChatMessage> messages,
         AgentOptions options,
         UsageRecorder? recorder,
+        ChatMessage? protectedMessage,
         CancellationToken ct)
     {
         if (!options.EnableAutoCompaction) return false;
@@ -528,7 +550,8 @@ public sealed class ContextCompactor
         {
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, null, options,
-                substituteNullSummary: true, ResolveRecorder(recorder, session, options), ct);
+                substituteNullSummary: true, ResolveRecorder(recorder, session, options),
+                protectedMessage, ct);
 
             if (!compacted) return false;
 
@@ -546,7 +569,7 @@ public sealed class ContextCompactor
                 session.MessageHistory = new List<ChatMessage>(messages.Skip(startIndex));
             }
 
-            var messagesAfter = messages.Count - startIndex;
+            var messagesAfter = compactedMessages.Count;
 
             _logger.LogInformation(
                 "Mid-loop compacted {OldCount} messages into summary. {NewCount} messages remaining",
@@ -576,6 +599,45 @@ public sealed class ContextCompactor
     }
 
     /// <summary>
+    /// Ensures that an active-turn message remains in the compacted prompt. When it was in the
+    /// summarized range, it is inserted after the generated summary, before the retained tail.
+    /// The protected message itself is never elided or replaced with a rewritten copy, so its
+    /// original text and attachments are always available to the next provider round.
+    /// </summary>
+    private static IList<ChatMessage> RestoreProtectedMessage(
+        IList<ChatMessage> compactedMessages,
+        ChatMessage? protectedMessage)
+    {
+        if (protectedMessage is null)
+            return compactedMessages;
+
+        foreach (var message in compactedMessages)
+            if (ReferenceEquals(message, protectedMessage))
+                return compactedMessages;
+
+        var insertAt = 0;
+        while (insertAt < compactedMessages.Count && IsContextSummary(compactedMessages[insertAt]))
+            insertAt++;
+
+        var restored = new List<ChatMessage>(compactedMessages.Count + 1);
+        for (var i = 0; i < compactedMessages.Count; i++)
+        {
+            if (i == insertAt)
+                restored.Add(protectedMessage);
+            restored.Add(compactedMessages[i]);
+        }
+        if (insertAt == compactedMessages.Count)
+            restored.Add(protectedMessage);
+
+        return restored;
+    }
+
+    /// <summary>True when the message is a generated context-summary message.</summary>
+    private static bool IsContextSummary(ChatMessage message) =>
+        message.Role == ChatRole.Assistant &&
+        message.Text?.StartsWith(SummaryHeaderPrefix, StringComparison.Ordinal) == true;
+
+    /// <summary>
     /// Core compaction logic: computes the split, invokes the LLM to summarize the old messages,
     /// and returns the assembled compacted list (summary followed by recent messages).
     /// </summary>
@@ -599,6 +661,11 @@ public sealed class ContextCompactor
     /// The recorder for this compaction operation's summary calls; every call (each chunk
     /// included) is recorded exactly once with <see cref="UsageSource.Compaction"/>.
     /// </param>
+    /// <param name="protectedMessage">
+    /// An active-turn message whose contents must never be elided or replaced with a rewritten
+    /// copy; when summarization consumes it, the original message is restored after the summary.
+    /// <c>null</c> for host-initiated compactions.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>
     /// A tuple of <c>(compacted, compactedMessages, oldCount, tokensElided)</c>. When <c>compacted</c> is
@@ -616,6 +683,7 @@ public sealed class ContextCompactor
             AgentOptions options,
             bool substituteNullSummary,
             UsageRecorder recorder,
+            ChatMessage? protectedMessage,
             CancellationToken ct)
     {
         var slice = messages.Skip(startIndex).ToList();
@@ -646,7 +714,8 @@ public sealed class ContextCompactor
         long tokensElided = 0;
         if (options.EnableToolResultElision)
         {
-            var (elidedMessages, reclaimed, elidedItems) = ElideBulkyContents(oldMessages);
+            var (elidedMessages, reclaimed, elidedItems) =
+                ElideBulkyContents(oldMessages, protectedMessage);
             // Elision must not be a shallow "just below threshold" trim: that throws away old tool
             // results, leaves the conversational history intact, and causes another compaction a
             // few turns later. Require a full context-half of headroom after elision, matching the
@@ -661,7 +730,8 @@ public sealed class ContextCompactor
                     "Elided {Items} bulky items from the compacted range (~{Tokens:n0} tokens reclaimed); no summary call needed",
                     elidedItems, reclaimed);
                 options.OnCompacting?.Invoke();
-                return (true, elidedOnly, oldMessages.Count, reclaimed);
+                return (true, RestoreProtectedMessage(elidedOnly, protectedMessage),
+                    oldMessages.Count, reclaimed);
             }
         }
 
@@ -715,8 +785,8 @@ public sealed class ContextCompactor
         }
 
         string header = chunkCount > 1
-            ? $"[CONTEXT SUMMARY — {oldMessages.Count} messages compacted in {chunkCount} chunks]"
-            : $"[CONTEXT SUMMARY — {oldMessages.Count} messages compacted]";
+            ? $"{SummaryHeaderPrefix} — {oldMessages.Count} messages compacted in {chunkCount} chunks]"
+            : $"{SummaryHeaderPrefix} — {oldMessages.Count} messages compacted]";
 
         var compactedMessages = new List<ChatMessage>
         {
@@ -726,7 +796,8 @@ public sealed class ContextCompactor
         foreach (var msg in recentMessages)
             compactedMessages.Add(msg);
 
-        return (true, compactedMessages, oldMessages.Count, tokensElided);
+        return (true, RestoreProtectedMessage(compactedMessages, protectedMessage),
+            oldMessages.Count, tokensElided);
     }
 
     /// <summary>
@@ -770,11 +841,13 @@ public sealed class ContextCompactor
     /// the tool (and a truncated argument hint taken from the matching call) and the original size;
     /// image/PDF attachments become a one-line stub. Call ids are preserved, so tool-call pairing
     /// stays valid and the model can re-run a tool to recover the content. User text, assistant
-    /// text and reasoning content are never touched. The input list is not mutated.
+    /// text and reasoning content are never touched; <paramref name="protectedMessage"/> is kept by
+    /// reference with all of its contents intact. The input list is not mutated.
     /// Returns the rewritten list, the estimated tokens reclaimed, and the number of items elided.
     /// </summary>
     private static (List<ChatMessage> Messages, long TokensReclaimed, int ItemsElided) ElideBulkyContents(
-        IReadOnlyList<ChatMessage> slice)
+        IReadOnlyList<ChatMessage> slice,
+        ChatMessage? protectedMessage = null)
     {
         // Map call id -> (tool name, argument hint) so stubs can say what was omitted and how to get it back.
         var callInfo = new Dictionary<string, (string Name, string? Hint)>(StringComparer.Ordinal);
@@ -788,13 +861,15 @@ public sealed class ContextCompactor
         int elided = 0;
         foreach (var msg in slice)
         {
+            var isProtected = ReferenceEquals(msg, protectedMessage);
+
             List<AIContent>? rebuilt = null;
             for (int i = 0; i < msg.Contents.Count; i++)
             {
                 var content = msg.Contents[i];
                 switch (content)
                 {
-                    case FunctionResultContent fr when UsageEstimator.EstimateResultLength(fr) >= MinElideChars:
+                    case FunctionResultContent fr when !isProtected && UsageEstimator.EstimateResultLength(fr) >= MinElideChars:
                         var (name, hint) = callInfo.TryGetValue(fr.CallId ?? string.Empty, out var info)
                             ? info
                             : ("tool", (string?)null);
@@ -804,7 +879,7 @@ public sealed class ContextCompactor
                         elided++;
                         (rebuilt ??= new List<AIContent>(msg.Contents))[i] = new FunctionResultContent(fr.CallId ?? string.Empty, stub);
                         break;
-                    case DataContent dc when UsageEstimator.IsImageOrPdf(dc):
+                    case DataContent dc when !isProtected && UsageEstimator.IsImageOrPdf(dc):
                         reclaimed += AgentSession.ImageTokenEstimate;
                         elided++;
                         (rebuilt ??= new List<AIContent>(msg.Contents))[i] =
@@ -813,7 +888,7 @@ public sealed class ContextCompactor
                 }
             }
 
-            if (rebuilt is null)
+            if (isProtected || rebuilt is null)
             {
                 result.Add(msg);
             }
