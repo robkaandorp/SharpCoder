@@ -288,6 +288,31 @@ public class ConfigManagerTests
         Assert.True(File.Exists(path));
     }
 
+    [Fact]
+    public void Save_MissingFolder_DefaultKeyReader_UsesSpectreConsoleInput()
+    {
+        using var dir = new TempDir();
+        var missingDirectory = Path.Combine(dir.Path, "missing");
+        var path = Path.Combine(missingDirectory, "custom.yaml");
+        var console = TestConsoleFactory.Create(width: 240);
+        console.Input.PushCharacter('y');
+        var ui = new ConsoleUi { RenderConsole = console };
+        var manager = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            _ => path,
+            canPromptInteractively: () => true);
+
+        manager.Save("custom.yaml");
+
+        Assert.Contains("Create it?", console.Output, StringComparison.Ordinal);
+        Assert.Contains("[y/N] yes", console.Output, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(missingDirectory));
+        Assert.True(File.Exists(path));
+    }
+
     [Theory]
     [InlineData('y', true, "yes")]
     [InlineData('Y', true, "yes")]

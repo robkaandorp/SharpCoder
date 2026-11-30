@@ -41,7 +41,7 @@ internal sealed class ConfigManager
         _resolveSavePath = resolveSavePath ?? ConfigFile.ResolveConfigPath;
         _confirmCreateFolder = confirmCreateFolder ?? ConfirmCreateFolder;
         _canPromptInteractively = canPromptInteractively ?? CanPromptInteractively;
-        _readCreateFolderKey = readCreateFolderKey ?? ReadCreateFolderKey;
+        _readCreateFolderKey = readCreateFolderKey ?? (() => ReadCreateFolderKey(ui.RenderConsole));
     }
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
@@ -84,7 +84,7 @@ internal sealed class ConfigManager
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
 
-        _ui.RenderConsole.Write(table);
+        SpectreWidgets.WriteWidget(_ui.RenderConsole, table);
     }
 
     /// <summary>
@@ -221,24 +221,25 @@ internal sealed class ConfigManager
         ArgumentNullException.ThrowIfNull(console);
         ArgumentNullException.ThrowIfNull(readKey);
 
-        console.Markup(CreateFolderPrompt(directory) + " ");
+        SpectreWidgets.WriteMarkup(console, CreateFolderPrompt(directory) + " ");
         var key = readKey();
         var accepted = key is 'y' or 'Y';
-        console.MarkupLine(accepted ? "[green]yes[/]" : "[red]no[/]");
+        SpectreWidgets.WriteMarkupLine(console, accepted ? "[green]yes[/]" : "[red]no[/]");
         return accepted;
     }
 
     private static bool CanPromptInteractively() =>
         !Console.IsInputRedirected && !Console.IsOutputRedirected;
 
-    private static char? ReadCreateFolderKey()
+    private static char? ReadCreateFolderKey(IAnsiConsole console)
     {
         try
         {
-            // Intercept the key so the echoed yes/no is the only visible answer.
-            return Console.ReadKey(intercept: true).KeyChar;
+            // Read through Spectre's input port. Intercept the key so the echoed yes/no is the
+            // only visible answer.
+            return console.Input.ReadKey(intercept: true)?.KeyChar;
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
         {
             return null; // EOF or no interactive console: keep the default no.
         }

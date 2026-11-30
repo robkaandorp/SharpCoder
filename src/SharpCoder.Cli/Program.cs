@@ -22,6 +22,7 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        var console = AnsiConsole.Console;
 
         CliOptions options;
         ConfigLoadResult? config = null;
@@ -40,28 +41,29 @@ internal static class Program
                 config);
             if (parsed is null)
             {
-                Console.WriteLine(CliOptions.HelpText);
+                SpectreWidgets.WriteTextLine(console, CliOptions.HelpText);
                 return 0;
             }
             options = parsed;
         }
         catch (ArgumentException ex)
         {
-            AnsiConsole.MarkupLine($"[red]error:[/] {Markup.Escape(ex.Message)}");
+            SpectreWidgets.WriteMarkupLine(console, $"[red]error:[/] {Markup.Escape(ex.Message)}");
             if (StartupErrorHints.For(ex.Message) is { } hint)
-                AnsiConsole.MarkupLine($"[dim]hint: {Markup.Escape(hint)}[/]");
-            AnsiConsole.MarkupLine("[dim]Try 'SharpCoder.Cli --help'.[/]");
+                SpectreWidgets.WriteMarkupLine(console, $"[dim]hint: {Markup.Escape(hint)}[/]");
+            SpectreWidgets.WriteMarkupLine(console, "[dim]Try 'SharpCoder.Cli --help'.[/]");
             return 2;
         }
 
         if (options.ShowVersion)
         {
-            Console.WriteLine($"SharpCoder.Cli {Version}");
+            SpectreWidgets.WriteTextLine(console, $"SharpCoder.Cli {Version}");
             return 0;
         }
 
         var ui = new ConsoleUi
         {
+            RenderConsole = console,
             MarkdownMode = options.Markdown,
             VerboseToolResults = options.VerboseToolResults,
             DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
@@ -90,7 +92,7 @@ internal static class Program
         }
 
         factory.ShowConfiguration();
-        AnsiConsole.WriteLine();
+        SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
         // Ctrl+C cancels the in-flight turn; at an idle prompt it saves (if --save) and exits.
         Console.CancelKeyPress += (_, e) =>
@@ -174,7 +176,7 @@ internal static class Program
         }
 
         ui.Info("Interactive session — /help for commands, /exit to quit.");
-        AnsiConsole.WriteLine();
+        SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
         while (true)
         {
@@ -183,6 +185,9 @@ internal static class Program
             string? line = null;
             try
             {
+                // High-level Spectre prompts repaint their own prompt line and reprompt on
+                // invalid input; the REPL needs piped stdin/EOF and the custom ANSI input row.
+                // Single-key prompts use IAnsiConsoleInput.ReadKey in their own adapters.
                 line = Console.ReadLine();
             }
             finally
@@ -192,7 +197,7 @@ internal static class Program
             }
             if (line is null) // Ctrl+D / end of redirected input
             {
-                AnsiConsole.WriteLine();
+                SpectreWidgets.WriteBlankLine(ui.RenderConsole);
                 break;
             }
 
@@ -249,7 +254,7 @@ internal static class Program
         }
         catch (OperationCanceledException)
         {
-            AnsiConsole.WriteLine();
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
             ui.Info("cancelled.");
             return 130;
         }

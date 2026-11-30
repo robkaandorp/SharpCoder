@@ -34,8 +34,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-1,888 passed, 0 failed, 0 skipped (908 core, 540 provider, 440 CLI; duration
-1m 17s 925ms). To run a targeted class:
+1,901 passed, 0 failed, 0 skipped (908 core, 540 provider, 453 CLI; duration
+1m 16s 817ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -121,6 +121,14 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   itself are intentionally excluded from YAML — the current startup folder is
   always the workdir. Config values become CLI defaults, so explicit CLI flags
   (and a command-line `--env`) must continue to win.
+- **CLI output/input:** all CLI output goes through `SpectreWidgets` as
+  `IRenderable` widgets — including blank lines, plain stderr diagnostics, and
+  raw terminal-control frames — and always uses the injected `IAnsiConsole`.
+  High-level `AnsiConsole.Ask`/`Confirm`/`Prompt` helpers are intentionally not
+  used: they redraw prompts, reprompt on invalid answers, and cannot preserve
+  piped stdin/EOF or the custom REPL input row. Single-key confirmations use
+  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; the REPL line reader stays
+  `Console.ReadLine`.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.

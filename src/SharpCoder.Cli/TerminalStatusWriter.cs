@@ -5,13 +5,16 @@ using Spectre.Console;
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// Writes raw status frames to an <see cref="IAnsiConsole"/>'s underlying output.
+/// Writes raw status frames as <see cref="Spectre.Console.Rendering.IRenderable"/> widgets.
 ///
-/// <see cref="AnsiConsoleExtensions"/> renders strings through Spectre's line renderer, which
-/// turns carriage returns into newlines. Spinner and status frames must instead be sent verbatim
-/// so a terminal returns to column zero and repaints the same line. Multi-row regions use a
-/// bounded cursor protocol: each operation starts at row zero, writes/erases each row, and
-/// returns to row zero. Callers must hold their console's output lock before writing.
+/// Ordinary string renderables go through Spectre's line renderer, which turns carriage
+/// returns into newlines. Spinner and status frames must instead be sent verbatim so a terminal
+/// returns to column zero and repaints the same line. <see cref="SpectreWidgets.WriteRaw"/>
+/// emits a byte-preserving raw segment on ANSI-capable consoles and a stripped plain segment
+/// on genuinely non-ANSI consoles.
+/// Multi-row regions use a bounded cursor protocol: each operation starts at row zero,
+/// writes/erases each row, and returns to row zero. Callers must hold their console's output
+/// lock before writing.
 /// </summary>
 internal static class TerminalStatusWriter
 {
@@ -28,22 +31,20 @@ internal static class TerminalStatusWriter
         WriteRaw(console, "\r" + NormalizeAnsi(value, colorSystem) + "\r");
     }
 
-    /// <summary>Writes one raw, already-framed status payload without adding a line break.</summary>
-    public static void WriteRaw(IAnsiConsole console, string text)
-    {
-        var writer = console.Profile.Out.Writer;
-        writer.Write(text);
-        writer.Flush();
-    }
+    /// <summary>
+    /// Writes one already-framed status payload through a raw-output widget without adding a
+    /// line break. The widget preserves exact carriage returns on ANSI consoles and strips escape
+    /// sequences on plain consoles.
+    /// </summary>
+    public static void WriteRaw(IAnsiConsole console, string text) =>
+        SpectreWidgets.WriteRaw(console, text);
 
     /// <summary>Erases one frame and leaves the cursor at column zero.</summary>
     public static void ClearLine(IAnsiConsole console, int length)
     {
         // Legacy one-line frames may be used without ANSI cursor support; overwrite their widest
         // prior value with spaces and return to column zero.
-        var writer = console.Profile.Out.Writer;
-        writer.Write($"\r{new string(' ', Math.Max(1, length))}\r");
-        writer.Flush();
+        SpectreWidgets.WriteRaw(console, $"\r{new string(' ', Math.Max(1, length))}\r");
     }
 
     /// <summary>

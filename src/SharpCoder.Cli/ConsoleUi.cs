@@ -13,7 +13,9 @@ namespace SharpCoder.Cli;
 /// Spectre.Console-based renderer for the CLI: banner, configuration summary, streaming
 /// responses with a delayed "thinking" spinner, tool-call narration, and result/session summaries.
 /// All agent-facing output flows through here so the interactive and one-shot paths share
-/// the same look and feel.
+/// the same look and feel. Every write uses a Spectre.Console <c>IRenderable</c> through
+/// <see cref="SpectreWidgets"/>, including blank lines, plain stderr diagnostics and raw
+/// terminal-control frames.
 ///
 /// This class is thin composition: real time (the <see cref="IStatusHeartbeat"/> port), the clock,
 /// and console capabilities are supplied by the outer CLI composition. Update handling itself is
@@ -130,6 +132,8 @@ public sealed class ConsoleUi
 
     private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
 
+    private IAnsiConsole StatusConsole => SpectreWidgets.CreatePlainTextConsole(StatusError);
+
     private TurnStatusIndicator? _status;
 
     /// <summary>Owns terminal cursor visibility across turns and interactive prompts.</summary>
@@ -161,7 +165,7 @@ public sealed class ConsoleUi
     private void WriteToolStartNotice(string label)
     {
         // Production piped/raw stdout must stay byte-pure, so bounded tool notices go to stderr.
-        StatusError.WriteLine("🔧 " + label);
+        SpectreWidgets.WriteTextLine(StatusConsole, "🔧 " + label);
     }
 
     /// <summary>Prints the application banner.</summary>
@@ -170,14 +174,14 @@ public sealed class ConsoleUi
         var grid = new Grid().AddColumn();
         grid.AddRow(new Markup($"[bold {Accent}]SharpCoder.Cli[/] [dim]v{Markup.Escape(version)}[/]"));
         grid.AddRow(new Markup("[dim]An autonomous coding agent for your terminal[/]"));
-        AnsiConsole.Write(new Panel(grid)
+        SpectreWidgets.WriteWidget(RenderConsole, new Panel(grid)
         {
             Border = BoxBorder.Rounded,
             BorderStyle = new Style(Color.Cyan1),
             Padding = new Padding(1, 0),
             Expand = false,
         });
-        AnsiConsole.WriteLine();
+        SpectreWidgets.WriteBlankLine(RenderConsole);
     }
 
     private static string ShellDescription(SharpCoder.ShellPreference shell) => shell switch
@@ -273,13 +277,14 @@ public sealed class ConsoleUi
             : "[dim]always visible (--show-cursor)[/]");
         if (savePath is not null)
             table.AddRow("Session file", Markup.Escape(savePath));
-        RenderConsole.Write(table);
+        SpectreWidgets.WriteWidget(RenderConsole, table);
     }
 
     /// <summary>Notes that a session was restored from disk.</summary>
     public void SessionRestored(AgentSession session)
     {
-        AnsiConsole.MarkupLine($"[{Good}]✓[/] Restored session [dim]{Markup.Escape(session.SessionId)}[/] — " +
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{Good}]✓[/] Restored session [dim]{Markup.Escape(session.SessionId)}[/] — " +
             $"{session.MessageHistory.Count} message(s), {session.TotalToolCalls} tool call(s), " +
             $"{session.InputTokensUsed + session.OutputTokensUsed:n0} tokens used so far.");
     }
@@ -321,9 +326,9 @@ public sealed class ConsoleUi
     {
         if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
             !ForceCompactionNoticesToRenderConsole)
-            StatusError.WriteLine("↻ compacting context…");
+            SpectreWidgets.WriteTextLine(StatusConsole, "↻ compacting context…");
         else
-            RenderConsole.MarkupLine("[dim]↻ compacting context…[/]");
+            SpectreWidgets.WriteMarkupLine(RenderConsole, "[dim]↻ compacting context…[/]");
     }
 
     /// <summary>
@@ -337,21 +342,22 @@ public sealed class ConsoleUi
             if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
                 !ForceCompactionNoticesToRenderConsole)
             {
-                StatusError.WriteLine();
-                StatusError.WriteLine(text);
-                StatusError.WriteLine();
+                var diagnostics = StatusConsole;
+                SpectreWidgets.WriteBlankLine(diagnostics);
+                SpectreWidgets.WriteTextLine(diagnostics, text);
+                SpectreWidgets.WriteBlankLine(diagnostics);
                 return;
             }
 
-            RenderConsole.WriteLine();
-            RenderConsole.Write(new Rule
+            SpectreWidgets.WriteBlankLine(RenderConsole);
+            SpectreWidgets.WriteWidget(RenderConsole, new Rule
             {
                 Title = "[cyan]↻ context compacted[/]",
                 Justification = Justify.Center,
                 Style = new Style(Color.Cyan1),
             });
-            RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
-            RenderConsole.WriteLine();
+            SpectreWidgets.WriteMarkupLine(RenderConsole, $"[dim]{Markup.Escape(text)}[/]");
+            SpectreWidgets.WriteBlankLine(RenderConsole);
         }
     }
 
@@ -416,7 +422,7 @@ public sealed class ConsoleUi
             PauseStatus(status);
             writer.Flush();
             if (dispatcher.ReceivedText && rawMode)
-                RenderConsole.WriteLine();
+                SpectreWidgets.WriteBlankLine(RenderConsole);
         }
 
         return dispatcher.Result;
@@ -440,33 +446,36 @@ public sealed class ConsoleUi
             _ => ("✗", Bad, (string?)null),
         };
 
-        AnsiConsole.MarkupLine($"[{color}]{glyph} {Markup.Escape(result.Status)}[/]" +
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{color}]{glyph} {Markup.Escape(result.Status)}[/]" +
             (result.ModelId is { Length: > 0 } m ? $"  [dim]model: {Markup.Escape(m)}[/]" : string.Empty));
 
         if (result.Status != "Success" && !string.IsNullOrWhiteSpace(result.Message))
-            AnsiConsole.MarkupLine($"[{color}]{Markup.Escape(result.Message)}[/]");
+            SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{color}]{Markup.Escape(result.Message)}[/]");
         if (note is not null)
-            AnsiConsole.MarkupLine($"[{Warn}]{note}[/]");
+            SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{Warn}]{note}[/]");
 
         var turn = result.TokenUsage.Total;
         var cumulativeIn = session.InputTokensUsed;
         var cumulativeOut = session.OutputTokensUsed;
         var cached = turn.CachedInputReportedCalls > 0 ? $" (cached {turn.CachedInputTokens:n0})" : string.Empty;
         var reasoning = turn.ReasoningReportedCalls > 0 ? $" (reasoning {turn.ReasoningTokens:n0})" : string.Empty;
-        AnsiConsole.MarkupLine(
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[dim]turn:[/] in {turn.InputTokens:n0}{cached} / out {turn.OutputTokens:n0}{reasoning} · " +
             $"{result.ToolCallCount} tool call(s)");
-        AnsiConsole.MarkupLine(
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[dim]session:[/] in {cumulativeIn:n0} / out {cumulativeOut:n0} · " +
             $"{session.TotalToolCalls} tool call(s)");
-        AnsiConsole.WriteLine();
+        SpectreWidgets.WriteBlankLine(RenderConsole);
     }
 
     /// <summary>Prints the result of failing to produce a response (before any agent run happened).</summary>
-    public void Error(string message) => RenderConsole.MarkupLine($"[{Bad}]error:[/] {Markup.Escape(message)}");
+    public void Error(string message) =>
+        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{Bad}]error:[/] {Markup.Escape(message)}");
 
     /// <summary>Prints dim informational text.</summary>
-    public void Info(string message) => RenderConsole.MarkupLine($"[dim]{Markup.Escape(message)}[/]");
+    public void Info(string message) =>
+        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[dim]{Markup.Escape(message)}[/]");
 
     /// <summary>Prints the in-REPL slash-command help.</summary>
     public void ShowReplHelp()
@@ -481,7 +490,7 @@ public sealed class ConsoleUi
         table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");
         table.AddRow("/exit, /quit", "Save (if --save) and exit");
-        RenderConsole.Write(table);
+        SpectreWidgets.WriteWidget(RenderConsole, table);
     }
 
     /// <summary>Prints session statistics.</summary>
@@ -501,11 +510,11 @@ public sealed class ConsoleUi
         table.AddRow("Last known context", session.LastKnownContextTokens > 0 ? $"{session.LastKnownContextTokens:n0} tokens" : "unknown");
         table.AddRow("Created", session.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
         table.AddRow("Last activity", session.LastActivityAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
-        RenderConsole.Write(table);
+        SpectreWidgets.WriteWidget(RenderConsole, table);
     }
 
     /// <summary>Clears the terminal.</summary>
-    public void Clear() => AnsiConsole.Clear();
+    public void Clear() => RenderConsole.Clear();
 
     private void PauseStatus(TurnStatusIndicator status, bool restartIdle = false)
     {
@@ -563,7 +572,7 @@ public sealed class ConsoleUi
             ResetReplInputStyleCore(clearSubmittedLine: false);
             if (!CanStyleReplInput)
             {
-                TerminalStatusWriter.WriteRaw(RenderConsole, "❯ ");
+                SpectreWidgets.WriteText(RenderConsole, "❯ ");
                 return;
             }
 

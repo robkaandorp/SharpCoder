@@ -40,10 +40,10 @@ internal static class MarkdownRenderer
             if (renderable is null)
                 continue;
             if (!first)
-                console.WriteLine();
+                SpectreWidgets.WriteBlankLine(console);
             first = false;
-            console.Write(renderable);
-            console.WriteLine();
+            SpectreWidgets.WriteWidget(console, renderable);
+            SpectreWidgets.WriteBlankLine(console);
         }
     }
 

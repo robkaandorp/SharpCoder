@@ -492,7 +492,7 @@ The agent calls `list_skills` to discover what's available and `load_skill` to r
 
 ## Command-line interface
 
-The repository includes a small terminal front-end over the library, in `src/SharpCoder.Cli` (not shipped to NuGet). It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`.
+The repository includes a small terminal front-end over the library, in `src/SharpCoder.Cli` (not shipped to NuGet). It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
 
 ```bash
 dotnet run --project src/SharpCoder.Cli -- \

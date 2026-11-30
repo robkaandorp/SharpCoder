@@ -53,7 +53,7 @@ internal sealed class StructuredToolCallRenderer
 
         if (_mode == ToolDisplayMode.Verbose)
         {
-            _console.MarkupLine($"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
             return;
         }
 
@@ -108,7 +108,7 @@ internal sealed class StructuredToolCallRenderer
     {
         if (_raw || _mode == ToolDisplayMode.Compact)
             return;
-        _console.MarkupLine($"[dim]  … round {progress.Round + 1}, {progress.ToolCallsSoFar}/{progress.MaxSteps} steps[/]");
+        SpectreWidgets.WriteMarkupLine(_console, $"[dim]  … round {progress.Round + 1}, {progress.ToolCallsSoFar}/{progress.MaxSteps} steps[/]");
     }
 
     // ---------------------------------------------------------------- compact
@@ -182,7 +182,7 @@ internal sealed class StructuredToolCallRenderer
             ? rightMarkup
             : Markup.Escape(rightText);
         var prefix = $"  🔧 {status} [cyan]{label}[/]  ";
-        _console.MarkupLine(prefix + clipped.Markup + new string(' ', gap) + renderedRight);
+        SpectreWidgets.WriteMarkupLine(_console, prefix + clipped.Markup + new string(' ', gap) + renderedRight);
     }
 
     /// <summary>
@@ -213,9 +213,9 @@ internal sealed class StructuredToolCallRenderer
         ToolCallFacts? facts, IReadOnlyDictionary<string, object?> args, string elapsed)
     {
         var lines = BashToolLineFormatter.Completed(status, label, facts, args, elapsed, _width);
-        _console.MarkupLine(lines.SummaryMarkup);
+        SpectreWidgets.WriteMarkupLine(_console, lines.SummaryMarkup);
         if (lines.CommandPlain.Length > 0)
-            _console.MarkupLine(lines.CommandMarkup);
+            SpectreWidgets.WriteMarkupLine(_console, lines.CommandMarkup);
     }
 
     /// <summary>
@@ -387,6 +387,6 @@ internal sealed class StructuredToolCallRenderer
             BorderStyle = new Style(detail.IsError ? Color.Red : Color.Cyan1),
             Expand = true,
         };
-        _console.Write(panel);
+        SpectreWidgets.WriteWidget(_console, panel);
     }
 }

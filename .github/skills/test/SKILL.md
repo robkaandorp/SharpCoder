@@ -54,15 +54,15 @@ After running tests, look for the MTP summary. A verified full-suite run produce
 
 ```
 Test run summary: Passed!
-  total: 1888
+  total: 1901
   failed: 0
-  succeeded: 1888
+  succeeded: 1901
   skipped: 0
-  duration: 1m 17s 925ms
+  duration: 1m 16s 817ms
 ```
 
 The solution now includes the CLI test suite; that run was 908 core, 540 provider,
-and 440 CLI tests.
+and 453 CLI tests.
 
 Record:
 - **total_tests**: `total`

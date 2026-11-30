@@ -187,7 +187,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     private readonly Action? _resumeStatus;
 
     public SpectreToolConfirmationPrompter(IAnsiConsole console, Action? pauseStatus = null, Action? resumeStatus = null)
-        : this(console, ReadKeyAsync, pauseStatus, resumeStatus)
+        : this(console, ct => ReadKeyAsync(console, ct), pauseStatus, resumeStatus)
     {
     }
 
@@ -224,7 +224,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
 
     private async Task<ToolConfirmationAnswer> AskCoreAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
-        _console.WriteLine();
+        SpectreWidgets.WriteBlankLine(_console);
         var friendly = ToolDisplayLabels.Plain(context.ToolName);
         var panel = new Panel(new Rows(Describe(context).Select(line => new Markup(line))))
         {
@@ -237,11 +237,11 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
             Padding = new Padding(1, 0),
             Expand = true,
         };
-        _console.Write(panel);
-        _console.WriteLine();
+        SpectreWidgets.WriteWidget(_console, panel);
+        SpectreWidgets.WriteBlankLine(_console);
 
         // Read a single key so no Enter is needed. EOF / non-interactive input fails closed.
-        _console.Markup("[bold]Allow?[/] [dim][[y]]es  [[n]]o  [[a]]lways  [[s]]top-all  (default: no)[/] ");
+        SpectreWidgets.WriteMarkup(_console, "[bold]Allow?[/] [dim][[y]]es  [[n]]o  [[a]]lways  [[s]]top-all  (default: no)[/] ");
         var key = await _readKey(ct).ConfigureAwait(false);
         var answer = key switch
         {
@@ -250,14 +250,14 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
             's' or 'S' => ToolConfirmationAnswer.Never,
             _ => ToolConfirmationAnswer.No,
         };
-        _console.MarkupLine(answer switch
+        SpectreWidgets.WriteMarkupLine(_console, answer switch
         {
             ToolConfirmationAnswer.Yes => "[green]allowed[/]",
             ToolConfirmationAnswer.Always => "[green]allowed (always for this session)[/]",
             ToolConfirmationAnswer.Never => "[red]denied (all further calls)[/]",
             _ => "[red]denied[/]",
         });
-        _console.WriteLine();
+        SpectreWidgets.WriteBlankLine(_console);
         return answer;
     }
 
@@ -292,22 +292,24 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     }
 
     /// <summary>
-    /// Production adapter around the synchronous console key read. Only this composition-level
-    /// method ever touches <see cref="Console.ReadKey"/>; an injected reader may await instead.
+    /// Production adapter around Spectre.Console's asynchronous
+    /// <see cref="IAnsiConsoleInput.ReadKeyAsync"/> port. Only this composition-level method
+    /// performs the real read; an injected reader may await instead.
     /// </summary>
-    private static ValueTask<char?> ReadKeyAsync(CancellationToken ct)
+    private static async ValueTask<char?> ReadKeyAsync(IAnsiConsole console, CancellationToken ct)
     {
         try
         {
             if (Console.IsInputRedirected)
-                return new ValueTask<char?>((char?)null); // fail closed: no human to answer
+                return null; // fail closed: no human to answer
             ct.ThrowIfCancellationRequested();
-            var key = Console.ReadKey(intercept: true);
-            return new ValueTask<char?>(key.KeyChar);
+            var key = await console.Input.ReadKeyAsync(intercept: true, ct).ConfigureAwait(false);
+            return key?.KeyChar;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
+        catch (Exception ex) when (ex is InvalidOperationException or
+                                   NotSupportedException or OperationCanceledException)
         {
-            return new ValueTask<char?>((char?)null);
+            return null;
         }
     }
 }

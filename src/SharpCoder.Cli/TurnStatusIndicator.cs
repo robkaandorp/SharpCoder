@@ -506,7 +506,7 @@ internal sealed class TurnStatusIndicator
         else if (_kind != StatusKind.ToolCall &&
                  EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
         {
-            _console.MarkupLine($"[dim]{Markup.Escape(StatusLabel(now, seconds))}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]{Markup.Escape(StatusLabel(now, seconds))}[/]");
         }
 
         _lastPaintAt = now;

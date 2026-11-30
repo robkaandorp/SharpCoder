@@ -49,7 +49,7 @@ public sealed class AgentFactory : IAsyncDisposable
         _clientFactory = clientFactory ?? ChatClientFactory.Create;
         _confirmationPrompter = confirmationPrompter
             ?? new SpectreToolConfirmationPrompter(
-                Spectre.Console.AnsiConsole.Console,
+                ui.RenderConsole,
                 ui.BeginInteractivePromptAction,
                 ui.EndInteractivePromptAction);
         _webCredentialAccessor = webCredentialAccessor

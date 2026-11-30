@@ -9,9 +9,9 @@ namespace SharpCoder.Cli;
 /// balanced with counters so nested turns, prompt pauses, and finally blocks stay consistent.
 /// </summary>
 /// <remarks>
-/// All writes use the injected console's raw output and must be serialized by the caller's
-/// output lock. Non-interactive and non-ANSI consoles receive no control sequences, preserving
-/// redirected stdout byte-for-byte.
+/// All writes use the injected console's raw-output widget and must be serialized by the
+/// caller's output lock. Non-interactive and non-ANSI consoles receive no control sequences,
+/// preserving redirected stdout byte-for-byte.
 /// </remarks>
 internal sealed class TerminalCursorVisibilityScope
 {
