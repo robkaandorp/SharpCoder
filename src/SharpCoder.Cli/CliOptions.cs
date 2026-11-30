@@ -21,7 +21,8 @@ public enum Command
 /// (<c>copilot/...</c>, <c>github/...</c>, <c>ollama-cloud/...</c>, <c>ollama-local/...</c>);
 /// see <see cref="SharpCoder.Providers.ChatClientFactory"/>. Credentials are read from the
 /// environment by the factory (<c>GITHUB_TOKEN</c>/<c>GH_TOKEN</c>, <c>OLLAMA_API_KEY</c>,
-/// <c>OLLAMA_URL</c>, <c>LLM_PROVIDER</c>).
+/// <c>OLLAMA_URL</c>, <c>LLM_PROVIDER</c>). <c>--env</c> values are applied before this object is
+/// parsed in production, so they are visible to both parsing and provider construction.
 /// </summary>
 public sealed class CliOptions
 {
@@ -94,6 +95,18 @@ public sealed class CliOptions
 
     /// <summary>Path to save the session JSON to (written after every turn and on exit).</summary>
     public string? SavePath { get; init; }
+
+    /// <summary>Resolved path of the dotenv file loaded before startup, or <c>null</c> when none was used.</summary>
+    public string? EnvFilePath { get; init; }
+
+    /// <summary>Number of variables applied from <see cref="EnvFilePath"/>.</summary>
+    public int EnvFileAppliedVariables { get; init; }
+
+    /// <summary>
+    /// Number of dotenv entries skipped because a non-blank process environment variable already
+    /// supplied the value.
+    /// </summary>
+    public int EnvFileSkippedVariables { get; init; }
 
     /// <summary>
     /// When <see langword="true"/>, skip the auto-generated environment context block that the CLI
@@ -193,6 +206,9 @@ public sealed class CliOptions
                                       rendering an interactive turn.
                 --session <file>      Resume a saved session (JSON).
                 --save <file>         Save the session to a file after every turn and on exit.
+            -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
+                                      Also accepts --env=<file>. Existing non-blank process
+                                      environment variables take precedence; values are never printed.
             -v, --version             Print the version and exit.
             -h, --help                Show this help and exit.
 
@@ -204,6 +220,9 @@ public sealed class CliOptions
             OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool
                                       backend; independent of OLLAMA_URL and the chat provider.
             OLLAMA_URL                Base URL for ollama-local (default: http://localhost:11434).
+            --env entries             Any KEY=value pair is applied to the process environment,
+                                      including provider tokens, URLs, model defaults and
+                                      SHARPCODER_DIAGNOSTICS_DIR. No shell expansion is performed.
 
         EXAMPLES
             SharpCoder.Cli                              # interactive session
@@ -211,6 +230,7 @@ public sealed class CliOptions
             SharpCoder.Cli run "Fix the failing test"
             SharpCoder.Cli chat "Start by reading README.md"
             SharpCoder.Cli --model ollama-local/llama3 --bash
+            SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b
         """;
 
     /// <summary>
@@ -219,13 +239,21 @@ public sealed class CliOptions
     /// </summary>
     public static CliOptions? Parse(string[] args) => Parse(
         args,
-        Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
+        Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable),
+        null);
 
     /// <summary>
     /// Test seam: parses with an explicitly supplied <c>OLLAMA_API_KEY</c> value instead of
     /// mutating process-wide environment state.
     /// </summary>
-    internal static CliOptions? Parse(string[] args, string? ollamaApiKey)
+    internal static CliOptions? Parse(string[] args, string? ollamaApiKey) =>
+        Parse(args, ollamaApiKey, null);
+
+    /// <summary>
+    /// Production seam: accepts the already-applied env-file result so the startup table can report
+    /// its path and counts without holding or displaying any variable values.
+    /// </summary>
+    internal static CliOptions? Parse(string[] args, string? ollamaApiKey, EnvFileLoadResult? envFile)
     {
         var command = Command.Chat;
         var commandSeen = false;
@@ -241,6 +269,7 @@ public sealed class CliOptions
         int? bashTimeoutMs = null;
         string? sessionPath = null;
         string? savePath = null;
+        string? envFilePath = null;
         var markdown = MarkdownMode.Auto;
         var verboseToolResults = false;
         var noEnvContext = false;
@@ -333,11 +362,20 @@ public sealed class CliOptions
                 case "--save":
                     savePath = RequireValue(args, ref i, arg);
                     break;
+                case "-e":
+                case "--env":
+                    SetEnvFilePath(ref envFilePath, RequireValue(args, ref i, arg), arg);
+                    break;
                 case "-v":
                 case "--version":
                     showVersion = true;
                     break;
                 default:
+                    if (EnvFile.TryGetAssignedPath(arg, out var assignedEnvPath))
+                    {
+                        SetEnvFilePath(ref envFilePath, assignedEnvPath, arg);
+                        break;
+                    }
                     if (arg.StartsWith('-') && arg.Length > 1)
                         throw new ArgumentException($"Unknown option: {arg}");
                     positionals.Add(arg);
@@ -382,7 +420,18 @@ public sealed class CliOptions
             BashTimeoutMs = bashTimeoutMs,
             SessionPath = sessionPath,
             SavePath = savePath,
+            EnvFilePath = envFile?.Path ?? envFilePath,
+            EnvFileAppliedVariables = envFile?.AppliedCount ?? 0,
+            EnvFileSkippedVariables = envFile?.SkippedExistingCount ?? 0,
         };
+    }
+
+    private static void SetEnvFilePath(ref string? current, string? candidate, string flag)
+    {
+        candidate = EnvFile.RequireNonEmptyPath(candidate, flag);
+        if (current is not null)
+            throw new ArgumentException("--env may be specified only once.");
+        current = candidate;
     }
 
     private static int ParseContextTokens(string value, string flagName)

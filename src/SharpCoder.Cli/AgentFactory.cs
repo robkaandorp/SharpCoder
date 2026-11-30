@@ -201,7 +201,10 @@ public sealed class AgentFactory : IAsyncDisposable
             compactionThreshold: _agentOptions?.CompactionThreshold,
             bashTimeoutMs: _options.BashTimeoutMs,
             webToolsEnabled: _options.WebToolsEnabled,
-            webBackend: _webBackend);
+            webBackend: _webBackend,
+            envFilePath: _options.EnvFilePath,
+            envFileAppliedVariables: _options.EnvFileAppliedVariables,
+            envFileSkippedVariables: _options.EnvFileSkippedVariables);
 
     public async ValueTask DisposeAsync()
     {

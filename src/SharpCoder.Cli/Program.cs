@@ -26,7 +26,13 @@ internal static class Program
         CliOptions options;
         try
         {
-            var parsed = CliOptions.Parse(args);
+            // Apply dotenv values before parsing, because WebToolsEnabled is a startup snapshot of
+            // OLLAMA_API_KEY and the provider factory reads the process environment directly.
+            var envFile = EnvFile.LoadFromCommandLine(args);
+            var parsed = CliOptions.Parse(
+                args,
+                Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable),
+                envFile);
             if (parsed is null)
             {
                 Console.WriteLine(CliOptions.HelpText);

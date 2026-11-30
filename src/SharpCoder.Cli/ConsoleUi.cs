@@ -209,7 +209,10 @@ public sealed class ConsoleUi
         double? compactionThreshold = null,
         int? bashTimeoutMs = null,
         bool webToolsEnabled = false,
-        string? webBackend = null)
+        string? webBackend = null,
+        string? envFilePath = null,
+        int envFileAppliedVariables = 0,
+        int envFileSkippedVariables = 0)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -241,6 +244,14 @@ public sealed class ConsoleUi
         table.AddRow("Env context", noEnvContext
             ? "[dim]off (--no-env-context)[/]"
             : "[dim]on (OS, SDK, git, workspace, tools in system prompt)[/]");
+        if (envFilePath is not null)
+        {
+            var skipped = envFileSkippedVariables == 0
+                ? string.Empty
+                : $", {envFileSkippedVariables} existing kept";
+            table.AddRow("Env file",
+                $"[dim]{Markup.Escape(envFilePath)}[/] [dim]({envFileAppliedVariables} applied{skipped})[/]");
+        }
         table.AddRow("Web tools", webToolsEnabled
             ? $"[{Warn}]enabled[/] [dim](web_search/web_fetch → {Markup.Escape(webBackend ?? "https://ollama.com")})[/]"
             : "[dim]disabled (no OLLAMA_API_KEY, or --no-web-tools)[/]");

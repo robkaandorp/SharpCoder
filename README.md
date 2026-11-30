@@ -502,7 +502,27 @@ dotnet run --project src/SharpCoder.Cli -- \
 dotnet run --project src/SharpCoder.Cli
 ```
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`).
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`.
+
+#### Environment files
+
+Use `-e, --env <file>` (or `--env=<file>`) to load `KEY=value` pairs before the CLI parses options or constructs a provider:
+
+```dotenv
+# .env — keep this file out of version control
+GH_TOKEN=github_pat_...
+OLLAMA_API_KEY=ollama_...
+LLM_PROVIDER=ollama-cloud
+OLLAMA_URL=http://localhost:11434
+```
+
+```bash
+SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b "Review this repository"
+```
+
+Every `KEY=value` pair in the file is applied to the process environment, so provider tokens, URLs, model defaults (`OLLAMA_MODEL`, `GITHUB_MODEL`, `COPILOT_MODEL`), `OLLAMA_WEB_URL`, `SHARPCODER_DIAGNOSTICS_DIR`, and other variables all work without being exported in the shell. Existing **non-blank** process environment variables take precedence; blank or missing values are filled from the file. The startup table reports the resolved file path and applied/skipped counts, but never displays values.
+
+Blank lines and whole-line `#`/`;` comments are ignored. An optional `export ` prefix, single/double quotes, `=` inside values, and trailing ` # comment` / ` ; comment` are supported. Double-quoted values understand `\n`, `\r`, `\t`, `\\`, and `\"`. Shell-style `$VAR` expansion and multi-line values are deliberately not performed. Relative paths are resolved from the current directory; `~/…` is expanded to the user profile. Missing files, malformed lines, duplicate keys, and unsupported escapes fail startup with an actionable error that does not echo file values. Help and version requests skip loading entirely.
 
 #### Web search and fetch
 
@@ -605,7 +625,7 @@ The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is includ
 
 - **Path traversal protection** — all file operations are confined to `WorkDirectory`
 - **Bash disabled by default** — opt in explicitly with `EnableBash = true` (CLI: `--bash`)
-- **Web tools require a credential and guarded egress** — the CLI registers `web_search`/`web_fetch` only when `OLLAMA_API_KEY` is non-blank, uses HTTPS with redirects disabled, and asks for consent under `--confirm-tools`; use `--no-web-tools` to remove them. Remote results are sanitized but remain untrusted data subject to prompt-injection policy.
+- **Web tools require a credential and guarded egress** — the CLI registers `web_search`/`web_fetch` only when `OLLAMA_API_KEY` is non-blank (in the process environment or `--env`), uses HTTPS with redirects disabled, and asks for consent under `--confirm-tools`; use `--no-web-tools` to remove them. Remote results are sanitized but remain untrusted data subject to prompt-injection policy.
 - **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the write tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
 - **No sandboxing for bash** — when enabled, the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
 

@@ -35,4 +35,13 @@ public class StartupErrorHintsTests
         Assert.Contains("--shell auto", StartupErrorHints.For("PWSh was not found")!);
         Assert.Contains("OLLAMA_API_KEY", StartupErrorHints.For("ollama_api_key is missing")!);
     }
+
+    [Theory]
+    [InlineData("OLLAMA_API_KEY is required for ollama-cloud provider")]
+    [InlineData("GH_TOKEN or GITHUB_TOKEN is required for github provider")]
+    [InlineData("Unknown LLM provider: 'nope'")]
+    public void For_MissingConfiguration_MentionsEnvFile(string message)
+    {
+        Assert.Contains("--env", StartupErrorHints.For(message)!, StringComparison.Ordinal);
+    }
 }
