@@ -99,6 +99,12 @@ public sealed class CliOptions
     /// <summary>Resolved path of the dotenv file loaded before startup, or <c>null</c> when none was used.</summary>
     public string? EnvFilePath { get; init; }
 
+    /// <summary>Active YAML config file path. Defaults to <c>~/.sharpcoder/config.yaml</c>.</summary>
+    public string? ConfigPath { get; init; }
+
+    /// <summary>True when the active YAML config file existed and was loaded successfully.</summary>
+    public bool ConfigFileLoaded { get; init; }
+
     /// <summary>Number of variables applied from <see cref="EnvFilePath"/>.</summary>
     public int EnvFileAppliedVariables { get; init; }
 
@@ -209,6 +215,16 @@ public sealed class CliOptions
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
                                       Also accepts --env=<file>. Existing non-blank process
                                       environment variables take precedence; values are never printed.
+                --config <file>       Load YAML CLI settings from <file> (bare names resolve under
+                                      ~/.sharpcoder). Defaults to ~/.sharpcoder/config.yaml when
+                                      present. Explicit CLI flags override config values.
+                --no-bash             Override a config file's bash: true.
+                --no-verbose, --compact
+                                      Override a config file's verbose: true.
+                --writes              Override a config file's read-only: true.
+                --web-tools           Override a config file's no-web-tools: true.
+                --env-context         Override a config file's no-env-context: true.
+                --hide-cursor         Override a config file's show-cursor: true.
             -v, --version             Print the version and exit.
             -h, --help                Show this help and exit.
 
@@ -224,6 +240,33 @@ public sealed class CliOptions
                                       including provider tokens, URLs, model defaults and
                                       SHARPCODER_DIAGNOSTICS_DIR. No shell expansion is performed.
 
+        CONFIG FILE
+            ~/.sharpcoder/config.yaml is loaded automatically when present. Workdir, tasks,
+            session paths, secrets and the config path itself are not stored; the current folder
+            remains the workdir. Use /config in the REPL to show effective values with their
+            source (repl, cli, config or default), and /config save [file] to write only
+            non-default settings. It asks before creating a missing folder (default: no).
+
+            Bare --config and /config save filenames resolve under ~/.sharpcoder; paths with
+            separators and ~/... resolve as written. Explicit CLI flags override config values;
+            the --no-* / --writes / --web-tools / --env-context / --hide-cursor options above
+            turn config settings back off. Token counts accept plain numbers or k/m suffixes.
+
+            Example (only non-default values are needed):
+                env: .env
+                model:
+                  name: copilot/claude-sonnet-4.6
+                  reasoning: high
+                  max-steps: 40
+                  context-tokens: 200k
+                  retain-tokens: 8k
+                markdown: raw
+                bash: true
+                shell: pwsh
+
+            env paths are resolved relative to the config file's directory. --env overrides it.
+            Unknown/duplicate keys and accidental workdir/session/secret entries are rejected.
+
         EXAMPLES
             SharpCoder.Cli                              # interactive session
             SharpCoder.Cli "Summarize this repo"        # one-shot task (implies run)
@@ -231,6 +274,7 @@ public sealed class CliOptions
             SharpCoder.Cli chat "Start by reading README.md"
             SharpCoder.Cli --model ollama-local/llama3 --bash
             SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b
+            SharpCoder.Cli --config work.yaml chat
         """;
 
     /// <summary>
@@ -240,6 +284,7 @@ public sealed class CliOptions
     public static CliOptions? Parse(string[] args) => Parse(
         args,
         Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable),
+        null,
         null);
 
     /// <summary>
@@ -247,13 +292,23 @@ public sealed class CliOptions
     /// mutating process-wide environment state.
     /// </summary>
     internal static CliOptions? Parse(string[] args, string? ollamaApiKey) =>
-        Parse(args, ollamaApiKey, null);
+        Parse(args, ollamaApiKey, null, null);
 
     /// <summary>
-    /// Production seam: accepts the already-applied env-file result so the startup table can report
-    /// its path and counts without holding or displaying any variable values.
+    /// Test seam: accepts an already-applied env-file result without a config file.
     /// </summary>
-    internal static CliOptions? Parse(string[] args, string? ollamaApiKey, EnvFileLoadResult? envFile)
+    internal static CliOptions? Parse(string[] args, string? ollamaApiKey, EnvFileLoadResult? envFile) =>
+        Parse(args, ollamaApiKey, envFile, null);
+
+    /// <summary>
+    /// Production seam: accepts the already-applied env-file and config-file results so the startup
+    /// table can report their paths and counts without holding or displaying any secret values.
+    /// </summary>
+    internal static CliOptions? Parse(
+        string[] args,
+        string? ollamaApiKey,
+        EnvFileLoadResult? envFile,
+        ConfigLoadResult? config)
     {
         var command = Command.Chat;
         var commandSeen = false;
@@ -270,6 +325,7 @@ public sealed class CliOptions
         string? sessionPath = null;
         string? savePath = null;
         string? envFilePath = null;
+        string? configFilePath = null;
         var markdown = MarkdownMode.Auto;
         var verboseToolResults = false;
         var noEnvContext = false;
@@ -324,12 +380,22 @@ public sealed class CliOptions
                 case "--verbose":
                     verboseToolResults = true;
                     break;
+                case "--no-verbose":
+                case "--compact":
+                    verboseToolResults = false;
+                    break;
                 case "--bash":
                     enableBash = true;
+                    break;
+                case "--no-bash":
+                    enableBash = false;
                     break;
                 case "--read-only":
                 case "--no-writes":
                     readOnly = true;
+                    break;
+                case "--writes":
+                    readOnly = false;
                     break;
                 case "--shell":
                     shell = ParseShell(RequireValue(args, ref i, arg));
@@ -343,8 +409,14 @@ public sealed class CliOptions
                 case "--no-env-context":
                     noEnvContext = true;
                     break;
+                case "--env-context":
+                    noEnvContext = false;
+                    break;
                 case "--no-web-tools":
                     noWebTools = true;
+                    break;
+                case "--web-tools":
+                    noWebTools = false;
                     break;
                 case "--confirm-tools":
                     confirmTools = ParseConfirmTools(RequireValue(args, ref i, arg));
@@ -356,6 +428,9 @@ public sealed class CliOptions
                 case "--show-cursor":
                     hideCursor = false;
                     break;
+                case "--hide-cursor":
+                    hideCursor = true;
+                    break;
                 case "--session":
                     sessionPath = RequireValue(args, ref i, arg);
                     break;
@@ -366,6 +441,9 @@ public sealed class CliOptions
                 case "--env":
                     SetEnvFilePath(ref envFilePath, RequireValue(args, ref i, arg), arg);
                     break;
+                case "--config":
+                    SetConfigFilePath(ref configFilePath, RequireValue(args, ref i, arg), arg);
+                    break;
                 case "-v":
                 case "--version":
                     showVersion = true;
@@ -374,6 +452,11 @@ public sealed class CliOptions
                     if (EnvFile.TryGetAssignedPath(arg, out var assignedEnvPath))
                     {
                         SetEnvFilePath(ref envFilePath, assignedEnvPath, arg);
+                        break;
+                    }
+                    if (ConfigFile.TryGetAssignedPath(arg, out var assignedConfigPath))
+                    {
+                        SetConfigFilePath(ref configFilePath, assignedConfigPath, arg);
                         break;
                     }
                     if (arg.StartsWith('-') && arg.Length > 1)
@@ -421,6 +504,8 @@ public sealed class CliOptions
             SessionPath = sessionPath,
             SavePath = savePath,
             EnvFilePath = envFile?.Path ?? envFilePath,
+            ConfigPath = config?.Path ?? configFilePath,
+            ConfigFileLoaded = config?.File is not null,
             EnvFileAppliedVariables = envFile?.AppliedCount ?? 0,
             EnvFileSkippedVariables = envFile?.SkippedExistingCount ?? 0,
         };
@@ -431,6 +516,14 @@ public sealed class CliOptions
         candidate = EnvFile.RequireNonEmptyPath(candidate, flag);
         if (current is not null)
             throw new ArgumentException("--env may be specified only once.");
+        current = candidate;
+    }
+
+    private static void SetConfigFilePath(ref string? current, string? candidate, string flag)
+    {
+        candidate = EnvFile.RequireNonEmptyPath(candidate, flag);
+        if (current is not null)
+            throw new ArgumentException("--config may be specified only once.");
         current = candidate;
     }
 

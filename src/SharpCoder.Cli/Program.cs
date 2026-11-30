@@ -24,15 +24,20 @@ internal static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
         CliOptions options;
+        ConfigLoadResult? config = null;
         try
         {
-            // Apply dotenv values before parsing, because WebToolsEnabled is a startup snapshot of
-            // OLLAMA_API_KEY and the provider factory reads the process environment directly.
-            var envFile = EnvFile.LoadFromCommandLine(args);
+            // Load YAML settings first, then apply the selected env file before parsing. Config
+            // values become CLI defaults; explicit command-line flags later in the array win.
+            config = ConfigFile.LoadFromCommandLine(args);
+            var envFile = ConfigFile.LoadEnvironment(args, config);
+            var configArgs = config?.File?.ToCliArgs() ?? Array.Empty<string>();
+            var combinedArgs = configArgs.Concat(args).ToArray();
             var parsed = CliOptions.Parse(
-                args,
+                combinedArgs,
                 Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable),
-                envFile);
+                envFile,
+                config);
             if (parsed is null)
             {
                 Console.WriteLine(CliOptions.HelpText);
@@ -43,6 +48,8 @@ internal static class Program
         catch (ArgumentException ex)
         {
             AnsiConsole.MarkupLine($"[red]error:[/] {Markup.Escape(ex.Message)}");
+            if (StartupErrorHints.For(ex.Message) is { } hint)
+                AnsiConsole.MarkupLine($"[dim]hint: {Markup.Escape(hint)}[/]");
             AnsiConsole.MarkupLine("[dim]Try 'SharpCoder.Cli --help'.[/]");
             return 2;
         }
@@ -65,6 +72,7 @@ internal static class Program
         AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);
 
+        var configManager = new ConfigManager(options, ui, config, args);
         await using var factory = new AgentFactory(options, ui);
 
         CodingAgent agent;
@@ -110,7 +118,7 @@ internal static class Program
         {
             exitCode = options.Command == Command.Run
                 ? await RunOnceAsync(agent, session, options, ui).ConfigureAwait(false)
-                : await ChatAsync(agent, session, options, ui).ConfigureAwait(false);
+                : await ChatAsync(agent, session, options, ui, configManager).ConfigureAwait(false);
         }
         finally
         {
@@ -143,7 +151,12 @@ internal static class Program
     }
 
     /// <summary>The interactive REPL.</summary>
-    private static async Task<int> ChatAsync(CodingAgent agent, AgentSession session, CliOptions options, ConsoleUi ui)
+    private static async Task<int> ChatAsync(
+        CodingAgent agent,
+        AgentSession session,
+        CliOptions options,
+        ConsoleUi ui,
+        ConfigManager config)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -192,7 +205,7 @@ internal static class Program
 
                 if (input.StartsWith('/'))
                 {
-                    if (await HandleSlashCommandAsync(input, ui, session, options).ConfigureAwait(false))
+                    if (await HandleSlashCommandAsync(input, ui, session, options, config).ConfigureAwait(false))
                         break;
                     continue;
                 }
@@ -252,7 +265,12 @@ internal static class Program
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
-    private static async Task<bool> HandleSlashCommandAsync(string input, ConsoleUi ui, AgentSession session, CliOptions options)
+    private static async Task<bool> HandleSlashCommandAsync(
+        string input,
+        ConsoleUi ui,
+        AgentSession session,
+        CliOptions options,
+        ConfigManager config)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -277,11 +295,14 @@ internal static class Program
                 ui.ShowSessionStats(session, options.ContextTokens, ConsoleUi.DefaultCompactionThreshold);
                 return false;
 
+            case "/config":
+                return HandleConfigCommand(arg, ui, config);
+
             case "/markdown":
-                return HandleMarkdownCommand(arg, ui);
+                return HandleMarkdownCommand(arg, ui, config);
 
             case "/verbose":
-                return HandleVerboseCommand(arg, ui);
+                return HandleVerboseCommand(arg, ui, config);
 
             case "/save":
                 var target = arg ?? options.SavePath;
@@ -299,8 +320,38 @@ internal static class Program
         }
     }
 
+    /// <summary>Handles /config and /config save [file].</summary>
+    private static bool HandleConfigCommand(string? arg, ConsoleUi ui, ConfigManager config)
+    {
+        var parts = arg?.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries) ?? [];
+        var verb = parts.Length > 0 ? parts[0].ToLowerInvariant() : null;
+        var filename = parts.Length > 1 ? parts[1].Trim() : null;
+        try
+        {
+            if (verb is null)
+            {
+                config.Show();
+                return false;
+            }
+            if (verb == "save")
+            {
+                config.Save(string.IsNullOrWhiteSpace(filename) ? null : filename);
+                return false;
+            }
+            ui.Error($"unknown /config command '{verb}' — use /config or /config save [file]");
+            return false;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
+                                   IOException or UnauthorizedAccessException or NotSupportedException or
+                                   YamlDotNet.Core.YamlException)
+        {
+            ui.Error(ex.Message);
+            return false;
+        }
+    }
+
     /// <summary>Handles /markdown [auto|live|full|raw].</summary>
-    private static bool HandleMarkdownCommand(string? arg, ConsoleUi ui)
+    private static bool HandleMarkdownCommand(string? arg, ConsoleUi ui, ConfigManager config)
     {
         if (string.IsNullOrWhiteSpace(arg))
         {
@@ -321,12 +372,13 @@ internal static class Program
                 return false;
         }
 
+        config.MarkLive("markdown");
         ui.Info($"markdown mode: {ui.MarkdownMode.ToString().ToLowerInvariant()}");
         return false;
     }
 
     /// <summary>Handles /verbose [on|off]: compact one-liners vs full tool-call panels.</summary>
-    private static bool HandleVerboseCommand(string? arg, ConsoleUi ui)
+    private static bool HandleVerboseCommand(string? arg, ConsoleUi ui, ConfigManager config)
     {
         if (string.IsNullOrWhiteSpace(arg))
         {
@@ -347,6 +399,7 @@ internal static class Program
                 return false;
         }
 
+        config.MarkLive("verbose");
         ui.Info($"tool display: {(ui.VerboseToolResults ? "verbose (full panels)" : "compact (one line)")}");
         return false;
     }

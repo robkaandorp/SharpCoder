@@ -19,6 +19,7 @@
   <ItemGroup>
     <PackageReference Include="Markdig" />
     <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 
 </Project>

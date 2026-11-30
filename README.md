@@ -502,7 +502,7 @@ dotnet run --project src/SharpCoder.Cli -- \
 dotnet run --project src/SharpCoder.Cli
 ```
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`.
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/config`, `/markdown`, `/verbose`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir.
 
 #### Environment files
 
@@ -524,6 +524,62 @@ Every `KEY=value` pair in the file is applied to the process environment, so pro
 
 Blank lines and whole-line `#`/`;` comments are ignored. An optional `export ` prefix, single/double quotes, `=` inside values, and trailing ` # comment` / ` ; comment` are supported. Double-quoted values understand `\n`, `\r`, `\t`, `\\`, and `\"`. Shell-style `$VAR` expansion and multi-line values are deliberately not performed. Relative paths are resolved from the current directory; `~/…` is expanded to the user profile. Missing files, malformed lines, duplicate keys, and unsupported escapes fail startup with an actionable error that does not echo file values. Help and version requests skip loading entirely.
 
+#### YAML configuration files
+
+`~/.sharpcoder/config.yaml` is loaded automatically when it exists; a missing default file is not an error. Use `--config <file>` (or `--config=<file>`) to select another file. Bare filenames such as `work.yaml` resolve under `~/.sharpcoder`; paths containing a separator and `~/…` paths are resolved as written. An explicitly selected missing file fails startup, and help/version requests skip config loading. The startup table shows the active path and whether it was loaded.
+
+YAML is parsed with `YamlDotNet`. Config values are translated into equivalent CLI arguments and placed before the real command line, so **explicit CLI flags win**. `--no-bash`, `--no-verbose`/`--compact`, `--writes`, `--web-tools`, `--env-context`, and `--hide-cursor` turn config-file settings back off. A command-line `--env` also wins over the config file's `env` entry.
+
+`/config` shows the active config file plus effective, non-secret values with their source (`repl`, `cli`, `config`, or `default`). `/config save [file]` writes only **non-default** effective settings, including live `/markdown` and `/verbose` changes, using the nested `model:` shape. If the target folder does not exist, the CLI asks before creating it; the default answer is **no**. Bare save filenames resolve under `~/.sharpcoder`, while explicit paths resolve as written. Saves are atomic.
+
+The current startup folder always remains the workdir and is deliberately **not** stored in the config. Tasks, session/save paths, credentials, and the config path itself are also excluded; put secrets in an env file instead. Unknown keys, duplicate keys, invalid values, and accidental `workdir`/session/secret entries are rejected, and values are validated through the same parser as CLI flags. `model.context-tokens` and `model.retain-tokens` accept plain numbers or the CLI's `k`/`m` suffixes.
+
+| YAML key | CLI equivalent | Notes |
+| --- | --- | --- |
+| `env` | `-e, --env <file>` | Relative to the config file's directory; `--env` on the command line wins. |
+| `model.name` | `-m, --model <model>` | Provider-prefixed model id or bare model id. |
+| `model.reasoning` | `--reasoning <level>` | `none`, `low`, `medium`, `high`, or `extra-high`. |
+| `model.max-steps` | `-n, --max-steps <n>` | Tool-call iteration budget per execution. |
+| `model.context-tokens` | `--context-tokens <n>` | Model context window; `200k` and `1m` are accepted. |
+| `model.retain-tokens` | `--retain-tokens <n>` | Verbatim tail kept during compaction; `8k` is accepted. |
+| `markdown` | `--markdown <mode>` | `auto`, `live`, `full`, or `raw`. |
+| `verbose` | `--verbose` | Full tool-call panels. Override with `--no-verbose`/`--compact`. |
+| `bash` | `--bash` | Enables the bash tool. Override with `--no-bash`. |
+| `read-only` | `--read-only` / `--no-writes` | Removes write/edit tools. Override with `--writes`. |
+| `shell` | `--shell <shell>` | `auto`, `pwsh`, `powershell`, `cmd`, or `bash`. |
+| `bash-timeout` | `--bash-timeout <ms>` | Default whole-capture bash timeout. |
+| `no-env-context` | `--no-env-context` | Omits startup environment digest. Override with `--env-context`. |
+| `no-web-tools` | `--no-web-tools` | Disables web tools. Override with `--web-tools`. |
+| `confirm-tools` | `--confirm-tools <mode>` | `auto`, `always`, or `never`. |
+| `show-cursor` | `--show-cursor` | Keeps the cursor visible. Override with `--hide-cursor`. |
+
+Example (`env: .env` resolves to `~/.sharpcoder/.env`; only non-default values are needed):
+
+```yaml
+env: .env
+model:
+  name: copilot/claude-sonnet-4.6
+  reasoning: high
+  max-steps: 40
+  context-tokens: 200k
+  retain-tokens: 8k
+markdown: raw
+bash: true
+shell: pwsh
+no-web-tools: true
+confirm-tools: never
+show-cursor: true
+```
+
+```bash
+SharpCoder.Cli --config work.yaml chat
+# In the REPL:
+/config
+/config save experiments.yaml
+```
+
+When saving to another config directory, the `env` entry is rewritten as a path relative to that target directory.
+
 #### Web search and fetch
 
 When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` regardless of the selected chat model provider. They call Ollama's cloud web API at `https://ollama.com/` with a request-scoped bearer credential; set `OLLAMA_WEB_URL` to an absolute HTTPS URL (optionally with a path prefix) to use another backend. The credential is re-read for every call and is never displayed or logged. Use `--no-web-tools` to remove both tools. Queries and URLs chosen by the model are sent to the external backend, and retrieved pages are untrusted data, so these calls are guarded by [tool confirmation](#tool-confirmation) and remote control characters are stripped before results reach the model or terminal. A malformed `OLLAMA_WEB_URL` fails at startup; the configuration table shows the effective backend authority.
@@ -535,6 +591,8 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | `/help` | Show the in-REPL command table |
 | `/save [path]` | Save the session (defaults to the `--save` path). Reports the path it wrote |
 | `/session` | Show session statistics: id, message/tool/token counts, context window and compaction point |
+| `/config` | Show the active config file, effective settings, and their source (`repl`, `cli`, `config`, `default`) |
+| `/config save [file]` | Save non-default settings to the active file or another YAML file |
 | `/markdown [mode]` | Show or set markdown rendering (`auto`, `live`, `full`, `raw`) |
 | `/verbose [on\|off]` | Show or set tool display: compact one-liners (default) or full panels |
 | `/clear` | Clear the screen (does not clear the conversation history) |

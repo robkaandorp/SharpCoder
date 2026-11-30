@@ -204,7 +204,9 @@ public sealed class AgentFactory : IAsyncDisposable
             webBackend: _webBackend,
             envFilePath: _options.EnvFilePath,
             envFileAppliedVariables: _options.EnvFileAppliedVariables,
-            envFileSkippedVariables: _options.EnvFileSkippedVariables);
+            envFileSkippedVariables: _options.EnvFileSkippedVariables,
+            configPath: _options.ConfigPath,
+            configFileLoaded: _options.ConfigFileLoaded);
 
     public async ValueTask DisposeAsync()
     {

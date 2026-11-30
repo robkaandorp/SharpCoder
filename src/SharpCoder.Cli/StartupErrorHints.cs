@@ -33,6 +33,9 @@ internal static class StartupErrorHints
         if (Contains(message, "Unknown LLM provider") || Contains(message, "LLM_PROVIDER"))
             return "Check --model and LLM_PROVIDER (environment or --env <file>); see --help for supported provider prefixes.";
 
+        if (Contains(message, "--config"))
+            return "Check --config and the YAML file; see --help for the supported schema, or use /config save to write the current settings.";
+
         if (Contains(message, "WorkDirectory"))
             return "Check --workdir points to an existing directory.";
 

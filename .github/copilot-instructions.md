@@ -34,8 +34,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-1,844 passed, 0 failed, 0 skipped (908 core, 540 provider, 396 CLI; duration
-1m 16s 423ms). To run a targeted class:
+1,880 passed, 0 failed, 0 skipped (908 core, 540 provider, 432 CLI; duration
+1m 16s 063ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -115,6 +115,12 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   in hot paths so estimates don't regress after large tool results (`0.7.2`).
 - **Logging** uses `ILogger` from `Microsoft.Extensions.Logging.Abstractions`;
   fall back to `NullLogger.Instance` when `AgentOptions.Logger` is null.
+- **CLI config files are CLI-only:** schema/loading live in
+  `src/SharpCoder.Cli/ConfigFile.cs`; `/config` display and saving live in
+  `ConfigManager.cs`. Workdir, tasks, session paths, secrets, and the config path
+  itself are intentionally excluded from YAML — the current startup folder is
+  always the workdir. Config values become CLI defaults, so explicit CLI flags
+  (and a command-line `--env`) must continue to win.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.

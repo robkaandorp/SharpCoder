@@ -47,6 +47,16 @@ internal static class EnvFile
     /// </summary>
     public static EnvFileLoadResult? LoadFromCommandLine(string[] args)
     {
+        var path = FindCommandLinePath(args);
+        return path is null ? null : Load(path);
+    }
+
+    /// <summary>
+    /// Returns the explicitly requested env-file path, or <c>null</c> when none was supplied (or
+    /// help/version was requested). Used by config startup to apply CLI-over-config precedence.
+    /// </summary>
+    internal static string? FindCommandLinePath(string[] args)
+    {
         ArgumentNullException.ThrowIfNull(args);
 
         string? path = null;
@@ -78,7 +88,7 @@ internal static class EnvFile
             path = candidate;
         }
 
-        return path is null ? null : Load(path);
+        return path;
     }
 
     /// <summary>Reads one dotenv file and applies its entries to the current process.</summary>
@@ -182,7 +192,7 @@ internal static class EnvFile
         return new EnvFileLoadResult(fullPath, applied, skipped);
     }
 
-    private static string ResolvePath(string path)
+    internal static string ResolvePath(string path)
     {
         var expanded = path.Trim();
         var separator = Path.DirectorySeparatorChar;

@@ -1,0 +1,277 @@
+using Spectre.Console.Testing;
+using ReasoningEffortLevel = Microsoft.Extensions.AI.ReasoningEffort;
+
+namespace SharpCoder.Cli.Tests;
+
+public class ConfigManagerTests
+{
+    [Fact]
+    public void Show_LabelsSourcesAndActiveConfigFile()
+    {
+        using var dir = new TempDir();
+        var configPath = Path.Combine(dir.Path, "config.yaml");
+        var configFile = ConfigFile.Deserialize(
+            """
+            model:
+              name: copilot/from-config
+              max-steps: 40
+            bash: true
+            """)!;
+        var config = new ConfigLoadResult(configPath, dir.Path, configFile);
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi
+        {
+            RenderConsole = console,
+            MarkdownMode = MarkdownMode.Raw,
+            ToolDisplay = ToolDisplayMode.Verbose,
+        };
+        var options = new CliOptions
+        {
+            ConfigPath = configPath,
+            ConfigFileLoaded = true,
+            Model = "copilot/from-config",
+            MaxSteps = 40,
+            EnableBash = false,
+        };
+        var manager = new ConfigManager(options, ui, config, ["--no-bash"]);
+        manager.MarkLive("markdown");
+
+        manager.Show();
+
+        Assert.Contains("config file", console.Output, StringComparison.Ordinal);
+        Assert.Contains(configPath, console.Output, StringComparison.Ordinal);
+        Assert.Contains("loaded", console.Output, StringComparison.Ordinal);
+        Assert.Contains("model.name", console.Output, StringComparison.Ordinal);
+        Assert.Contains("copilot/from-config", console.Output, StringComparison.Ordinal);
+        Assert.Contains("config", console.Output, StringComparison.Ordinal);
+        Assert.Contains("cli", console.Output, StringComparison.Ordinal);
+        Assert.Contains("repl", console.Output, StringComparison.Ordinal);
+        Assert.Contains("default", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Show_WithoutLoadedConfigFile_ReportsDefaultPathAsNotFound()
+    {
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var manager = new ConfigManager(new CliOptions(), ui, null, []);
+
+        manager.Show();
+
+        Assert.Contains(ConfigFile.DefaultPath, console.Output, StringComparison.Ordinal);
+        Assert.Contains("not found", console.Output, StringComparison.Ordinal);
+        Assert.Contains("default", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Save_AllDefaults_WritesEmptyFileAndReportsPath()
+    {
+        using var dir = new TempDir();
+        var configPath = Path.Combine(dir.Path, "config.yaml");
+        var config = new ConfigLoadResult(configPath, dir.Path, null);
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var libraryDefaults = new SharpCoder.AgentOptions();
+        var options = new CliOptions
+        {
+            ConfigPath = configPath,
+            MaxSteps = 25,
+            ContextTokens = CliOptions.DefaultContextTokens,
+            RetainTokens = libraryDefaults.CompactionRetainTokens,
+            Markdown = MarkdownMode.Auto,
+            Shell = SharpCoder.ShellPreference.Auto,
+            BashTimeoutMs = libraryDefaults.BashTimeoutMs,
+            ConfirmTools = ToolConfirmationMode.Auto,
+            HideCursor = true,
+        };
+        var manager = new ConfigManager(options, ui, config, []);
+
+        manager.Save(null);
+
+        Assert.True(File.Exists(configPath));
+        Assert.Equal(string.Empty, File.ReadAllText(configPath));
+        Assert.Contains("config saved", console.Output, StringComparison.Ordinal);
+        Assert.Contains(configPath, console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Save_NonDefaultEffectiveSettings_WritesNestedModelAndOmitsDefaults()
+    {
+        using var dir = new TempDir();
+        var configPath = Path.Combine(dir.Path, "config.yaml");
+        var envPath = Path.Combine(dir.Path, ".env");
+        var config = new ConfigLoadResult(configPath, dir.Path, null);
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi
+        {
+            RenderConsole = console,
+            MarkdownMode = MarkdownMode.Raw,
+            ToolDisplay = ToolDisplayMode.Verbose,
+        };
+        var options = new CliOptions
+        {
+            ConfigPath = configPath,
+            EnvFilePath = envPath,
+            Model = "copilot/saved",
+            ReasoningEffort = ReasoningEffortLevel.High,
+            MaxSteps = 40,
+            ContextTokens = 200_000,
+            RetainTokens = 8_000,
+            EnableBash = true,
+            ReadOnly = true,
+            Shell = SharpCoder.ShellPreference.Pwsh,
+            BashTimeoutMs = 45_000,
+            NoEnvContext = true,
+            NoWebTools = true,
+            ConfirmTools = ToolConfirmationMode.Never,
+            HideCursor = false,
+            WorkDirectory = dir.Path,
+            Task = "one-shot task that must not be saved",
+            SessionPath = "session.json",
+            SavePath = "save.json",
+        };
+        var manager = new ConfigManager(options, ui, config, []);
+
+        manager.Save(null);
+
+        var yaml = File.ReadAllText(configPath);
+        Assert.Contains("env: .env", yaml, StringComparison.Ordinal);
+        Assert.Contains("model:", yaml, StringComparison.Ordinal);
+        Assert.Contains("name: copilot/saved", yaml, StringComparison.Ordinal);
+        Assert.Contains("reasoning: high", yaml, StringComparison.Ordinal);
+        Assert.Contains("max-steps: 40", yaml, StringComparison.Ordinal);
+        Assert.Contains("context-tokens: 200000", yaml, StringComparison.Ordinal);
+        Assert.Contains("retain-tokens: 8000", yaml, StringComparison.Ordinal);
+        Assert.Contains("markdown: raw", yaml, StringComparison.Ordinal);
+        Assert.Contains("verbose: true", yaml, StringComparison.Ordinal);
+        Assert.Contains("bash: true", yaml, StringComparison.Ordinal);
+        Assert.Contains("read-only: true", yaml, StringComparison.Ordinal);
+        Assert.Contains("shell: pwsh", yaml, StringComparison.Ordinal);
+        Assert.Contains("bash-timeout: 45000", yaml, StringComparison.Ordinal);
+        Assert.Contains("no-env-context: true", yaml, StringComparison.Ordinal);
+        Assert.Contains("no-web-tools: true", yaml, StringComparison.Ordinal);
+        Assert.Contains("confirm-tools: never", yaml, StringComparison.Ordinal);
+        Assert.Contains("show-cursor: true", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("workdir", yaml, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("session.json", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("save.json", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("one-shot task", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("GH_TOKEN=", yaml, StringComparison.Ordinal);
+
+        var roundTrip = ConfigFile.Deserialize(yaml)!;
+        Assert.Equal(".env", roundTrip.Env);
+        Assert.Equal("copilot/saved", roundTrip.Model!.Name);
+        Assert.Equal("high", roundTrip.Model.Reasoning);
+        Assert.Equal(40, roundTrip.Model.MaxSteps!.Value);
+        Assert.Equal("200000", roundTrip.Model.ContextTokens);
+        Assert.Equal("8000", roundTrip.Model.RetainTokens);
+        Assert.Equal("raw", roundTrip.Markdown);
+        Assert.True(roundTrip.Verbose == true);
+        Assert.True(roundTrip.Bash == true);
+        Assert.True(roundTrip.ReadOnly == true);
+        Assert.Equal("pwsh", roundTrip.Shell);
+        Assert.Equal(45_000, roundTrip.BashTimeoutMs!.Value);
+        Assert.True(roundTrip.NoEnvContext == true);
+        Assert.True(roundTrip.NoWebTools == true);
+        Assert.Equal("never", roundTrip.ConfirmTools);
+        Assert.True(roundTrip.ShowCursor == true);
+    }
+
+    [Fact]
+    public void Save_MissingFolder_PromptsBeforeCreating()
+    {
+        using var dir = new TempDir();
+        var missingDirectory = Path.Combine(dir.Path, "missing");
+        var path = Path.Combine(missingDirectory, "custom.yaml");
+        var requestedPaths = new List<string?>();
+        var promptedDirectories = new List<string>();
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var declined = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            requested =>
+            {
+                requestedPaths.Add(requested);
+                return path;
+            },
+            directory =>
+            {
+                promptedDirectories.Add(directory);
+                return false;
+            });
+
+        var ex = Assert.Throws<InvalidOperationException>(() => declined.Save("custom.yaml"));
+
+        Assert.Equal("custom.yaml", Assert.Single(requestedPaths));
+        Assert.Equal(Path.GetFullPath(missingDirectory), Assert.Single(promptedDirectories));
+        Assert.False(Directory.Exists(missingDirectory));
+        Assert.False(File.Exists(path));
+        Assert.Contains("config not saved", ex.Message, StringComparison.Ordinal);
+
+        var confirmed = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            requested =>
+            {
+                requestedPaths.Add(requested);
+                return path;
+            },
+            directory =>
+            {
+                promptedDirectories.Add(directory);
+                return true;
+            });
+
+        confirmed.Save("custom.yaml");
+
+        Assert.True(Directory.Exists(missingDirectory));
+        Assert.True(File.Exists(path));
+        Assert.Equal(2, promptedDirectories.Count);
+    }
+
+    [Fact]
+    public void Save_BareFilename_UsesConfigPathResolver()
+    {
+        using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "work.yaml");
+        string? requested = null;
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var manager = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            value =>
+            {
+                requested = value;
+                return path;
+            },
+            _ => true);
+
+        manager.Save("work.yaml");
+
+        Assert.Equal("work.yaml", requested);
+        Assert.True(File.Exists(path));
+    }
+
+    private sealed class TempDir : IDisposable
+    {
+        public string Path { get; } = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(),
+            "sharpcoder-config-manager-" + Guid.NewGuid().ToString("N"));
+
+        public TempDir() => Directory.CreateDirectory(Path);
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Path))
+                Directory.Delete(Path, recursive: true);
+        }
+    }
+}

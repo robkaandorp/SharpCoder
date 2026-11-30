@@ -109,6 +109,41 @@ public class ConfigurationTableTests
         return console.Output;
     }
 
+    [Theory]
+    [InlineData(true, "loaded")]
+    [InlineData(false, "not found")]
+    public void Configuration_ReportsConfigFileAndLoadedState(bool loaded, string expected)
+    {
+        var output = RenderConfigFile("/resolved/config.yaml", loaded);
+
+        Assert.Contains("Config file", output, StringComparison.Ordinal);
+        Assert.Contains("/resolved/config.yaml", output, StringComparison.Ordinal);
+        Assert.Contains(expected, output, StringComparison.Ordinal);
+    }
+
+    private static string RenderConfigFile(string path, bool loaded)
+    {
+        var console = TestConsoleFactory.Create(width: 140);
+        var ui = new ConsoleUi { RenderConsole = console };
+
+        ui.Configuration(
+            model: "copilot/test-model",
+            workDirectory: "/repo",
+            maxSteps: 25,
+            enableBash: false,
+            readOnly: false,
+            noEnvContext: false,
+            confirmTools: ToolConfirmationMode.Auto,
+            reasoning: null,
+            contextTokens: 200_000,
+            shell: SharpCoder.ShellPreference.Auto,
+            savePath: null,
+            configPath: path,
+            configFileLoaded: loaded);
+
+        return console.Output;
+    }
+
     [Fact]
     public void Configuration_UsesSuppliedCompactionThresholdNotHardCodedValue()
     {

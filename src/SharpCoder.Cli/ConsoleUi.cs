@@ -212,7 +212,9 @@ public sealed class ConsoleUi
         string? webBackend = null,
         string? envFilePath = null,
         int envFileAppliedVariables = 0,
-        int envFileSkippedVariables = 0)
+        int envFileSkippedVariables = 0,
+        string? configPath = null,
+        bool configFileLoaded = false)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -244,6 +246,11 @@ public sealed class ConsoleUi
         table.AddRow("Env context", noEnvContext
             ? "[dim]off (--no-env-context)[/]"
             : "[dim]on (OS, SDK, git, workspace, tools in system prompt)[/]");
+        if (configPath is not null)
+        {
+            table.AddRow("Config file",
+                $"[dim]{Markup.Escape(configPath)}[/] [dim]({(configFileLoaded ? "loaded" : "not found")})[/]");
+        }
         if (envFilePath is not null)
         {
             var skipped = envFileSkippedVariables == 0
@@ -456,10 +463,10 @@ public sealed class ConsoleUi
     }
 
     /// <summary>Prints the result of failing to produce a response (before any agent run happened).</summary>
-    public void Error(string message) => AnsiConsole.MarkupLine($"[{Bad}]error:[/] {Markup.Escape(message)}");
+    public void Error(string message) => RenderConsole.MarkupLine($"[{Bad}]error:[/] {Markup.Escape(message)}");
 
     /// <summary>Prints dim informational text.</summary>
-    public void Info(string message) => AnsiConsole.MarkupLine($"[dim]{Markup.Escape(message)}[/]");
+    public void Info(string message) => RenderConsole.MarkupLine($"[dim]{Markup.Escape(message)}[/]");
 
     /// <summary>Prints the in-REPL slash-command help.</summary>
     public void ShowReplHelp()
@@ -470,9 +477,11 @@ public sealed class ConsoleUi
         table.AddRow("/session", "Show session statistics");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
+        table.AddRow("/config", "Show effective config, sources, and the active config file");
+        table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");
         table.AddRow("/exit, /quit", "Save (if --save) and exit");
-        AnsiConsole.Write(table);
+        RenderConsole.Write(table);
     }
 
     /// <summary>Prints session statistics.</summary>
