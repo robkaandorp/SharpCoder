@@ -14,6 +14,10 @@ namespace SharpCoder.Cli;
 /// responses with a delayed "thinking" spinner, tool-call narration, and result/session summaries.
 /// All agent-facing output flows through here so the interactive and one-shot paths share
 /// the same look and feel.
+///
+/// This class is thin composition: real time (the <see cref="IStatusHeartbeat"/> port), the clock,
+/// and console capabilities are supplied by the outer CLI composition. Update handling itself is
+/// a synchronous <see cref="StreamingUpdateDispatcher"/> with no timer or thread of its own.
 /// </summary>
 public sealed class ConsoleUi
 {
@@ -50,22 +54,29 @@ public sealed class ConsoleUi
 
     /// <summary>
     /// Console used for rendered widgets such as the startup configuration table. Defaults to
-    /// <see cref="AnsiConsole.Console"/>; test hosts can inject a recording console.
+    /// <see cref="AnsiConsole.Console"/>; a host can inject a recording console.
     /// </summary>
     public IAnsiConsole RenderConsole { get; init; } = AnsiConsole.Console;
+
+    /// <summary>
+    /// Tick source for status repaints while the stream is idle. The composition root
+    /// (<c>Program.Main</c>) supplies a <see cref="PeriodicTimerHeartbeat"/>.
+    /// <see cref="RenderStreamAsync"/> never creates a real timer.
+    /// </summary>
+    internal IStatusHeartbeatFactory? HeartbeatFactory { get; init; }
 
     /// <summary>Coordinates transient status frames with every other rendered widget.</summary>
     private readonly object _turnOutputGate = new();
 
-    /// <summary>Deterministic clock for status refreshes. Production uses UTC wall-clock time.</summary>
+    /// <summary>Clock port for status refreshes. Production uses UTC wall-clock time.</summary>
     internal Func<DateTimeOffset>? StatusClock { get; init; }
 
     /// <summary>Minimum time between status repaints. Production defaults to one second.</summary>
     internal TimeSpan? StatusRefreshInterval { get; init; }
 
     /// <summary>
-    /// Records deterministic progress lines in a non-interactive/recording console. This test seam
-    /// is disabled in production so redirected and raw stdout stay plain model text.
+    /// Records deterministic progress lines in a non-interactive/recording console. Production
+    /// keeps this disabled so redirected and raw stdout stay plain model text.
     /// </summary>
     internal bool EnableGenerationStatus { get; init; }
 
@@ -74,31 +85,27 @@ public sealed class ConsoleUi
 
     /// <summary>
     /// Lets compaction notices use the injected console even in raw mode. Production raw mode
-    /// writes them to stderr instead; this seam is only for the recorded-console regression test.
+    /// writes them to stderr instead; recording harnesses can opt into the injected console.
     /// </summary>
     internal bool ForceCompactionNoticesToRenderConsole { get; init; }
 
-    /// <summary>
-    /// Overrides terminal detection for deterministic tests of transient cursor painting.
-    /// </summary>
+    /// <summary>Overrides terminal detection for deterministic transient cursor painting.</summary>
     internal bool? StatusInteractiveOverride { get; init; }
 
-    /// <summary>Receives raw-mode diagnostics; production uses stderr. Tests can suppress it.</summary>
+    /// <summary>Receives raw-mode diagnostics; production uses stderr.</summary>
     internal TextWriter? StatusErrorWriter { get; init; }
 
-    /// <summary>Enables bounded in-flight tool notices in tests using a recorded console.</summary>
-    internal bool EnableRecordedToolNotices { get; init; }
-
     /// <summary>
-    /// Opts into hiding the terminal cursor while the agent renders a turn. The REPL prompt and
-    /// tool authorization prompts temporarily show it so the user can see where input goes.
+    /// Hides the terminal cursor while the agent renders a turn. The REPL prompt and tool
+    /// authorization prompts temporarily show it so the user can see where input goes.
+    /// Set from <c>--show-cursor</c> at the composition root.
     /// </summary>
     internal bool EnableCursorVisibility { get; init; }
 
-    /// <summary>Overrides the delayed spinner's idle timeout for deterministic tests.</summary>
+    /// <summary>Overrides the delayed spinner's idle timeout (production uses the default).</summary>
     internal TimeSpan? ThinkingDelay { get; init; }
 
-    /// <summary>Overrides terminal capability detection for deterministic cursor tests.</summary>
+    /// <summary>Overrides terminal capability detection for cursor-visibility hosts.</summary>
     internal bool? CursorVisibilityOverride { get; init; }
 
     private TextWriter StatusError => StatusErrorWriter ?? Console.Error;
@@ -111,8 +118,8 @@ public sealed class ConsoleUi
 
     private TerminalCursorVisibilityScope? _cursorVisibility;
 
-    /// <summary>Deterministic test seam for the shared status channel.</summary>
-    internal TurnStatusIndicator StatusForTests => Status;
+    /// <summary>Exposes the shared status channel to hosts that drive status explicitly.</summary>
+    internal TurnStatusIndicator SharedStatus => Status;
 
     /// <summary>The status channel shared by compaction callbacks and the streaming render loop.</summary>
     private TurnStatusIndicator Status => _status ??= new TurnStatusIndicator(
@@ -132,13 +139,8 @@ public sealed class ConsoleUi
 
     private void WriteToolStartNotice(string label)
     {
-        // Production piped/raw stdout must stay byte-pure, so these bounded notices go to stderr.
-        // Recorded-console tests can opt into the injected console explicitly.
-        var text = "🔧 " + label;
-        if (EnableRecordedToolNotices)
-            RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
-        else
-            StatusError.WriteLine(text);
+        // Production piped/raw stdout must stay byte-pure, so bounded tool notices go to stderr.
+        StatusError.WriteLine("🔧 " + label);
     }
 
     /// <summary>Prints the application banner.</summary>
@@ -314,7 +316,6 @@ public sealed class ConsoleUi
     private async Task<AgentResult?> RenderStreamCoreAsync(
         IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
     {
-        var receivedText = false;
         var status = Status;
         status.ResetForTurn(CurrentStatusTime());
         var writer = new StreamingMarkdownWriter(
@@ -328,127 +329,46 @@ public sealed class ConsoleUi
             status,
             DefaultBashTimeoutMs);
         var rawMode = writer.EffectiveMode == MarkdownMode.Raw;
+        var dispatcher = new StreamingUpdateDispatcher(
+            writer,
+            toolRenderer,
+            status,
+            _turnOutputGate,
+            CurrentStatusTime,
+            status.Tick);
         if (EnableGenerationStatus)
             TickStatus(status);
-        var structuredSeen = false;
-        var expectingLegacyResultLine = false;
-        AgentResult? result = null;
-        using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var heartbeat = Task.Run(async () =>
-        {
-            using var timer = new PeriodicTimer(TurnStatusIndicator.SpinnerFrameInterval);
-            try
-            {
-                while (await timer.WaitForNextTickAsync(heartbeatCts.Token).ConfigureAwait(false))
-                {
-                    // The host's clock is deliberately not restarted on an ordinary heartbeat:
-                    // that would postpone the spinner forever. A fresh wait is started explicitly
-                    // by each stream update or turn boundary.
-                    TickStatus(status);
-                }
-            }
-            catch (OperationCanceledException) { }
-        }, CancellationToken.None);
+
+        // The heartbeat is a port supplied by the composition root. When no factory is supplied,
+        // status is advanced only by explicit stream updates — never by a timer owned here.
+        var heartbeat = HeartbeatFactory?.Create() ?? NullStatusHeartbeat.Instance;
         try
         {
+            await heartbeat.StartAsync(OnHeartbeatTick, ct).ConfigureAwait(false);
             await foreach (var update in updates.WithCancellation(ct).ConfigureAwait(false))
-            {
-                // Provider waits, compaction, and tool execution can all happen between stream
-                // updates. Start a fresh idle period for the next wait; each event-specific case
-                // below clears an active spinner before rendering its own output.
-                lock (_turnOutputGate)
-                    status.NoteWaiting(CurrentStatusTime());
-                switch (update.Kind)
-                {
-                    case StreamingUpdateKind.TextDelta when update.Text is { Length: > 0 } text:
-                        // Count every generated delta, including legacy narration that is dropped
-                        // below. This is a generation counter, not a rendered-character counter.
-                        // Raw mode suppresses both transient and recorded status through the
-                        // indicator's dynamic gates, so stdout remains plain model text.
-                        status.NoteText(text.Length);
-                        // Once structured tool updates are in play, drop the legacy markdown
-                        // narration for those calls so they are not rendered twice. Other hosts
-                        // still receive the original text deltas unchanged.
-                        if (structuredSeen && IsLegacyToolCallLine(text))
-                        {
-                            expectingLegacyResultLine = true;
-                            status.Tick();
-                            break;
-                        }
-                        if (structuredSeen && expectingLegacyResultLine && IsLegacyToolResultLine(text))
-                        {
-                            expectingLegacyResultLine = false;
-                            status.Tick();
-                            break;
-                        }
-                        expectingLegacyResultLine = false;
-                        receivedText = true;
-                        writer.Append(text);
-                        // A buffering markdown writer may emit no widget for this delta. Retire
-                        // any pause it caused, preserving the idle timer started by NoteText.
-                        lock (_turnOutputGate)
-                            status.NoteWaiting();
-                        break;
-                    case StreamingUpdateKind.ToolCallStarted when update.ToolCall is { } started:
-                        structuredSeen = true;
-                        PauseStatus(status);
-                        // The markdown writer buffers prose until a complete block. Flush it here so
-                        // the tool line appears after the reasoning that preceded the call, not before.
-                        writer.FlushPending();
-                        toolRenderer.Started(started);
-                        break;
-                    case StreamingUpdateKind.ToolCallCompleted when update.ToolCall is { } finished:
-                        structuredSeen = true;
-                        status.Tick();
-                        PauseStatus(status);
-                        writer.FlushPending();
-                        toolRenderer.Finished(finished);
-                        // After the completed tool widget, the agent sends results back to the
-                        // provider without emitting stream updates. Start the next idle wait now.
-                        lock (_turnOutputGate)
-                            status.NoteWaiting(CurrentStatusTime());
-                        break;
-                    case StreamingUpdateKind.RoundProgress when update.Progress is { } progress:
-                        structuredSeen = true;
-                        status.Tick();
-                        PauseStatus(status);
-                        writer.FlushPending();
-                        toolRenderer.Progress(progress);
-                        lock (_turnOutputGate)
-                            status.NoteWaiting(CurrentStatusTime());
-                        break;
-                    case StreamingUpdateKind.Completed:
-                        result = update.Result;
-                        PauseStatus(status);
-                        break;
-                    default:
-                        PauseStatus(status);
-                        break;
-                }
-            }
+                dispatcher.Handle(update);
         }
         finally
         {
-            heartbeatCts.Cancel();
-            try { await heartbeat.ConfigureAwait(false); } catch (OperationCanceledException) { }
+            // Stop ticks before the final clear/flush, so no background frame can be painted
+            // after the turn has completed.
+            await heartbeat.DisposeAsync().ConfigureAwait(false);
             PauseStatus(status);
             writer.Flush();
-            if (receivedText && rawMode)
+            if (dispatcher.ReceivedText && rawMode)
                 RenderConsole.WriteLine();
         }
 
-        return result;
+        return dispatcher.Result;
+
+        ValueTask OnHeartbeatTick(CancellationToken _)
+        {
+            // A heartbeat does not restart the host's idle clock. Stream updates and turn
+            // boundaries start fresh waits explicitly through the dispatcher.
+            TickStatus(status);
+            return ValueTask.CompletedTask;
+        }
     }
-
-    /// <summary>
-    /// Recognizes the two whole-delta markdown narration lines <c>CodingAgent</c> emits for a tool
-    /// call. Only used to suppress them when their structured equivalents have been rendered.
-    /// </summary>
-    private static bool IsLegacyToolCallLine(string text) =>
-        text.StartsWith("\n\n`🔧 ", StringComparison.Ordinal) && text.EndsWith("`\n", StringComparison.Ordinal);
-
-    private static bool IsLegacyToolResultLine(string text) =>
-        text.StartsWith("> ", StringComparison.Ordinal) && text.EndsWith('\n');
 
     /// <summary>Renders the per-turn outcome: status, model, usage and cumulative session totals.</summary>
     public void ShowResult(AgentResult result, AgentSession session)

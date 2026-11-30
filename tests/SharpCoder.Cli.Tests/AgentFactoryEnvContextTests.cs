@@ -66,8 +66,8 @@ public class AgentFactoryEnvContextTests
         var (agent1, _) = await first.CreateAsync();
         var firstPrompt = await BuildSystemPromptAsync(agent1, fake, TestContext.Current.CancellationToken);
 
-        await Task.Delay(1100, TestContext.Current.CancellationToken);
-
+        // The digest has no clock dependency. Two immediately constructed prompts must be
+        // byte-identical, and no dynamic timestamp field may be present.
         var fake2 = new FixedResponseClient();
         await using var second = new AgentFactory(options, new ConsoleUi(), digest, _ => fake2);
         var (agent2, _) = await second.CreateAsync();

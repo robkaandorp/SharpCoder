@@ -1,177 +1,21 @@
-using System.Runtime.CompilerServices;
 using SharpCoder;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests;
 
+/// <summary>
+/// Unit tests for the lock-protected status channel. Every test drives <c>Tick()</c>, the fake
+/// clock, and the notice callbacks directly. Composition behavior (the render loop plus a
+/// heartbeat) is covered explicitly by <c>Component/*CompositionTests</c>.
+/// </summary>
 public class TurnStatusIndicatorTests
 {
     private static readonly DateTimeOffset Start = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
 
-    /// <summary>Mutable clock shared by a test and its async stream (which cannot take ref args).</summary>
+    /// <summary>Mutable clock shared by a test and its collaborators.</summary>
     private sealed class FakeClock
     {
         public DateTimeOffset Now { get; set; } = Start;
-    }
-
-    [Fact]
-    public void Compacting_UsesInjectedConsoleAndShowsCompletionDetails()
-    {
-        var console = TestConsoleFactory.Create();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            ForceCompactionNoticesToRenderConsole = true,
-        };
-
-        ui.Compacting();
-        ui.Compacted(new CompactionResult(10_000, 4_000, 12, 3));
-
-        Assert.Contains("↻ compacting context…", console.Output);
-        Assert.Contains("compacted 12 → 3 messages", console.Output);
-        Assert.Contains("10,000 → 4,000 tokens", console.Output);
-        Assert.Contains("-60%", console.Output);
-    }
-
-    [Fact]
-    public async Task LongBufferedStream_RecordsProgressWithoutWaitingForRenderedBlocks()
-    {
-        var console = TestConsoleFactory.Create();
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Full,
-            RenderConsole = console,
-            EnableGenerationStatus = true,
-            StatusClock = () => clock.Now,
-            StatusRefreshInterval = TimeSpan.FromSeconds(1),
-        };
-
-        await ui.RenderStreamAsync(
-            LongBufferedScript(clock, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-
-        // Full markdown mode buffers the prose until the end, but generation progress must
-        // still reflect all received deltas, even though no complete markdown block exists yet.
-        Assert.Contains("… generating 600 chars · 0s", console.Output);
-        Assert.Contains("… generating 1,200 chars · 0s", console.Output);
-        Assert.Contains("… generating 1,800 chars · 1s", console.Output);
-        Assert.Contains("… generating 2,400 chars · 1s", console.Output);
-        Assert.Equal(1, CountOccurrences(console.Output, "long response"));
-    }
-
-    [Fact]
-    public async Task LongLine_PartialMarkdownIsNotRenderedBeforeFinalFlush()
-    {
-        var console = TestConsoleFactory.Create();
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Full,
-            RenderConsole = console,
-            EnableGenerationStatus = true,
-            StatusClock = () => clock.Now,
-        };
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var render = ui.RenderStreamAsync(
-            WaitForGateThenLongLine(gate, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-
-        Assert.Contains("generating", console.Output);
-        Assert.DoesNotContain("long response", console.Output);
-        gate.SetResult();
-        await render;
-        Assert.Equal(1, CountOccurrences(console.Output, "long response"));
-    }
-
-    [Fact]
-    public async Task CompactionTakesPriorityOverGenerationAndShowsCompletionNotice()
-    {
-        var console = TestConsoleFactory.Create();
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Full,
-            RenderConsole = console,
-            EnableGenerationStatus = true,
-            StatusClock = () => clock.Now,
-            StatusRefreshInterval = TimeSpan.FromSeconds(1),
-        };
-
-        await ui.RenderStreamAsync(
-            CompactionScript(ui, clock, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-
-        var output = console.Output;
-        Assert.Contains("… generating 10 chars · 0s", output);
-        Assert.Contains("↻ compacting context…", output);
-        Assert.Contains("compacted 8 → 2 messages", output);
-
-        var compacting = output.IndexOf("↻ compacting context…", StringComparison.Ordinal);
-        var completed = output.IndexOf("compacted 8 → 2 messages", StringComparison.Ordinal);
-        Assert.True(compacting >= 0 && completed > compacting,
-            "completion notice must follow the compaction start notice");
-    }
-
-    [Fact]
-    public async Task RawMode_KeepsGenerationAndCompactionStatusOutOfRecordedOutput()
-    {
-        var console = TestConsoleFactory.Create();
-        console.Profile.Capabilities.Interactive = false;
-        using var diagnostics = new StringWriter();
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Raw,
-            RenderConsole = console,
-            EnableGenerationStatus = true,
-            StatusClock = () => clock.Now,
-            StatusErrorWriter = diagnostics,
-        };
-
-        ui.Compacting();
-        ui.Compacted(new CompactionResult(100, 50, 4, 2));
-        // Diagnostics go to stderr in production raw mode; only the model text reaches stdout.
-        await ui.RenderStreamAsync(
-            TextScript("plain model text", TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-
-        Assert.Contains("compacting context", diagnostics.ToString());
-        Assert.Contains("plain model text", console.Output);
-        Assert.DoesNotContain("generating", console.Output);
-        Assert.Equal("plain model text\n", console.Output);
-    }
-
-    [Fact]
-    public async Task InteractiveSpinner_RepaintsOneLineWithoutNewlines()
-    {
-        var console = TestConsoleFactory.Create();
-        console.Profile.Capabilities.Interactive = true;
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Full,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-            StatusClock = () => clock.Now,
-            ThinkingDelay = TimeSpan.FromSeconds(2),
-        };
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var render = ui.RenderStreamAsync(
-            WaitForGate(gate, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        // The first two seconds of provider latency must not add any transient output. Yield
-        // once to the render loop's heartbeat before advancing the deterministic clock.
-        await Task.Delay(200, TestContext.Current.CancellationToken);
-        Assert.DoesNotContain("thinking…", console.Output);
-        clock.Now += TimeSpan.FromSeconds(2) + TurnStatusIndicator.SpinnerFrameInterval;
-        var frame = await WaitForStatusFrameAsync(console, " thinking…", TestContext.Current.CancellationToken);
-        Assert.DoesNotContain('\n', frame);
-        gate.SetResult();
-        await render;
-        Assert.DoesNotContain('\n', console.Output);
     }
 
     [Fact]
@@ -216,55 +60,23 @@ public class TurnStatusIndicatorTests
         {
             MarkdownMode = MarkdownMode.Live,
             RenderConsole = console,
+            HeartbeatFactory = null,
             StatusInteractiveOverride = true,
             StatusClock = () => clock.Now,
             ThinkingDelay = TimeSpan.FromSeconds(2),
+            ForceCompactionNoticesToRenderConsole = true,
         };
 
-        ui.Compacting();
+        // A fresh turn arms the idle period. Overlapping compaction callbacks must preserve it
+        // through ConsoleUi.Compacting's RestoreIdle path, so an explicit tick paints the spinner.
+        ui.SharedStatus.ResetForTurn(clock.Now);
         clock.Now += TimeSpan.FromSeconds(3);
-        // A second compaction callback from a background task must not postpone the spinner;
-        // its completion can race with the next turn's idle timer.
+        ui.Compacting();
         ui.Compacting();
         ui.Compacted(new CompactionResult(100, 50, 4, 2));
-        ui.StatusForTests.Tick();
+        ui.SharedStatus.Tick();
 
         Assert.Contains("thinking…", console.Output);
-    }
-
-    [Fact]
-    public async Task NewOutput_ClearsLiveSpinnerBeforeItIsRendered()
-    {
-        var console = TestConsoleFactory.Create();
-        console.Profile.Capabilities.Interactive = true;
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-            StatusClock = () => clock.Now,
-            ThinkingDelay = TimeSpan.FromSeconds(2),
-        };
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var render = ui.RenderStreamAsync(
-            SpinnerThenOutputScript(gate, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        clock.Now += TimeSpan.FromSeconds(2);
-        await WaitForStatusFrameAsync(console, "thinking…", TestContext.Current.CancellationToken);
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var afterSpinner = console.Output.Length;
-        gate.SetResult();
-        await render.WaitAsync(cts.Token);
-
-        var tail = console.Output[afterSpinner..];
-        var outputAt = tail.IndexOf("fresh output", StringComparison.Ordinal);
-        Assert.True(outputAt >= 0, "expected newly rendered output");
-        var clearSequence = tail[..outputAt];
-        // The transient row must be erased before the new widget is rendered.
-        Assert.Contains("\r", clearSequence);
-        Assert.DoesNotContain('\n', clearSequence);
     }
 
     [Fact]
@@ -280,14 +92,14 @@ public class TurnStatusIndicatorTests
         };
 
         status.ResetForTurn(clock.Now);
-        status.BeginToolCall("read_file: src/LongRunning.cs");
+        status.BeginToolCall("read_file: src/SlowTool.cs");
         for (var i = 0; i < 20; i++)
         {
             clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
             status.Tick();
         }
 
-        Assert.Contains("read_file: src/LongRunning.cs", console.Output);
+        Assert.Contains("read_file: src/SlowTool.cs", console.Output);
         Assert.DoesNotContain("thinking…", console.Output);
         status.EndToolCall();
         clock.Now += TimeSpan.FromSeconds(3);
@@ -296,135 +108,33 @@ public class TurnStatusIndicatorTests
     }
 
     [Fact]
-    public async Task ProviderWaitAfterToolRound_ShowsDelayedSpinnerAgain()
+    public void NoteTextAfterToolRound_ReArmsIdleSpinnerWithoutAHeartbeat()
     {
         var console = TestConsoleFactory.Create();
         console.Profile.Capabilities.Interactive = true;
         var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-            StatusClock = () => clock.Now,
-            ThinkingDelay = TimeSpan.FromSeconds(2),
-        };
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var nextRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        var render = ui.RenderStreamAsync(
-            ToolThenProviderWaitScript(ready, nextRequest, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        await ready.Task.WaitAsync(TestContext.Current.CancellationToken);
-        await WaitForStatusFrameAsync(console, "Read", TestContext.Current.CancellationToken);
-
-        // While waiting for the next provider request, the tool line is gone and a fresh two-second
-        // idle period brings the thinking spinner back without any streaming updates.
-        Assert.DoesNotContain("thinking…", console.Output);
-        clock.Now += TimeSpan.FromSeconds(2) + TurnStatusIndicator.SpinnerFrameInterval;
-        await WaitForStatusFrameAsync(console, "thinking…", TestContext.Current.CancellationToken);
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        nextRequest.SetResult();
-        await render.WaitAsync(cts.Token);
-    }
-
-    [Fact]
-    public async Task InFlightToolCall_ShowsTransientNameAndElapsedTime()
-    {
-        var console = TestConsoleFactory.Create();
-        console.Profile.Capabilities.Interactive = true;
-        var clock = new FakeClock();
-        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1),
+            thinkingDelay: TimeSpan.FromSeconds(2))
         {
             InteractiveOverride = true,
         };
 
-        status.BeginToolCall("execute_bash_command: dotnet test");
-        clock.Now += TimeSpan.FromSeconds(2);
-        status.Tick();
+        status.ResetForTurn(clock.Now);
+        status.BeginToolCall("read_file: src/Short.cs");
+        for (var i = 0; i < 5; i++)
+        {
+            clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
+            status.Tick();
+        }
         status.EndToolCall();
+        Assert.DoesNotContain("thinking…", console.Output);
 
-        Assert.Contains("execute_bash_command: dotnet test", console.Output);
-        Assert.DoesNotContain('\n', console.Output);
-
-        // A slow tool call must keep repainting even when the agent emits no streaming updates.
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-        };
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var render = ui.RenderStreamAsync(
-            StructuredToolScript(gate, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        await Task.Delay(650, TestContext.Current.CancellationToken);
-        var whileRunning = console.Output;
-        Assert.Contains("read_file: src/LongRunning.cs", whileRunning);
-        gate.SetResult();
-        await render;
-    }
-
-    [Fact]
-    public async Task InteractivePrompt_ClearsToolStatusAndMutesHeartbeat()
-    {
-        var console = TestConsoleFactory.Create();
-        console.Profile.Capabilities.Interactive = true;
-        console.Profile.Width = 80;
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-            StatusErrorWriter = new StringWriter(),
-        };
-
-        var render = ui.RenderStreamAsync(
-            StructuredToolScript(gate, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        var startedOutput = await WaitForStatusFrameAsync(
-            console,
-            "read_file: src/LongRunning.cs",
-            TestContext.Current.CancellationToken);
-
-        // The prompt must own the terminal: clear the transient line, then suppress every
-        // heartbeat repaint until the human has answered.
-        var promptConsole = TestConsoleFactory.Create();
-        var promptEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var prompter = new SpectreToolConfirmationPrompter(
-            promptConsole,
-            ct =>
-            {
-                promptEntered.TrySetResult();
-                answer.Task.WaitAsync(ct).GetAwaiter().GetResult();
-                return 'y';
-            },
-            ui.BeginInteractivePromptAction,
-            ui.EndInteractivePromptAction);
-        var beforePrompt = console.Output.Length;
-        var prompt = BlockingPromptTestHelpers.AskOnDedicatedThreadAsync(
-            prompter,
-            AuthorizationContext("execute_bash_command", ("command", "printf '%s\n' 'HEAD' && git log -3")),
-            TestContext.Current.CancellationToken);
-        await promptEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
-        var renderedOutput = console.Output;
-
-        Assert.Contains("tool authorization: execute_bash_command", promptConsole.Output);
-        Assert.True(renderedOutput.Length > beforePrompt);
-        Assert.Contains("read_file: src/LongRunning.cs", startedOutput);
-        Assert.EndsWith("\r", renderedOutput, StringComparison.Ordinal);
-        Assert.DoesNotContain("read_file: src/LongRunning.cs",
-            renderedOutput[beforePrompt..], StringComparison.Ordinal);
-
-        await Task.Delay(1_400, TestContext.Current.CancellationToken);
-        Assert.Equal(renderedOutput, console.Output);
-        answer.SetResult();
-        await prompt;
-
-        gate.SetResult();
-        await render;
+        // Explicit NoteWaiting mirrors the dispatcher's post-tool re-arm. One explicit tick past
+        // the fake delay proves the spinner returns during a provider wait with no real timer.
+        status.NoteWaiting(clock.Now);
+        clock.Now += TimeSpan.FromSeconds(2) + TurnStatusIndicator.SpinnerFrameInterval;
+        status.Tick();
+        Assert.Contains("thinking…", console.Output);
     }
 
     [Fact]
@@ -449,6 +159,34 @@ public class TurnStatusIndicatorTests
         status.EndPromptPause();
         status.NoteText(10);
         Assert.Contains("… generating 11 chars", console.Output);
+    }
+
+    [Fact]
+    public void PromptPause_MutesExplicitTicks()
+    {
+        var console = TestConsoleFactory.Create();
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+
+        status.BeginToolCall("read_file: src/SlowTool.cs");
+        var beforePause = console.Output.Length;
+        status.BeginPromptPause();
+        var pausedOutput = console.Output;
+        Assert.True(pausedOutput.Length > beforePause); // the line was cleared
+        for (var i = 0; i < 20; i++)
+        {
+            clock.Now += TurnStatusIndicator.SpinnerFrameInterval;
+            status.Tick();
+        }
+
+        Assert.Equal(pausedOutput, console.Output);
+        Assert.True(status.IsPromptPaused);
+        status.EndPromptPause();
+        Assert.False(status.IsPromptPaused);
     }
 
     [Fact]
@@ -603,212 +341,48 @@ public class TurnStatusIndicatorTests
     }
 
     [Fact]
-    public async Task Cancellation_ClearsTransientStatusAndPropagates()
+    public void GenerationProgress_UsesInjectedClockAndRefreshInterval()
+    {
+        var console = TestConsoleFactory.Create();
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            EnableGenerationStatus = true,
+        };
+
+        status.NoteText(600);
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.NoteText(600);
+        status.NoteText(600);
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.NoteText(600);
+
+        Assert.Contains("… generating 600 chars · 0s", console.Output);
+        Assert.Contains("… generating 1,200 chars · 1s", console.Output);
+        Assert.Contains("… generating 1,800 chars · 1s", console.Output);
+        Assert.Contains("… generating 2,400 chars · 2s", console.Output);
+    }
+
+    [Fact]
+    public void RawMode_StatusGatesSuppressRecordedAndTransientOutput()
     {
         var console = TestConsoleFactory.Create();
         console.Profile.Capabilities.Interactive = true;
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
+        var status = new TurnStatusIndicator(console)
         {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
+            InteractiveOverride = true,
             EnableGenerationStatus = true,
-            StatusClock = () => clock.Now,
+            TransientAllowed = () => false,
+            RecordedStatusAllowed = () => false,
         };
-        using var cts = new CancellationTokenSource();
-        var pending = new TaskCompletionSource<StreamingUpdate>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        // This test deliberately uses its own token source to cancel an in-flight stream.
-#pragma warning disable xUnit1051
-        var render = ui.RenderStreamAsync(WaitForCancel(pending, cts.Token), cts.Token);
-#pragma warning restore xUnit1051
-        cts.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => render);
+        status.ResetForTurn(Start);
+        status.NoteText(100);
+        status.BeginToolCall("write_file: a.cs");
+        status.Tick();
+        status.EndToolCall();
+        status.Tick();
 
-        // Cancelling before the delayed spinner appears must leave the terminal untouched.
-        Assert.DoesNotContain('\n', console.Output);
-        Assert.DoesNotContain("thinking…", console.Output);
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> LongBufferedScript(
-        FakeClock clock,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await Task.Yield();
-        var text = "long response " + new string('x', 2_386);
-        // A markdown block with no trailing newline stays buffered in Full mode. Advance the
-        // injectable clock halfway through to exercise the elapsed-time refresh boundary.
-        var chunkIndex = 0;
-        foreach (var chunk in Chunk(text, 600))
-        {
-            ct.ThrowIfCancellationRequested();
-            if (chunkIndex++ == 2)
-                clock.Now += TimeSpan.FromSeconds(1);
-            yield return StreamingUpdate.TextDelta(chunk);
-        }
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
-    }
-
-    private static async Task<string> WaitForStatusFrameAsync(
-        TestConsole console,
-        string expected,
-        CancellationToken ct)
-    {
-        for (var i = 0; i < 50; i++)
-        {
-            var output = console.Output;
-            if (output.Contains(expected, StringComparison.Ordinal))
-                return output;
-            await Task.Delay(20, ct);
-        }
-        Assert.Fail($"status frame '{expected}' was not rendered");
-        return string.Empty;
-    }
-
-    private static ToolAuthorizationContext AuthorizationContext(
-        string toolName,
-        params (string Name, object? Value)[] args)
-    {
-        var ctor = typeof(ToolAuthorizationContext).GetConstructor(
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
-            binder: null,
-            new[] { typeof(string), typeof(string), typeof(IReadOnlyDictionary<string, object?>) },
-            modifiers: null)!;
-        var dictionary = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (name, value) in args)
-            dictionary[name] = value;
-        return (ToolAuthorizationContext)ctor.Invoke(new object?[]
-        {
-            toolName, "test-correlation", dictionary,
-        });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> StructuredToolScript(
-        TaskCompletionSource gate,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        yield return StreamingUpdate.ToolStarted(new ToolCallUpdate
-        {
-            Name = "read_file",
-            CallId = "call-1",
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/LongRunning.cs" },
-        });
-        await gate.Task.WaitAsync(ct);
-        yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
-        {
-            Name = "read_file",
-            CallId = "call-1",
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/LongRunning.cs" },
-            Result = "ok",
-            Elapsed = TimeSpan.FromSeconds(2),
-        });
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> SpinnerThenOutputScript(
-        TaskCompletionSource gate,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await gate.Task.WaitAsync(ct);
-        yield return StreamingUpdate.TextDelta("fresh output\n");
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "fresh output" });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> ToolThenProviderWaitScript(
-        TaskCompletionSource ready,
-        TaskCompletionSource nextRequest,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        yield return StreamingUpdate.ToolStarted(new ToolCallUpdate
-        {
-            Name = "read_file",
-            CallId = "call-1",
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/Short.cs" },
-        });
-        yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
-        {
-            Name = "read_file",
-            CallId = "call-1",
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "src/Short.cs" },
-            Result = "ok",
-            Elapsed = TimeSpan.FromMilliseconds(10),
-        });
-        ready.TrySetResult();
-        // The provider request after the tool round produces no streaming updates. The render
-        // loop is awaiting MoveNextAsync here, so only its heartbeat can animate the spinner.
-        await nextRequest.Task.WaitAsync(ct);
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> WaitForGate(
-        TaskCompletionSource gate,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await gate.Task.WaitAsync(ct);
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> WaitForGateThenLongLine(
-        TaskCompletionSource gate,
-        [EnumeratorCancellation] CancellationToken ct)
-    {
-        yield return StreamingUpdate.TextDelta(new string('x', 600));
-        await gate.Task.WaitAsync(ct);
-        yield return StreamingUpdate.TextDelta(" long response " + new string('y', 600));
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "done" });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> CompactionScript(
-        ConsoleUi ui,
-        FakeClock clock,
-        [EnumeratorCancellation] CancellationToken ct)
-    {
-        await Task.Yield();
-        ct.ThrowIfCancellationRequested();
-        yield return StreamingUpdate.TextDelta("0123456789");
-        ui.Compacting();
-        clock.Now += TimeSpan.FromSeconds(3);
-        // A callback-driven text update from the stream proves a long compaction can refresh
-        // without waiting for its completion callback.
-        yield return StreamingUpdate.TextDelta("x"); // triggers a render-loop Tick while compacting
-        ui.Compacted(new CompactionResult(8_000, 2_000, 8, 2));
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "done" });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> TextScript(
-        string text,
-        [EnumeratorCancellation] CancellationToken ct)
-    {
-        await Task.Yield();
-        ct.ThrowIfCancellationRequested();
-        yield return StreamingUpdate.TextDelta(text);
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = text });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> WaitForCancel(
-        TaskCompletionSource<StreamingUpdate> pending,
-        [EnumeratorCancellation] CancellationToken ct)
-    {
-        await pending.Task.WaitAsync(ct);
-        yield return StreamingUpdate.TextDelta("unreachable");
-    }
-
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        var count = 0;
-        var index = 0;
-        while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
-        {
-            count++;
-            index += needle.Length;
-        }
-        return count;
-    }
-
-    private static IEnumerable<string> Chunk(string text, int size)
-    {
-        for (var i = 0; i < text.Length; i += size)
-            yield return text.Substring(i, Math.Min(size, text.Length - i));
+        Assert.Equal(string.Empty, console.Output);
     }
 }

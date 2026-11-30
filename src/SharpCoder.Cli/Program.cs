@@ -53,6 +53,8 @@ internal static class Program
             VerboseToolResults = options.VerboseToolResults,
             DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
             EnableCursorVisibility = options.HideCursor,
+            // Only the outer composition owns real time: each turn gets a PeriodicTimer port.
+            HeartbeatFactory = new PeriodicTimerHeartbeatFactory(TurnStatusIndicator.SpinnerFrameInterval),
         };
         AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);

@@ -228,8 +228,8 @@ public class AgentFactoryWebToolsTests
 
     private sealed class DenyingPrompter : IToolConfirmationPrompter
     {
-        public ToolConfirmationAnswer Ask(ToolAuthorizationContext context, CancellationToken ct) =>
-            ToolConfirmationAnswer.No;
+        public Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct) =>
+            Task.FromResult(ToolConfirmationAnswer.No);
     }
 
     private sealed class CapturingClient : IChatClient

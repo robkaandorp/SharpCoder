@@ -1,3 +1,7 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using SharpCoder;
 using Spectre.Console;
 
@@ -20,9 +24,19 @@ internal enum ToolConfirmationAnswer
 }
 
 /// <summary>Abstraction over the interactive prompt so authorization policy is unit-testable.</summary>
+/// <remarks>
+/// The library calls <c>AgentOptions.AuthorizeTool</c> asynchronously. Keeping this port async
+/// all the way through means a pending human answer occupies no thread: a fake prompt can simply
+/// await a <see cref="TaskCompletionSource"/> and production can await the real key read.
+/// </remarks>
 internal interface IToolConfirmationPrompter
 {
-    ToolConfirmationAnswer Ask(ToolAuthorizationContext context, CancellationToken ct);
+    /// <summary>
+    /// Asks one question. Implementations may complete immediately or await a human's answer;
+    /// they must never synchronously block a thread.
+    /// </summary>
+    Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct);
+
 }
 
 /// <summary>
@@ -33,8 +47,9 @@ internal interface IToolConfirmationPrompter
 /// a model-visible refusal without the tool running.
 /// </summary>
 /// <remarks>
-/// The callback can be invoked concurrently (parent agent plus sub-agent tools), so all shared
-/// state is protected by a lock and console output is serialized.
+/// The callback can be invoked concurrently (parent agent plus sub-agent tools), so a
+/// <see cref="SemaphoreSlim"/> serializes each prompt together with the state transition it
+/// causes. No monitor lock is ever held across an await.
 /// </remarks>
 internal sealed class ToolAuthorizationPolicy
 {
@@ -53,12 +68,12 @@ internal sealed class ToolAuthorizationPolicy
 
     private readonly IToolConfirmationPrompter _prompter;
     private readonly ToolConfirmationMode _mode;
-    private readonly object _gate = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _allowAll;
     private bool _denyAll;
 
     /// <summary>Creates a policy.</summary>
-    /// <param name="prompter">The prompt UI (injectable for tests).</param>
+    /// <param name="prompter">The injected prompt UI.</param>
     /// <param name="mode">Confirmation mode.</param>
     public ToolAuthorizationPolicy(IToolConfirmationPrompter prompter, ToolConfirmationMode mode)
     {
@@ -68,16 +83,19 @@ internal sealed class ToolAuthorizationPolicy
 
     /// <summary>The delegate to assign to <c>AgentOptions.AuthorizeTool</c>.</summary>
     public Task<ToolAuthorizationDecision> AuthorizeAsync(ToolAuthorizationContext context, CancellationToken ct) =>
-        Task.FromResult(Authorize(context.ToolName, context, ct));
+        AuthorizeAsync(context.ToolName, context, ct);
 
     /// <summary>
-    /// Synchronous decision core. Split out so CLI tests can exercise the policy without needing to
+    /// Decision core. Split out so CLI tests can exercise the policy without needing to
     /// construct SharpCoder's internally-created <see cref="ToolAuthorizationContext"/>.
     /// </summary>
     /// <param name="toolName">Model-visible tool name.</param>
     /// <param name="promptContext">Context handed to the prompter, or null for non-interactive tests.</param>
     /// <param name="ct">Cancellation token.</param>
-    internal ToolAuthorizationDecision Authorize(string toolName, ToolAuthorizationContext? promptContext, CancellationToken ct)
+    internal async Task<ToolAuthorizationDecision> AuthorizeAsync(
+        string toolName,
+        ToolAuthorizationContext? promptContext,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -89,37 +107,52 @@ internal sealed class ToolAuthorizationPolicy
         if (_mode == ToolConfirmationMode.Never)
             return ToolAuthorizationDecision.Allow;
 
-        lock (_gate)
+        // Serialize both the prompt and the state transition: two concurrent "always" answers
+        // would otherwise each draw a prompt. Await the gate instead of blocking a worker.
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
+            ct.ThrowIfCancellationRequested();
             if (_allowAll)
                 return ToolAuthorizationDecision.Allow;
             if (_denyAll)
                 return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
 
-            // Serialize both the prompt and the state transition: two concurrent "always" answers
-            // would otherwise each draw a prompt.
             var answer = promptContext is null
                 ? ToolConfirmationAnswer.No // fail closed when there is nothing to show/ask
-                : _prompter.Ask(promptContext, ct);
+                : await _prompter.AskAsync(promptContext, ct).ConfigureAwait(false);
             return Apply(answer);
+        }
+        finally
+        {
+            _gate.Release();
         }
     }
 
     /// <summary>
-    /// Test seam: resolves an answer directly, exercising the same locked state machine as
-    /// <see cref="Authorize"/> without requiring a <see cref="ToolAuthorizationContext"/> (whose
-    /// constructor is internal to the SharpCoder assembly).
+    /// Resolves an answer directly, exercising the same state machine as
+    /// <see cref="AuthorizeAsync(ToolAuthorizationContext, CancellationToken)"/> without requiring a
+    /// <see cref="ToolAuthorizationContext"/> (whose constructor is internal to SharpCoder).
+    /// It never waits on a prompt; the gate itself is awaited rather than blocking a thread.
     /// </summary>
-    internal ToolAuthorizationDecision AuthorizeWithAnswer(string toolName, ToolConfirmationAnswer answer, CancellationToken ct)
+    internal async Task<ToolAuthorizationDecision> AuthorizeWithAnswerAsync(
+        string toolName,
+        ToolConfirmationAnswer answer,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (!SensitiveTools.Contains(toolName)) return ToolAuthorizationDecision.Allow;
         if (_mode == ToolConfirmationMode.Never) return ToolAuthorizationDecision.Allow;
-        lock (_gate)
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
             if (_allowAll) return ToolAuthorizationDecision.Allow;
             if (_denyAll) return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
             return Apply(answer);
+        }
+        finally
+        {
+            _gate.Release();
         }
     }
 
@@ -148,19 +181,19 @@ internal sealed class ToolAuthorizationPolicy
 internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompter
 {
     private readonly IAnsiConsole _console;
-    private readonly Func<CancellationToken, char?> _readKey;
+    private readonly Func<CancellationToken, ValueTask<char?>> _readKey;
     private readonly Action? _pauseStatus;
     private readonly Action? _resumeStatus;
 
     public SpectreToolConfirmationPrompter(IAnsiConsole console, Action? pauseStatus = null, Action? resumeStatus = null)
-        : this(console, ReadKey, pauseStatus, resumeStatus)
+        : this(console, ReadKeyAsync, pauseStatus, resumeStatus)
     {
     }
 
-    /// <summary>Test seam: allows injecting the key read so tests never block on stdin.</summary>
+    /// <summary>Composition seam: supplies an asynchronous key reader and status callbacks.</summary>
     internal SpectreToolConfirmationPrompter(
         IAnsiConsole console,
-        Func<CancellationToken, char?> readKey,
+        Func<CancellationToken, ValueTask<char?>> readKey,
         Action? pauseStatus = null,
         Action? resumeStatus = null)
     {
@@ -170,16 +203,17 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         _resumeStatus = resumeStatus;
     }
 
-    public ToolConfirmationAnswer Ask(ToolAuthorizationContext context, CancellationToken ct)
+    public async Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         // Clear the transient in-flight tool line before drawing the confirmation prompt.
-        // The streaming heartbeat stays paused until the prompt has been answered.
+        // The streaming heartbeat stays paused until the prompt has been answered. The pause is
+        // always released, including on cancellation or a failing key reader.
         try
         {
             _pauseStatus?.Invoke();
-            return AskCore(context, ct);
+            return await AskCoreAsync(context, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -187,7 +221,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         }
     }
 
-    private ToolConfirmationAnswer AskCore(ToolAuthorizationContext context, CancellationToken ct)
+    private async Task<ToolConfirmationAnswer> AskCoreAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
         _console.WriteLine();
         _console.Write(new Rule
@@ -201,7 +235,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
 
         // Read a single key so no Enter is needed. EOF / non-interactive input fails closed.
         _console.Markup("[bold]Allow?[/] [dim][[y]]es  [[n]]o  [[a]]lways  [[s]]top-all  (default: no)[/] ");
-        var key = _readKey(ct);
+        var key = await _readKey(ct).ConfigureAwait(false);
         var answer = key switch
         {
             'y' or 'Y' => ToolConfirmationAnswer.Yes,
@@ -237,19 +271,23 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         return lines;
     }
 
-    private static char? ReadKey(CancellationToken ct)
+    /// <summary>
+    /// Production adapter around the synchronous console key read. Only this composition-level
+    /// method ever touches <see cref="Console.ReadKey"/>; an injected reader may await instead.
+    /// </summary>
+    private static ValueTask<char?> ReadKeyAsync(CancellationToken ct)
     {
         try
         {
             if (Console.IsInputRedirected)
-                return null; // fail closed: no human to answer
+                return new ValueTask<char?>((char?)null); // fail closed: no human to answer
             ct.ThrowIfCancellationRequested();
             var key = Console.ReadKey(intercept: true);
-            return key.KeyChar;
+            return new ValueTask<char?>(key.KeyChar);
         }
         catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
         {
-            return null;
+            return new ValueTask<char?>((char?)null);
         }
     }
 }

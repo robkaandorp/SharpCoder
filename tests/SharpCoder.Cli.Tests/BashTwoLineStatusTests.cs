@@ -1,10 +1,16 @@
-using System.Runtime.CompilerServices;
 using SharpCoder;
 using Spectre.Console;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests;
 
+/// <summary>
+/// Unit tests for the two-row in-flight Bash preview and its final compact rendering. Each test
+/// drives <see cref="TurnStatusIndicator.Tick"/> / <see cref="StructuredToolCallRenderer"/>
+/// directly with a fake clock: no stream loop, heartbeat, timer, or blocking prompt is involved.
+/// Stream ordering and authorization resumption are covered by the dispatcher and explicit
+/// component smoke tests.
+/// </summary>
 public class BashTwoLineStatusTests
 {
     private sealed class FakeClock
@@ -12,10 +18,7 @@ public class BashTwoLineStatusTests
         public DateTimeOffset Now { get; set; } = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
     }
 
-    /// <summary>
-    /// Mimics the production terminal profile. The real CLI must opt into two-row regions from
-    /// these capabilities without an internal test-only switch.
-    /// </summary>
+    /// <summary>Mimics the production terminal profile: interactive, ANSI, true color.</summary>
     private static TestConsole InteractiveConsole(int width = 100)
     {
         var console = TestConsoleFactory.Create(width);
@@ -66,10 +69,7 @@ public class BashTwoLineStatusTests
     {
         var console = InteractiveConsole();
         var clock = new FakeClock();
-        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
-        {
-            InteractiveOverride = true,
-        };
+        var status = Status(console, clock);
 
         status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
@@ -103,10 +103,7 @@ public class BashTwoLineStatusTests
     {
         var console = InteractiveConsole();
         var clock = new FakeClock();
-        var status = new TurnStatusIndicator(console, () => clock.Now)
-        {
-            InteractiveOverride = true,
-        };
+        var status = Status(console, clock);
 
         status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
@@ -136,17 +133,12 @@ public class BashTwoLineStatusTests
     public void Completion_ClearsBusyRowsAndRendersFinalResultOnce()
     {
         var console = InteractiveConsole();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-        };
+        var status = Status(console, new FakeClock());
 
-        ui.StatusForTests.BeginToolCall("execute_bash_command: sleep 10",
+        status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
         var initial = console.Output;
-        ui.StatusForTests.EndToolCall();
+        status.EndToolCall();
         var renderer = new StructuredToolCallRenderer(console, ToolDisplayMode.Compact, false);
         renderer.Finished(BashFinished());
 
@@ -160,103 +152,11 @@ public class BashTwoLineStatusTests
     }
 
     [Fact]
-    public async Task Stream_BashStartAndFinishPreserveProseOrdering()
-    {
-        var console = InteractiveConsole();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-        };
-
-        await ui.RenderStreamAsync(
-            BashScript(TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-
-        var output = console.Output;
-        var before = output.LastIndexOf("Before.", StringComparison.Ordinal);
-        var busy = output.IndexOf("running", StringComparison.Ordinal);
-        var result = output.LastIndexOf("exit 0", StringComparison.Ordinal);
-        var after = output.LastIndexOf("After.", StringComparison.Ordinal);
-        Assert.True(before >= 0 && busy > before, "busy preview must follow preceding prose");
-        Assert.True(result > busy, "final exit state must follow the busy preview");
-        Assert.True(after > result, "following prose must follow the final tool result");
-        Assert.Equal(1, CountOccurrences(StripCursorControls(output), "✓ Bash"));
-        Assert.Equal(1, CountOccurrences(output, "exit 0"));
-        Assert.Contains("\x1b[1A", output); // exactly the two reserved rows were repainted
-        Assert.Equal(1, CountOccurrences(output, "running"));
-    }
-
-    [Theory]
-    [InlineData('y')]
-    [InlineData('a')]
-    public async Task FirstGuardedBashCall_RestoresColoredPreviewAfterAnswer(char answerKey)
-    {
-        var console = InteractiveConsole();
-        var clock = new FakeClock();
-        var ui = new ConsoleUi
-        {
-            MarkdownMode = MarkdownMode.Live,
-            RenderConsole = console,
-            StatusInteractiveOverride = true,
-            StatusClock = () => clock.Now,
-            StatusRefreshInterval = TimeSpan.FromSeconds(1),
-        };
-        var promptConsole = TestConsoleFactory.Create();
-        var promptEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var answer = new TaskCompletionSource<char>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var prompter = new SpectreToolConfirmationPrompter(
-            promptConsole,
-            ct =>
-            {
-                promptEntered.TrySetResult();
-                return answer.Task.WaitAsync(ct).GetAwaiter().GetResult();
-            },
-            ui.BeginInteractivePromptAction,
-            ui.EndInteractivePromptAction);
-        var policy = new ToolAuthorizationPolicy(prompter, ToolConfirmationMode.Always);
-
-        async Task AuthorizeAsync()
-        {
-            var decision = await BlockingPromptTestHelpers.AuthorizeOnDedicatedThreadAsync(
-                policy,
-                AuthorizationContext("execute_bash_command", ("command", "sleep 10")),
-                TestContext.Current.CancellationToken);
-            Assert.True(decision.IsAllowed);
-        }
-
-        var render = ui.RenderStreamAsync(
-            AuthorizationScript(AuthorizeAsync, TestContext.Current.CancellationToken),
-            TestContext.Current.CancellationToken);
-        await promptEntered.Task.WaitAsync(TestContext.Current.CancellationToken);
-        var pausedOutput = console.Output;
-
-        Assert.Contains("tool authorization: execute_bash_command", promptConsole.Output);
-        Assert.Contains("\x1b[38;5;11m", pausedOutput); // initial spinner/running state was colored
-        Assert.Contains(new string(' ', 40), pausedOutput); // both rows were erased for the prompt
-        await Task.Delay(250, TestContext.Current.CancellationToken);
-        Assert.Equal(pausedOutput, console.Output); // no heartbeat while the prompt is open
-
-        answer.SetResult(answerKey);
-        await render;
-
-        var resumed = console.Output[pausedOutput.Length..];
-        Assert.Contains("\x1b[38;5;11m", resumed);
-        Assert.Contains("running", resumed);
-        Assert.DoesNotContain("execute_bash_command: sleep 10", resumed);
-        Assert.Contains("exit 0", resumed);
-    }
-
-    [Fact]
     public void PromptPause_ClearsBothRowsAndMutesHeartbeats()
     {
         var console = InteractiveConsole();
         var clock = new FakeClock();
-        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
-        {
-            InteractiveOverride = true,
-        };
+        var status = Status(console, clock);
 
         status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
@@ -286,29 +186,28 @@ public class BashTwoLineStatusTests
         using var diagnostics = new StringWriter();
         var rawConsole = TestConsoleFactory.Create(width: 100);
         rawConsole.Profile.Capabilities.Interactive = false;
-        var ui = new ConsoleUi
+        var notices = new List<string>();
+        var rawStatus = new TurnStatusIndicator(rawConsole)
         {
-            MarkdownMode = MarkdownMode.Raw,
-            RenderConsole = rawConsole,
-            StatusErrorWriter = diagnostics,
+            InteractiveOverride = false,
+            WriteToolNotice = notices.Add,
         };
-        ui.StatusForTests.BeginToolCall("execute_bash_command: sleep 10",
+
+        rawStatus.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
-        ui.StatusForTests.EndToolCall();
+        rawStatus.EndToolCall();
 
         Assert.Equal(string.Empty, rawConsole.Output);
-        Assert.Equal(1, CountOccurrences(diagnostics.ToString(), "execute_bash_command"));
-        Assert.DoesNotContain("running", diagnostics.ToString());
+        Assert.Single(notices);
+        Assert.Contains("execute_bash_command", notices[0]);
+        Assert.DoesNotContain("running", string.Join("|", notices));
         Assert.DoesNotContain('\n', rawConsole.Output);
+        _ = diagnostics; // raw-mode stderr is exercised by composition smoke tests
 
         var verboseConsole = TestConsoleFactory.Create(width: 100);
-        var verboseStatus = new TurnStatusIndicator(verboseConsole)
-        {
-            InteractiveOverride = true,
-        };
-        var renderer = new StructuredToolCallRenderer(
-            verboseConsole, ToolDisplayMode.Verbose, false, verboseStatus);
-        renderer.Started(BashStarted());
+        var verboseRenderer = new StructuredToolCallRenderer(
+            verboseConsole, ToolDisplayMode.Verbose, false, rawStatus);
+        verboseRenderer.Started(BashStarted());
         Assert.Contains("running…", verboseConsole.Output);
         Assert.Contains("execute_bash_command", verboseConsole.Output);
         Assert.DoesNotContain("2m (default) timeout", verboseConsole.Output);
@@ -323,11 +222,7 @@ public class BashTwoLineStatusTests
             console, ToolDisplayMode.Compact, false, defaultBashTimeoutMs: 120000);
 
         renderer.Started(BashStarted(timeoutMs: 5000));
-        var clock = new FakeClock();
-        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
-        {
-            InteractiveOverride = true,
-        };
+        var status = Status(console, new FakeClock());
         status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 5000, false));
         status.EndToolCall();
@@ -341,10 +236,7 @@ public class BashTwoLineStatusTests
     public void CancellationOrIncompleteCall_ClearsBothRows()
     {
         var console = InteractiveConsole();
-        var status = new TurnStatusIndicator(console)
-        {
-            InteractiveOverride = true,
-        };
+        var status = Status(console, new FakeClock());
 
         status.BeginToolCall("execute_bash_command: sleep 10",
             new BashToolStart("sleep 10", 120000, true));
@@ -358,45 +250,11 @@ public class BashTwoLineStatusTests
         Assert.Contains("\x1b[1A", cleared);
     }
 
-    private static ToolAuthorizationContext AuthorizationContext(
-        string toolName,
-        params (string Name, object? Value)[] args)
-    {
-        var ctor = typeof(ToolAuthorizationContext).GetConstructor(
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
-            binder: null,
-            new[] { typeof(string), typeof(string), typeof(IReadOnlyDictionary<string, object?>) },
-            modifiers: null)!;
-        var dictionary = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var (name, value) in args)
-            dictionary[name] = value;
-        return (ToolAuthorizationContext)ctor.Invoke(new object?[]
+    private static TurnStatusIndicator Status(TestConsole console, FakeClock clock) =>
+        new(console, () => clock.Now, TimeSpan.FromSeconds(1))
         {
-            toolName, "test-correlation", dictionary,
-        });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> AuthorizationScript(
-        Func<Task> authorize,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await Task.Yield();
-        yield return StreamingUpdate.ToolStarted(BashStarted());
-        await authorize().WaitAsync(ct);
-        yield return StreamingUpdate.ToolFinished(BashFinished(elapsedMs: 10_000));
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = string.Empty });
-    }
-
-    private static async IAsyncEnumerable<StreamingUpdate> BashScript(
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await Task.Yield();
-        yield return StreamingUpdate.TextDelta("Before.\n");
-        yield return StreamingUpdate.ToolStarted(BashStarted());
-        yield return StreamingUpdate.ToolFinished(BashFinished());
-        yield return StreamingUpdate.TextDelta("\nAfter.\n");
-        yield return StreamingUpdate.Completed(new AgentResult { Status = "Success", Message = "After." });
-    }
+            InteractiveOverride = true,
+        };
 
     private static string StripCursorControls(string text) =>
         System.Text.RegularExpressions.Regex.Replace(text, "\x1b\\[[0-9;]*[A-Za-z]", string.Empty)

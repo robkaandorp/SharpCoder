@@ -11,13 +11,14 @@ namespace SharpCoder.Cli;
 /// idle, or a two-row transient region for compact Bash tool calls, with raw cursor control.
 /// It clears that region before the next rendered widget. In redirected/non-interactive output
 /// it stays quiet except for bounded start/finish notices written through the host's notice
-/// callbacks, so piped stdout remains plain model text. Tests can opt into deterministic
-/// generation-status lines through <see cref="EnableGenerationStatus"/> and simulate a terminal
-/// through <see cref="InteractiveOverride"/>.
+/// callbacks, so piped stdout remains plain model text. Recording hosts can enable deterministic
+/// generation-status lines through <see cref="EnableGenerationStatus"/> and supply a terminal
+/// profile through <see cref="InteractiveOverride"/>.
 ///
 /// Callbacks may arrive from inside the streaming agent's async enumerator while the render
-/// loop is awaiting the next update. All mutable state is protected by a short lock; the helper
-/// is intended for one active turn at a time and never starts a background task of its own.
+/// loop is awaiting the next update. All mutable state is protected by a short lock; ticks are
+/// explicit calls (from the injected heartbeat port or the update dispatcher) — the indicator
+/// never starts a background task or timer of its own.
 /// </summary>
 internal sealed class TurnStatusIndicator
 {
@@ -78,12 +79,12 @@ internal sealed class TurnStatusIndicator
     }
 
     /// <summary>
-    /// Records generation status in non-interactive/recorded output. Production never enables
-    /// this: it exists so a deterministic test can observe the status without a timer.
+    /// Records generation status in non-interactive/recorded output. The production CLI never
+    /// enables it; a recording harness can observe status without any timer.
     /// </summary>
     public bool EnableGenerationStatus { get; init; }
 
-    /// <summary>Overrides terminal detection for deterministic tests.</summary>
+    /// <summary>Overrides terminal capability detection at the composition boundary.</summary>
     public bool? InteractiveOverride { get; init; }
 
     /// <summary>
@@ -286,7 +287,7 @@ internal sealed class TurnStatusIndicator
     }
 
     /// <summary>
-    /// Starts the deterministic generation status (a test seam in production CLI runs). Returns
+    /// Starts the recorded generation status (enabled only by a recording harness). Returns
     /// whether a status was started; the recorded channel uses a one-second refresh interval.
     /// </summary>
     public bool BeginGeneration()

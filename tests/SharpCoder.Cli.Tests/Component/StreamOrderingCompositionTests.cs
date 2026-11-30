@@ -3,32 +3,24 @@ using SharpCoder;
 using Spectre.Console;
 using Spectre.Console.Testing;
 
-namespace SharpCoder.Cli.Tests;
+namespace SharpCoder.Cli.Tests.Component;
 
-public class RenderStreamStructuredTests
+/// <summary>
+/// Composition smoke tests for the composed render loop's output ordering. A no-op heartbeat
+/// port keeps these deterministic: no timer or wall-clock wait is involved. The same ordering
+/// rules are also asserted synchronously in <c>StreamingUpdateDispatcherTests</c>.
+/// </summary>
+public class StreamOrderingCompositionTests
 {
     private static async IAsyncEnumerable<StreamingUpdate> Script(
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         await Task.Yield();
         yield return StreamingUpdate.TextDelta("Before.\n");
-        yield return StreamingUpdate.ToolStarted(new ToolCallUpdate
-        {
-            Name = "write_file",
-            CallId = "c1",
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "a.cs" },
-        });
+        yield return StreamingUpdate.ToolStarted(Structured("write_file"));
         // Legacy narration (what CodingAgent still emits for other hosts).
         yield return StreamingUpdate.TextDelta("\n\n`🔧 write_file(filePath=\"a.cs\")`\n");
-        yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
-        {
-            Name = "write_file",
-            CallId = "c1",
-            // CodingAgent includes the argument snapshot on both Started and Finished.
-            Arguments = new Dictionary<string, object?> { ["filePath"] = "a.cs" },
-            Result = "wrote 3 lines\nsecond line",
-            Elapsed = TimeSpan.FromMilliseconds(4),
-        });
+        yield return StreamingUpdate.ToolFinished(Structured("write_file"));
         yield return StreamingUpdate.TextDelta("> wrote 3 lines\n");
         yield return StreamingUpdate.RoundProgress(new RoundProgressUpdate
         {
@@ -41,11 +33,17 @@ public class RenderStreamStructuredTests
     [Fact]
     public async Task RawMode_ContainsOnlyModelText()
     {
-        var console = new TestConsole { EmitAnsiSequences = false };
-        console.Profile.Capabilities.Interactive = false;
-        var ui = new ConsoleUi { MarkdownMode = MarkdownMode.Raw, RenderConsole = console };
+        var console = CompositionConsole.Recording();
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Raw,
+            RenderConsole = console,
+            HeartbeatFactory = NoOpStatusHeartbeatFactory.Instance,
+            StatusErrorWriter = new StringWriter(),
+        };
 
-        var result = await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        var result = await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
 
         Assert.NotNull(result);
         Assert.Contains("Before.", console.Output);
@@ -58,25 +56,25 @@ public class RenderStreamStructuredTests
     [Fact]
     public async Task LiveMode_RendersStructuredLinesNotLegacyNarration()
     {
-        var console = TestConsoleFactory.Create(width: 160);
+        var console = CompositionConsole.Recording(width: 160);
         console.Profile.Capabilities.Interactive = true;
         var ui = new ConsoleUi
         {
             MarkdownMode = MarkdownMode.Live,
             ToolDisplay = ToolDisplayMode.Verbose,
             RenderConsole = console,
+            HeartbeatFactory = NoOpStatusHeartbeatFactory.Instance,
         };
 
-        var result = await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        var result = await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
 
         Assert.NotNull(result);
         Assert.Contains("write_file", console.Output);
-        // The verbose panel renders arguments as "key: value" (the old flat line used "key=value").
         Assert.Contains("filePath:", console.Output);
         Assert.Contains("a.cs", console.Output);
         Assert.Contains("wrote 3 lines", console.Output);
         Assert.Contains("round 1", console.Output);
-        // The legacy narration must not be rendered twice.
         Assert.DoesNotContain("`🔧", console.Output);
         Assert.DoesNotContain("> wrote", console.Output);
     }
@@ -84,45 +82,52 @@ public class RenderStreamStructuredTests
     [Fact]
     public async Task LiveMode_ProseBeforeToolCallIsRenderedBeforeTheToolLine()
     {
-        // Regression: the markdown writer buffers prose until a complete block, while the
-        // structured tool renderer writes immediately. Without an explicit flush the tool line
-        // appeared BEFORE the reasoning that preceded it.
-        var console = new TestConsole { EmitAnsiSequences = false };
+        var console = CompositionConsole.Recording();
         console.Profile.Capabilities.Interactive = true;
-        var ui = new ConsoleUi { MarkdownMode = MarkdownMode.Live, RenderConsole = console };
+        var ui = new ConsoleUi
+        {
+            MarkdownMode = MarkdownMode.Live,
+            RenderConsole = console,
+            HeartbeatFactory = NoOpStatusHeartbeatFactory.Instance,
+            StatusErrorWriter = new StringWriter(),
+        };
 
-        await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
 
         var output = console.Output;
         var before = output.IndexOf("Before.", StringComparison.Ordinal);
-        // Compact mode is the default: the tool line is now the friendly label + icon,
-        // not the raw `write_file(...)` narration (which is deliberately suppressed).
         var toolLine = output.IndexOf("🔧", StringComparison.Ordinal);
         var after = output.IndexOf("After.", StringComparison.Ordinal);
-
-        Assert.True(before >= 0, "preceding prose must be rendered");
-        Assert.True(toolLine >= 0, "tool line must be rendered");
-        Assert.True(after >= 0, "following prose must be rendered");
-        Assert.True(before < toolLine,
-            "reasoning before a tool call must appear before the tool line");
-        Assert.True(toolLine < after,
-            "reasoning after a tool call must appear after the tool line");
+        Assert.True(before >= 0 && toolLine > before && after > toolLine,
+            "reasoning → tool line → following prose must keep stream order");
     }
 
     [Fact]
     public async Task VerboseMode_ShowsSecondResultLine()
     {
-        var console = new TestConsole { EmitAnsiSequences = false };
+        var console = CompositionConsole.Recording();
         console.Profile.Capabilities.Interactive = true;
         var ui = new ConsoleUi
         {
             MarkdownMode = MarkdownMode.Live,
             VerboseToolResults = true,
             RenderConsole = console,
+            HeartbeatFactory = NoOpStatusHeartbeatFactory.Instance,
         };
 
-        await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        await ui.RenderStreamAsync(Script(TestContext.Current.CancellationToken),
+            TestContext.Current.CancellationToken);
 
         Assert.Contains("second line", console.Output);
     }
+
+    private static ToolCallUpdate Structured(string name) => new()
+    {
+        Name = name,
+        CallId = "c1",
+        Arguments = new Dictionary<string, object?> { ["filePath"] = "a.cs" },
+        Result = "wrote 3 lines\nsecond line",
+        Elapsed = TimeSpan.FromMilliseconds(4),
+    };
 }

@@ -84,10 +84,10 @@ public class AgentFactoryAuthorizationTests
     {
         public int AskCount { get; private set; }
 
-        public ToolConfirmationAnswer Ask(ToolAuthorizationContext context, CancellationToken ct)
+        public Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct)
         {
             AskCount++;
-            return ToolConfirmationAnswer.No;
+            return Task.FromResult(ToolConfirmationAnswer.No);
         }
     }
 

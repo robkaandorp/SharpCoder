@@ -1,7 +1,0 @@
-{
-  "$schema": "https://xunit.net/schema/current/xunit.testconfig.schema.json",
-  "xUnit": {
-    "longRunningTestSeconds": 30,
-    "diagnosticMessages": true
-  }
-}
