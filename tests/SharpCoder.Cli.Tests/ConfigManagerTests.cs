@@ -1,3 +1,4 @@
+using Spectre.Console;
 using Spectre.Console.Testing;
 using ReasoningEffortLevel = Microsoft.Extensions.AI.ReasoningEffort;
 
@@ -232,6 +233,21 @@ public class ConfigManagerTests
         Assert.True(Directory.Exists(missingDirectory));
         Assert.True(File.Exists(path));
         Assert.Equal(2, promptedDirectories.Count);
+    }
+
+    [Fact]
+    public void CreateFolderPrompt_RendersLiteralAnswerHintWithoutMarkupError()
+    {
+        var console = TestConsoleFactory.Create(width: 160);
+        var directory = Path.Combine(Path.GetTempPath(), "config [red]");
+
+        // Rendering is the assertion: unescaped [y/N] makes Spectre.Console throw
+        // "Could not find color or style 'y/N'" before any output is recorded.
+        console.MarkupLine(ConfigManager.CreateFolderPrompt(directory));
+
+        Assert.Contains("Create it?", console.Output, StringComparison.Ordinal);
+        Assert.Contains("[y/N]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("config [red]", console.Output, StringComparison.Ordinal);
     }
 
     [Fact]

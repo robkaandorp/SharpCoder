@@ -203,11 +203,18 @@ internal sealed class ConfigManager
         if (Console.IsInputRedirected || Console.IsOutputRedirected)
             throw new InvalidOperationException(
                 $"Config folder '{directory}' does not exist; create it or rerun interactively.");
-        _ui.RenderConsole.MarkupLine(
-            $"[yellow]?[/] Config folder [dim]{Markup.Escape(directory)}[/] does not exist. Create it? [dim][y/N][/]");
+        _ui.RenderConsole.MarkupLine(CreateFolderPrompt(directory));
         var answer = Console.ReadLine();
         return string.Equals(answer?.Trim(), "y", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// Builds the folder-creation prompt. The literal <c>[y/N]</c> answer hint must be escaped,
+    /// otherwise Spectre.Console treats it as a color/style tag and rendering fails.
+    /// </summary>
+    internal static string CreateFolderPrompt(string directory) =>
+        $"[yellow]?[/] Config folder [dim]{Markup.Escape(directory)}[/] does not exist. " +
+        $"Create it? [dim]{Markup.Escape("[y/N]")}[/]";
 
     private static HashSet<string> ScanCommandLineKeys(string[] args)
     {
