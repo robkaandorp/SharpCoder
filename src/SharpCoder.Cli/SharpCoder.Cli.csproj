@@ -7,8 +7,20 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <IsPackable>false</IsPackable>
     <RootNamespace>SharpCoder.Cli</RootNamespace>
+
+    <!-- Published as a .NET tool: dotnet tool install -g SharpCoder.Cli → sharpcoder. -->
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sharpcoder</ToolCommandName>
+    <PackageId>SharpCoder.Cli</PackageId>
+    <Authors>Rob</Authors>
+    <Description>Interactive terminal coding agent built on SharpCoder, with streaming output, inline tool-call display, saved sessions and YAML/dotenv configuration.</Description>
+    <PackageTags>ai;agent;llm;cli;coding;dotnet-tool</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/robkaandorp/SharpCoder</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -20,6 +32,10 @@
     <PackageReference Include="Markdig" />
     <PackageReference Include="Spectre.Console" />
     <PackageReference Include="YamlDotNet" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>

@@ -3,8 +3,8 @@
 SharpCoder is an embeddable autonomous coding-agent library for .NET, built on
 `Microsoft.Extensions.AI`. It wraps any `IChatClient` (OpenAI, Ollama, Azure,
 Anthropic, …) in an agent loop with file/search/bash tools, multi-turn sessions,
-streaming, and automatic context compaction. It is shipped as the `SharpCoder`
-NuGet package.
+streaming, and automatic context compaction. It ships as the `SharpCoder` and
+`SharpCoder.Providers` NuGet libraries plus the `SharpCoder.Cli` .NET tool.
 
 ## Solution layout
 
@@ -12,9 +12,11 @@ NuGet package.
   `LangVersion latest`, nullable enabled, **`TreatWarningsAsErrors=true`**.
 - `src/SharpCoder.Providers/` — model-provider library (packable NuGet package).
   Target: `net11.0`.
-- `src/SharpCoder.Cli/` — console app (not packable). Target: `net11.0`.
-  Spectre.Console UI over `SharpCoder` + `SharpCoder.Providers`; included in
-  `SharpCoder.slnx` and built/tested by CI with the .NET 11 SDK.
+- `src/SharpCoder.Cli/` — console app packed as the `SharpCoder.Cli` **.NET tool**
+  (`PackAsTool`, `ToolCommandName=sharpcoder`; packed README in
+  `src/SharpCoder.Cli/README.md`). Target: `net11.0`. Spectre.Console UI over
+  `SharpCoder` + `SharpCoder.Providers`; included in `SharpCoder.slnx` and
+  built/tested/packed by CI with the .NET 11 SDK.
 - `tests/SharpCoder.Tests/` — xUnit v3 tests. Target: `net11.0`.
   `InternalsVisibleTo` is granted so tests can touch internals.
 - `tests/SharpCoder.Providers.Tests/` — xUnit v3 tests for the provider library.
@@ -53,8 +55,9 @@ test skill for verified filtering examples and counts.
 
 There is no separate lint step — `TreatWarningsAsErrors` is enabled across the
 solution's projects, so any new warning fails the build. CI
-(`.github/workflows/nuget-publish.yml`) runs restore → build → test on
-`ubuntu-latest` with the .NET 11 SDK.
+(`.github/workflows/nuget-publish.yml`) runs restore → build → test → CLI tool
+pack (validation) on `ubuntu-latest` with the .NET 11 SDK; the publish job adds
+a local-feed tool install smoke test before pushing to NuGet.
 
 ## Architecture (the big picture)
 
@@ -121,6 +124,14 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   itself are intentionally excluded from YAML — the current startup folder is
   always the workdir. Config values become CLI defaults, so explicit CLI flags
   (and a command-line `--env`) must continue to win.
+- **CLI is a .NET tool package:** `src/SharpCoder.Cli/SharpCoder.Cli.csproj` sets
+  `PackAsTool`, `ToolCommandName=sharpcoder` and `PackageId=SharpCoder.Cli`, and
+  packs its `README.md` as the NuGet readme. Keep the package ID distinct from
+  the `SharpCoder` library, and set tool metadata in the csproj — passing it with
+  `-p:PackageId=…` makes global properties propagate to the project references
+  and breaks restore. Tool packages bundle their project references, so the CLI
+  package has no dependency on the library packages. CI builds and packs with
+  the same `--version-suffix` so `sharpcoder --version` matches the package.
 - **CLI output/input:** all CLI output goes through `SpectreWidgets` as
   `IRenderable` widgets — including blank lines, plain stderr diagnostics, and
   raw terminal-control frames — and always uses the injected `IAnsiConsole`.
@@ -147,6 +158,9 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
 
 ## Release flow
 
-- Push to `develop` → CI publishes a `-beta.<run_number>` prerelease to NuGet.
-- Tag `vX.Y.Z` on `main`/`master` → CI publishes the clean `X.Y.Z` package.
+- Push to `develop` → CI publishes `-beta.<run_number>` prereleases of all three
+  packages (`SharpCoder`, `SharpCoder.Providers`, `SharpCoder.Cli` tool) to NuGet.
+- Tag `vX.Y.Z` on `main`/`master` → CI publishes the clean `X.Y.Z` packages.
+- Before pushing, the publish job installs the CLI tool package from its local
+  `./nupkg` feed into `./tools` and checks `sharpcoder --version`.
 - Never commit a populated `<VersionSuffix>`; let CI provide it.

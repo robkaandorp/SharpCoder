@@ -1,6 +1,7 @@
 # SharpCoder
 
 [![NuGet](https://img.shields.io/nuget/v/SharpCoder.svg)](https://www.nuget.org/packages/SharpCoder/)
+[![NuGet tool](https://img.shields.io/nuget/v/SharpCoder.Cli.svg)](https://www.nuget.org/packages/SharpCoder.Cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A standalone, embeddable autonomous coding agent for .NET — built on [Microsoft.Extensions.AI](https://devblogs.microsoft.com/dotnet/introducing-microsoft-extensions-ai-preview/).
@@ -492,7 +493,22 @@ The agent calls `list_skills` to discover what's available and `load_skill` to r
 
 ## Command-line interface
 
-The repository includes a small terminal front-end over the library, in `src/SharpCoder.Cli` (not shipped to NuGet). It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
+The repository includes a terminal front-end over the library, in `src/SharpCoder.Cli`. It is published to NuGet as the **`SharpCoder.Cli` .NET tool** (command `sharpcoder`), alongside the `SharpCoder` and `SharpCoder.Providers` libraries. It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
+
+#### Install the .NET tool
+
+A .NET 11 SDK is required to install and run .NET tools. Install it with `dotnet tool install`, **not** `dotnet add package` (that is for the `SharpCoder` library):
+
+```bash
+dotnet tool install --global SharpCoder.Cli
+sharpcoder --help                              # list all flags
+sharpcoder "fix the build"                     # one-shot task
+sharpcoder chat                                # interactive REPL (default)
+```
+
+Prerelease `develop` builds: `dotnet tool install -g SharpCoder.Cli --prerelease` (or pin `--version 0.25.0-beta.N`). Run once without installing on SDK 10+: `dnx SharpCoder.Cli -- --help`. To pin a version per repository, use `dotnet new tool-manifest` + `dotnet tool install SharpCoder.Cli` + `dotnet tool run sharpcoder`. Update or remove with `dotnet tool update -g SharpCoder.Cli` / `dotnet tool uninstall -g SharpCoder.Cli`. The tool package bundles the library and provider assemblies, so it has no NuGet dependency on the library packages. Full install notes and requirements are in [`src/SharpCoder.Cli/README.md`](src/SharpCoder.Cli/README.md), which is also the package readme on NuGet.
+
+#### Run from source
 
 ```bash
 dotnet run --project src/SharpCoder.Cli -- \
@@ -501,6 +517,8 @@ dotnet run --project src/SharpCoder.Cli -- \
 # interactive session (default)
 dotnet run --project src/SharpCoder.Cli
 ```
+
+Examples below use the source binary name `SharpCoder.Cli`; substitute `sharpcoder` when using the installed .NET tool.
 
 In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/config`, `/markdown`, `/verbose`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir.
 
@@ -677,7 +695,7 @@ Assistant output is rendered as markdown in the terminal. The CLI renders comple
 
 The CLI sets the context window used for compaction decisions to **1,000,000 tokens by default** (the library default is 100,000), and keeps up to **16,000 tokens** of recent conversation verbatim when compacting (`--retain-tokens`); older tool results are first replaced with one-line elision stubs, and only if that is not enough is the remainder summarized. Override it with `--context-tokens` — accepts a raw number or a `k`/`m` suffix (e.g. `--context-tokens 200000`, `--context-tokens 200k`, `--context-tokens 1m`). Compaction triggers at 80% of the configured window. Set this to your model's real window: set it too low and the agent compacts long before it needs to; set it too high and a smaller model fails with context-overflow errors (the agent then force-compacts and retries once, at the cost of the failed request and a more aggressive compaction than pre-emptive one).
 
-The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is included in `SharpCoder.slnx`, so CI builds and tests it with the .NET 11 SDK. Build the whole solution with `dotnet build SharpCoder.slnx`, or build the CLI directly with `dotnet build src/SharpCoder.Cli`.
+The source build produces a `SharpCoder.Cli` binary; the published .NET tool is invoked as `sharpcoder`. The CLI targets `net11.0` and is included in `SharpCoder.slnx`, so CI builds, tests and packs it with the .NET 11 SDK. `dotnet pack src/SharpCoder.Cli` produces the `SharpCoder.Cli` tool package; before publishing, CI installs that package from a local feed and runs `sharpcoder --version` as a smoke test. Build the whole solution with `dotnet build SharpCoder.slnx`, or build the CLI directly with `dotnet build src/SharpCoder.Cli`.
 
 ## Security
 

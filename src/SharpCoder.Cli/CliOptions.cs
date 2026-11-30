@@ -166,7 +166,8 @@ public sealed class CliOptions
         SharpCoder.Cli — an interactive coding assistant for your terminal
 
         USAGE
-            SharpCoder.Cli [command] [options] [task...]
+            sharpcoder [command] [options] [task...]      (installed .NET tool)
+            SharpCoder.Cli [command] [options] [task...]  (built from source)
 
         COMMANDS
             chat [task]   Start an interactive session (default). Optionally seeds the
