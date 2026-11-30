@@ -1,0 +1,123 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace SharpCoder.Cli;
+
+/// <summary>Serializer settings shared by the workspace registry, manifests and lock files.</summary>
+internal static class SessionJson
+{
+    public static JsonSerializerOptions Options { get; } = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+}
+
+/// <summary>Maps canonical workdirs to their latest managed session.</summary>
+internal sealed class WorkspaceRegistry
+{
+    public int SchemaVersion { get; set; } = 1;
+
+    public Dictionary<string, WorkspaceRegistryEntry> Entries { get; set; } =
+        new(WorkspacePaths.Comparer);
+}
+
+/// <summary>One workdir's current session pointer.</summary>
+internal sealed class WorkspaceRegistryEntry
+{
+    public string SessionName { get; set; } = string.Empty;
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+/// <summary>
+/// Metadata-only session descriptor. Transcript contents live in <c>latest.json</c> and the
+/// context snapshots; no environment values or secrets are stored here.
+/// </summary>
+internal sealed class SessionManifest
+{
+    public int SchemaVersion { get; set; } = 1;
+
+    public string Name { get; set; } = string.Empty;
+
+    public string DisplayName { get; set; } = string.Empty;
+
+    /// <summary>Immutable <see cref="SharpCoder.AgentSession.SessionId"/> value.</summary>
+    public string SessionId { get; set; } = string.Empty;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public string WorkDirectory { get; set; } = string.Empty;
+
+    public string WorkDirectoryKey { get; set; } = string.Empty;
+
+    public string? Model { get; set; }
+
+    public string CliVersion { get; set; } = string.Empty;
+
+    public string Latest { get; set; } = "latest.json";
+
+    /// <summary>Number to use for the next numbered context snapshot (initial snapshot is 0).</summary>
+    public int NextCheckpoint { get; set; } = 1;
+
+    public SessionLineage? Lineage { get; set; }
+
+    public SessionRetentionSnapshot Retention { get; set; } = new();
+}
+
+/// <summary>Fork lineage, written by later phases when a branch is created.</summary>
+internal sealed class SessionLineage
+{
+    public string? ForkedFromName { get; set; }
+
+    public string? ForkedFromSessionId { get; set; }
+
+    public DateTimeOffset? ForkedAt { get; set; }
+}
+
+/// <summary>Retention settings captured when the session was created.</summary>
+internal sealed class SessionRetentionSnapshot
+{
+    public int? RetentionDays { get; set; }
+
+    public int? MaxCheckpoints { get; set; }
+}
+
+/// <summary>Owner details for the best-effort single-writer lock.</summary>
+internal sealed class SessionLockInfo
+{
+    public int SchemaVersion { get; set; } = 1;
+
+    public int ProcessId { get; set; }
+
+    /// <summary>PID plus process-start timestamp; distinguishes a reused PID.</summary>
+    public string ProcessStartToken { get; set; } = string.Empty;
+
+    public DateTimeOffset ProcessStartedAt { get; set; }
+
+    public DateTimeOffset AcquiredAt { get; set; }
+
+    public string MachineName { get; set; } = string.Empty;
+}
+
+/// <summary>Read-only display details for the active managed session.</summary>
+public sealed record ManagedSessionInfo(
+    string? Name,
+    string? Directory,
+    string HomePath,
+    SharpCoderHomeSource HomeSource,
+    bool HistoryEnabled,
+    bool Restored,
+    string? Warning)
+{
+    /// <summary>Compact source label used by configuration tables.</summary>
+    public string HomeSourceLabel => HomeSource switch
+    {
+        SharpCoderHomeSource.CommandLine => "cli",
+        SharpCoderHomeSource.Environment => "env",
+        _ => "default",
+    };
+}

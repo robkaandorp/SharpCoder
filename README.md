@@ -493,7 +493,7 @@ The agent calls `list_skills` to discover what's available and `load_skill` to r
 
 ## Command-line interface
 
-The repository includes a terminal front-end over the library, in `src/SharpCoder.Cli`. It is published to NuGet as the **`SharpCoder.Cli` .NET tool** (command `sharpcoder`), alongside the `SharpCoder` and `SharpCoder.Providers` libraries. It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
+The repository includes a terminal front-end over the library, in `src/SharpCoder.Cli`. It is published to NuGet as the **`SharpCoder.Cli` .NET tool** (command `sharpcoder`), alongside the `SharpCoder` and `SharpCoder.Providers` libraries. It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, automatically resumes a managed session for the current workdir, and supports the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
 
 #### Install the .NET tool
 
@@ -520,7 +520,7 @@ dotnet run --project src/SharpCoder.Cli
 
 Examples below use the source binary name `SharpCoder.Cli`; substitute `sharpcoder` when using the installed .NET tool.
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/config`, `/markdown`, `/verbose`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir.
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/session`, `/config`, `/markdown`, `/verbose`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--home <dir>` for the managed-session/config home, `--no-session-history` for an in-memory run, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir. The latest managed session for that workdir resumes by default; see [managed sessions](#managed-sessions).
 
 #### Environment files
 
@@ -538,19 +538,19 @@ OLLAMA_URL=http://localhost:11434
 SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b "Review this repository"
 ```
 
-Every `KEY=value` pair in the file is applied to the process environment, so provider tokens, URLs, model defaults (`OLLAMA_MODEL`, `GITHUB_MODEL`, `COPILOT_MODEL`), `OLLAMA_WEB_URL`, `SHARPCODER_DIAGNOSTICS_DIR`, and other variables all work without being exported in the shell. Existing **non-blank** process environment variables take precedence; blank or missing values are filled from the file. The startup table reports the resolved file path and applied/skipped counts, but never displays values.
+Every `KEY=value` pair in the file is applied to the process environment, so provider tokens, URLs, model defaults (`OLLAMA_MODEL`, `GITHUB_MODEL`, `COPILOT_MODEL`), `OLLAMA_WEB_URL`, `SHARPCODER_HOME`, `SHARPCODER_NO_SESSION_HISTORY`, `SHARPCODER_DIAGNOSTICS_DIR`, and other variables all work without being exported in the shell. Existing **non-blank** process environment variables take precedence; blank or missing values are filled from the file. A command-line `--env` is applied before home/default-config resolution, so it can set `SHARPCODER_HOME`; `--home` still wins over that variable. The startup table reports the resolved file path and applied/skipped counts, but never displays values.
 
 Blank lines and whole-line `#`/`;` comments are ignored. An optional `export ` prefix, single/double quotes, `=` inside values, and trailing ` # comment` / ` ; comment` are supported. Double-quoted values understand `\n`, `\r`, `\t`, `\\`, and `\"`. Shell-style `$VAR` expansion and multi-line values are deliberately not performed. Relative paths are resolved from the current directory; `~/…` is expanded to the user profile. Missing files, malformed lines, duplicate keys, and unsupported escapes fail startup with an actionable error that does not echo file values. Help and version requests skip loading entirely.
 
 #### YAML configuration files
 
-`~/.sharpcoder/config.yaml` is loaded automatically when it exists; a missing default file is not an error. Use `--config <file>` (or `--config=<file>`) to select another file. Bare filenames such as `work.yaml` resolve under `~/.sharpcoder`; paths containing a separator and `~/…` paths are resolved as written. An explicitly selected missing file fails startup, and help/version requests skip config loading. The startup table shows the active path and whether it was loaded.
+`<home>/config.yaml` is loaded automatically when it exists; a missing default file is not an error. The home resolves from `--home <dir>`, `SHARPCODER_HOME`, then `~/.sharpcoder`. Use `--config <file>` (or `--config=<file>`) to select another file. Bare filenames such as `work.yaml` resolve under the effective home; paths containing a separator and `~/…` paths are resolved as written. An explicitly selected missing file fails startup, and help/version requests skip config loading. The startup table shows the active path and whether it was loaded.
 
 YAML is parsed with `YamlDotNet`. Config values are translated into equivalent CLI arguments and placed before the real command line, so **explicit CLI flags win**. `--no-bash`, `--no-verbose`/`--compact`, `--writes`, `--web-tools`, `--env-context`, and `--hide-cursor` turn config-file settings back off. A command-line `--env` also wins over the config file's `env` entry.
 
-`/config` shows the active config file plus effective, non-secret values with their source (`repl`, `cli`, `config`, or `default`). `/config save [file]` writes only **non-default** effective settings, including live `/markdown` and `/verbose` changes, using the nested `model:` shape. If the target folder does not exist, the CLI asks with a single-key `y`/`N` prompt on the question line; `y` accepts, any other key or EOF keeps the default **no**, and no Enter is needed. Bare save filenames resolve under `~/.sharpcoder`, while explicit paths resolve as written. Saves are atomic.
+`/config` shows the active config file, the effective session home/source and history mode, plus effective, non-secret values with their source (`repl`, `cli`, `config`, or `default`). `/config save [file]` writes only **non-default** effective settings, including live `/markdown` and `/verbose` changes, using the nested `model:` shape; it never persists the home, a session name/path or a session-history setting. If the target folder does not exist, the CLI asks with a single-key `y`/`N` prompt on the question line; `y` accepts, any other key or EOF keeps the default **no**, and no Enter is needed. Bare save filenames resolve under the effective home, while explicit paths resolve as written. Saves are atomic.
 
-The current startup folder always remains the workdir and is deliberately **not** stored in the config. Tasks, session/save paths, credentials, and the config path itself are also excluded; put secrets in an env file instead. Unknown keys, duplicate keys, invalid values, and accidental `workdir`/session/secret entries are rejected, and values are validated through the same parser as CLI flags. `model.context-tokens` and `model.retain-tokens` accept plain numbers or the CLI's `k`/`m` suffixes.
+The current startup folder always remains the workdir and is deliberately **not** stored in the config. Tasks, session/save/home paths, session names, session-history settings, credentials, and the config path itself are also excluded; put secrets in an env file and choose the home with `--home` or `SHARPCODER_HOME` instead. Unknown keys, duplicate keys, invalid values, and accidental `workdir`/session/home/secret entries are rejected, and values are validated through the same parser as CLI flags. `model.context-tokens` and `model.retain-tokens` accept plain numbers or the CLI's `k`/`m` suffixes.
 
 | YAML key | CLI equivalent | Notes |
 | --- | --- | --- |
@@ -571,7 +571,7 @@ The current startup folder always remains the workdir and is deliberately **not*
 | `confirm-tools` | `--confirm-tools <mode>` | `auto`, `always`, or `never`. |
 | `show-cursor` | `--show-cursor` | Keeps the cursor visible. Override with `--hide-cursor`. |
 
-Example (`env: .env` resolves to `~/.sharpcoder/.env`; only non-default values are needed):
+Example (`env: .env` resolves to `<home>/.env`; only non-default values are needed):
 
 ```yaml
 env: .env
@@ -598,6 +598,31 @@ SharpCoder.Cli --config work.yaml chat
 
 When saving to another config directory, the `env` entry is rewritten as a path relative to that target directory.
 
+#### Managed sessions
+
+Sessions are managed automatically per workdir. On startup the CLI reads `<home>/workspaces.json`, maps the canonical current workdir to its latest session, and loads `<home>/sessions/<name>/latest.json` with `AgentSession.LoadAsync`. A first run creates a timestamped session folder (`yyyyMMdd-HHmmss`, with `-2`, `-3`, … suffixes for same-second collisions) and writes the registry entry. Different workdirs never share a latest session. The folder layout is:
+
+```text
+<home>/
+  config.yaml
+  workspaces.json
+  sessions/
+    20261130-150713/
+      session.json             # metadata only (name, immutable session id, workdir, timestamps)
+      latest.json             # current AgentSession JSON, directly loadable
+      context/000000-initial.json
+      checkpoints.jsonl       # index for future compaction/checkpoint events (initially empty)
+      events.jsonl            # future message-level log (initially empty)
+      artifacts/
+      .lock                   # PID/process-start owner while a CLI is active
+```
+
+`latest.json` is atomically replaced after every turn and at exit, including Ctrl+C and REPL EOF. Writes use a sibling temp file and `File.Move(overwrite: true)`, so an interrupted write leaves either the previous complete state or the new complete state. Missing, corrupt or mismatched registry/state is **preserved**: the CLI warns, starts a new session and points the workdir at it. A live `.lock` owner fails startup with an actionable message rather than racing writes. Home, session directories and transcripts get user-only Unix modes; Windows relies on the inherited user ACL.
+
+`--home <dir>` overrides `SHARPCODER_HOME`, which overrides the default `~/.sharpcoder`; a command-line `--env` file may supply the variable. `--no-session-history` or `SHARPCODER_NO_SESSION_HISTORY=1` skips every registry/session read and write (use `--session-history` to override the variable for one run). The startup table, `/config` and `/session` show the effective name, folder, home and source. The legacy `--session`, `--save` and `/save` forms are removed; passing them produces an actionable error. Explicit `--new`, `--fork`, `--open`, compaction-checkpoint writing and artifact tools are planned for later phases.
+
+Transcripts are stored **unencrypted** and can contain source snippets, secrets, tool output and retrieved web content. Protect the SharpCoder home, avoid committing it, and use `--no-session-history` for sensitive or ephemeral runs.
+
 #### Web search and fetch
 
 When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` regardless of the selected chat model provider. They call Ollama's cloud web API at `https://ollama.com/` with a request-scoped bearer credential; set `OLLAMA_WEB_URL` to an absolute HTTPS URL (optionally with a path prefix) to use another backend. The credential is re-read for every call and is never displayed or logged. Use `--no-web-tools` to remove both tools. Queries and URLs chosen by the model are sent to the external backend, and retrieved pages are untrusted data, so these calls are guarded by [tool confirmation](#tool-confirmation) and remote control characters are stripped before results reach the model or terminal. A malformed `OLLAMA_WEB_URL` fails at startup; the configuration table shows the effective backend authority.
@@ -607,16 +632,15 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | Command | Description |
 | --- | --- |
 | `/help` | Show the in-REPL command table |
-| `/save [path]` | Save the session (defaults to the `--save` path). Reports the path it wrote |
-| `/session` | Show session statistics: id, message/tool/token counts, context window and compaction point |
+| `/session` | Show the active managed session: name, id, folder, home, history mode and session statistics |
 | `/config` | Show the active config file, effective settings, and their source (`repl`, `cli`, `config`, `default`) |
 | `/config save [file]` | Save non-default settings to the active file or another YAML file |
 | `/markdown [mode]` | Show or set markdown rendering (`auto`, `live`, `full`, `raw`) |
 | `/verbose [on\|off]` | Show or set tool display: compact one-liners (default) or full panels |
 | `/clear` | Clear the screen (does not clear the conversation history) |
-| `/exit`, `/quit`, `/q` | Save (if `--save`) and exit |
+| `/exit`, `/quit`, `/q` | Finalize the managed session and exit |
 
-Per-turn autosaves from `--save` are silent; only an explicit `/save` prints a confirmation. Session files are written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
+Managed per-turn autosaves are silent and automatic; `/save` is removed. `latest.json` is written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
 
 ### Structured tool updates
 

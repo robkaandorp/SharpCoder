@@ -33,6 +33,12 @@ internal static class StartupErrorHints
         if (Contains(message, "Unknown LLM provider") || Contains(message, "LLM_PROVIDER"))
             return "Check --model and LLM_PROVIDER (environment or --env <file>); see --help for supported provider prefixes.";
 
+        if (Contains(message, "--session") || Contains(message, "--save"))
+            return "Managed sessions are automatic; see --help for --home, --no-session-history and /session.";
+
+        if (Contains(message, "SHARPCODER_HOME") || Contains(message, "--home"))
+            return "Check --home or SHARPCODER_HOME; the directory will hold config, sessions and workspaces.json.";
+
         if (Contains(message, "--config"))
             return "Check --config and the YAML file; see --help for the supported schema, or use /config save to write the current settings.";
 

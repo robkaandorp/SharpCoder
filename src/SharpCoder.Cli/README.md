@@ -1,6 +1,6 @@
 # SharpCoder.Cli
 
-`sharpcoder` is the terminal front-end for [SharpCoder](https://www.nuget.org/packages/SharpCoder/), an autonomous coding-agent loop built on `Microsoft.Extensions.AI`. It streams responses live, renders tool calls inline, reports per-turn and cumulative token/tool usage, supports saved sessions, and works with the providers shipped in [SharpCoder.Providers](https://www.nuget.org/packages/SharpCoder.Providers/) (GitHub Copilot, GitHub Models, Ollama).
+`sharpcoder` is the terminal front-end for [SharpCoder](https://www.nuget.org/packages/SharpCoder/), an autonomous coding-agent loop built on `Microsoft.Extensions.AI`. It streams responses live, renders tool calls inline, reports per-turn and cumulative token/tool usage, automatically resumes a managed session for the current workdir, and works with the providers shipped in [SharpCoder.Providers](https://www.nuget.org/packages/SharpCoder.Providers/) (GitHub Copilot, GitHub Models, Ollama).
 
 This is a **.NET tool** package. Install it with `dotnet tool install`, not `dotnet add package` — the latter is for the `SharpCoder` library.
 
@@ -50,7 +50,7 @@ dotnet tool uninstall --global SharpCoder.Cli
 # one-shot task (shorthand for `sharpcoder run "..."`)
 sharpcoder "fix the build"
 
-# interactive REPL (the default) — /help lists /save, /session, /config, /exit, ...
+# interactive REPL (the default) — /help lists /session, /config, /exit, ...
 sharpcoder chat
 
 # choose a provider-prefixed model, load a dotenv file and a YAML config
@@ -60,15 +60,19 @@ sharpcoder --model ollama-local/llama3 --env .env --config work.yaml "Review thi
 sharpcoder --read-only "review the changes"
 ```
 
-`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--shell`, `--confirm-tools`, `--verbose`, `--session`/`--save`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `~/.sharpcoder/config.yaml`; explicit command-line flags always win. The current startup folder is the working directory.
+`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--shell`, `--confirm-tools`, `--verbose`, `--home`, `--no-session-history`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `<home>/config.yaml`; explicit command-line flags always win. The current startup folder is the working directory. The legacy `--session`/`--save` flags and `/save` command are removed.
 
 When built from source the executable is named `SharpCoder.Cli`; the published tool's command is `sharpcoder`. Several CLI examples and the built-in help text use the source binary name — substitute `sharpcoder` after installing the tool.
+
+## Managed sessions
+
+The latest session for the current workdir resumes automatically. The default SharpCoder home is `~/.sharpcoder`; `--home <dir>` or `SHARPCODER_HOME` selects another home. `<home>/workspaces.json` maps canonical workdirs to `<home>/sessions/<name>/`. Each session folder contains `latest.json` (current `AgentSession` JSON), `session.json` (metadata), `context/000000-initial.json`, `checkpoints.jsonl`, `events.jsonl`, `artifacts/` and a `.lock` owner file. `latest.json` is atomically replaced after each turn and on exit, so an interrupted write cannot leave a truncated transcript. Missing or unreadable state is preserved and a new session is started. Use `/session` to see the active session, or `--no-session-history`/`SHARPCODER_NO_SESSION_HISTORY=1` for an in-memory run that reads and writes no session files. `--home` and `SHARPCODER_HOME` are CLI/environment settings, never YAML keys.
 
 Full documentation, YAML schema, tool-confirmation behaviour and security notes: <https://github.com/robkaandorp/SharpCoder#command-line-interface>.
 
 ## Security
 
-Bash is disabled by default (`--bash` opts in, with no sandboxing). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`. Only run the agent in workspaces you trust.
+Bash is disabled by default (`--bash` opts in, with no sandboxing). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`. Managed transcripts are stored unencrypted and can contain secrets, tool output and retrieved web content; protect the SharpCoder home (user-only Unix modes are applied) or use `--no-session-history`. Only run the agent in workspaces you trust.
 
 ## License
 

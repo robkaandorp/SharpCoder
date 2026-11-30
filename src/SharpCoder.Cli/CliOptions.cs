@@ -90,16 +90,26 @@ public sealed class CliOptions
     /// </summary>
     public int? RetainTokens { get; init; }
 
-    /// <summary>Path of a session JSON file to resume.</summary>
-    public string? SessionPath { get; init; }
+    /// <summary>
+    /// Resolved SharpCoder home directory. Precedence is <c>--home</c>, <c>SHARPCODER_HOME</c>,
+    /// then <c>~/.sharpcoder</c>. The home is never a YAML config-file key.
+    /// </summary>
+    public string HomePath { get; init; } = SharpCoderHome.DefaultPath;
 
-    /// <summary>Path to save the session JSON to (written after every turn and on exit).</summary>
-    public string? SavePath { get; init; }
+    /// <summary>Where <see cref="HomePath"/> came from.</summary>
+    public SharpCoderHomeSource HomeSource { get; init; } = SharpCoderHomeSource.Default;
+
+    /// <summary>
+    /// When true, no registry, session, checkpoint or event files are read or written. Set by
+    /// <c>--no-session-history</c> or <c>SHARPCODER_NO_SESSION_HISTORY=1</c>; <c>--session-history</c>
+    /// re-enables persistence for one run.
+    /// </summary>
+    public bool NoSessionHistory { get; init; }
 
     /// <summary>Resolved path of the dotenv file loaded before startup, or <c>null</c> when none was used.</summary>
     public string? EnvFilePath { get; init; }
 
-    /// <summary>Active YAML config file path. Defaults to <c>~/.sharpcoder/config.yaml</c>.</summary>
+    /// <summary>Active YAML config file path. Defaults to <c>&lt;home&gt;/config.yaml</c>.</summary>
     public string? ConfigPath { get; init; }
 
     /// <summary>True when the active YAML config file existed and was loaded successfully.</summary>
@@ -211,8 +221,10 @@ public sealed class CliOptions
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
                                       rendering an interactive turn.
-                --session <file>      Resume a saved session (JSON).
-                --save <file>         Save the session to a file after every turn and on exit.
+                --home <dir>          SharpCoder home for config, sessions and workspaces.json.
+                                      Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
+                --no-session-history  Run entirely in memory: read/write no managed session files.
+                --session-history     Re-enable history when SHARPCODER_NO_SESSION_HISTORY=1.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
                                       Also accepts --env=<file>. Existing non-blank process
                                       environment variables take precedence; values are never printed.
@@ -237,19 +249,34 @@ public sealed class CliOptions
             OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool
                                       backend; independent of OLLAMA_URL and the chat provider.
             OLLAMA_URL                Base URL for ollama-local (default: http://localhost:11434).
+            SHARPCODER_HOME           Home for config.yaml, sessions/ and workspaces.json.
+            SHARPCODER_NO_SESSION_HISTORY
+                                      Set to 1/true/yes/on for an in-memory session.
             --env entries             Any KEY=value pair is applied to the process environment,
-                                      including provider tokens, URLs, model defaults and
-                                      SHARPCODER_DIAGNOSTICS_DIR. No shell expansion is performed.
+                                      including provider tokens, URLs, model defaults,
+                                      SHARPCODER_HOME and SHARPCODER_DIAGNOSTICS_DIR. No shell
+                                      expansion is performed.
+
+        MANAGED SESSIONS
+            The latest session for the current workdir resumes automatically. <home>/sessions/
+            contains one folder per session with latest.json (current AgentSession JSON),
+            session.json (metadata), context/000000-initial.json, checkpoints.jsonl,
+            events.jsonl, artifacts/ and .lock. <home>/workspaces.json maps canonical workdirs
+            to their latest session. latest.json is atomically replaced after each turn and at
+            exit. Missing or unreadable state is preserved and a new session is created.
+            --home selects another home; --no-session-history skips every read/write. The legacy
+            --session and --save flags are removed. Transcripts may contain secrets and tool
+            output: protect the home directory (user-only Unix modes are applied, unencrypted).
 
         CONFIG FILE
-            ~/.sharpcoder/config.yaml is loaded automatically when present. Workdir, tasks,
-            session paths, secrets and the config path itself are not stored; the current folder
-            remains the workdir. Use /config in the REPL to show effective values with their
-            source (repl, cli, config or default), and /config save [file] to write only
+            <home>/config.yaml is loaded automatically when present. The current folder
+            remains the workdir; workdir, tasks, session/home paths, secrets and the config
+            path itself are not stored. Use /config in the REPL to show effective values with
+            their source (repl, cli, config or default), and /config save [file] to write only
             non-default settings. A missing folder gets a single-key y/N prompt on the same
             line (default: no; no Enter needed).
 
-            Bare --config and /config save filenames resolve under ~/.sharpcoder; paths with
+            Bare --config and /config save filenames resolve under <home>; paths with
             separators and ~/... resolve as written. Explicit CLI flags override config values;
             the --no-* / --writes / --web-tools / --env-context / --hide-cursor options above
             turn config settings back off. Token counts accept plain numbers or k/m suffixes.
@@ -267,16 +294,18 @@ public sealed class CliOptions
                 shell: pwsh
 
             env paths are resolved relative to the config file's directory. --env overrides it.
-            Unknown/duplicate keys and accidental workdir/session/secret entries are rejected.
+            Unknown/duplicate keys and accidental workdir/session/home/secret entries are rejected.
 
         EXAMPLES
-            SharpCoder.Cli                              # interactive session
+            SharpCoder.Cli                              # interactive session (auto-resumes)
             SharpCoder.Cli "Summarize this repo"        # one-shot task (implies run)
             SharpCoder.Cli run "Fix the failing test"
             SharpCoder.Cli chat "Start by reading README.md"
             SharpCoder.Cli --model ollama-local/llama3 --bash
             SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b
             SharpCoder.Cli --config work.yaml chat
+            SharpCoder.Cli --home /tmp/sharpcoder-test chat
+            SharpCoder.Cli --no-session-history run "Temporary task"
         """;
 
     /// <summary>
@@ -310,8 +339,22 @@ public sealed class CliOptions
         string[] args,
         string? ollamaApiKey,
         EnvFileLoadResult? envFile,
-        ConfigLoadResult? config)
+        ConfigLoadResult? config) =>
+        Parse(args, ollamaApiKey, envFile, config, home: null, noSessionHistoryFromEnvironment: null);
+
+    /// <summary>
+    /// Production seam: also accepts the already-resolved home and the effective
+    /// <c>SHARPCODER_NO_SESSION_HISTORY</c> environment value, without mutating process state.
+    /// </summary>
+    internal static CliOptions? Parse(
+        string[] args,
+        string? ollamaApiKey,
+        EnvFileLoadResult? envFile,
+        ConfigLoadResult? config,
+        SharpCoderHome? home,
+        bool? noSessionHistoryFromEnvironment)
     {
+        var effectiveHome = home ?? SharpCoderHome.Resolve(args);
         var command = Command.Chat;
         var commandSeen = false;
         var model = (string?)null;
@@ -324,8 +367,9 @@ public sealed class CliOptions
         int? contextTokens = null;
         int? retainTokens = null;
         int? bashTimeoutMs = null;
-        string? sessionPath = null;
-        string? savePath = null;
+        string? homePath = null;
+        var noSessionHistory = noSessionHistoryFromEnvironment ??
+            SharpCoderHome.IsTruthy(Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable));
         string? envFilePath = null;
         string? configFilePath = null;
         var markdown = MarkdownMode.Auto;
@@ -433,12 +477,18 @@ public sealed class CliOptions
                 case "--hide-cursor":
                     hideCursor = true;
                     break;
+                case "--home":
+                    SetHomePath(ref homePath, RequireValue(args, ref i, arg), arg);
+                    break;
+                case "--no-session-history":
+                    noSessionHistory = true;
+                    break;
+                case "--session-history":
+                    noSessionHistory = false;
+                    break;
                 case "--session":
-                    sessionPath = RequireValue(args, ref i, arg);
-                    break;
                 case "--save":
-                    savePath = RequireValue(args, ref i, arg);
-                    break;
+                    throw LegacySessionOptionError(arg);
                 case "-e":
                 case "--env":
                     SetEnvFilePath(ref envFilePath, RequireValue(args, ref i, arg), arg);
@@ -460,6 +510,16 @@ public sealed class CliOptions
                     {
                         SetConfigFilePath(ref configFilePath, assignedConfigPath, arg);
                         break;
+                    }
+                    if (SharpCoderHome.TryGetAssignedPath(arg, out var assignedHomePath))
+                    {
+                        SetHomePath(ref homePath, assignedHomePath, arg);
+                        break;
+                    }
+                    if (arg.StartsWith("--session=", StringComparison.Ordinal) ||
+                        arg.StartsWith("--save=", StringComparison.Ordinal))
+                    {
+                        throw LegacySessionOptionError(arg);
                     }
                     if (arg.StartsWith('-') && arg.Length > 1)
                         throw new ArgumentException($"Unknown option: {arg}");
@@ -503,8 +563,9 @@ public sealed class CliOptions
             ContextTokens = contextTokens,
             RetainTokens = retainTokens,
             BashTimeoutMs = bashTimeoutMs,
-            SessionPath = sessionPath,
-            SavePath = savePath,
+            HomePath = effectiveHome.Path,
+            HomeSource = effectiveHome.Source,
+            NoSessionHistory = noSessionHistory,
             EnvFilePath = envFile?.Path ?? envFilePath,
             ConfigPath = config?.Path ?? configFilePath,
             ConfigFileLoaded = config?.File is not null,
@@ -527,6 +588,23 @@ public sealed class CliOptions
         if (current is not null)
             throw new ArgumentException("--config may be specified only once.");
         current = candidate;
+    }
+
+    private static void SetHomePath(ref string? current, string? candidate, string flag)
+    {
+        candidate = EnvFile.RequireNonEmptyPath(candidate, flag);
+        if (current is not null)
+            throw new ArgumentException("--home may be specified only once.");
+        current = candidate;
+    }
+
+    private static ArgumentException LegacySessionOptionError(string arg)
+    {
+        var flag = arg.StartsWith("--session", StringComparison.Ordinal) ? "--session" : "--save";
+        return new ArgumentException(
+            $"{flag} was removed: sessions are now managed automatically per workdir. " +
+            "Use --home <dir> to choose the SharpCoder home, /session to inspect the active " +
+            "session, or --no-session-history to run without session files. See --help.");
     }
 
     private static int ParseContextTokens(string value, string flagName)

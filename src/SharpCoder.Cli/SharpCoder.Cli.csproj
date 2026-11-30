@@ -15,7 +15,7 @@
     <ToolCommandName>sharpcoder</ToolCommandName>
     <PackageId>SharpCoder.Cli</PackageId>
     <Authors>Rob</Authors>
-    <Description>Interactive terminal coding agent built on SharpCoder, with streaming output, inline tool-call display, saved sessions and YAML/dotenv configuration.</Description>
+    <Description>Interactive terminal coding agent built on SharpCoder, with streaming output, inline tool-call display, automatic managed sessions and YAML/dotenv configuration.</Description>
     <PackageTags>ai;agent;llm;cli;coding;dotnet-tool</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/robkaandorp/SharpCoder</RepositoryUrl>

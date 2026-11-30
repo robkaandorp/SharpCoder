@@ -209,7 +209,6 @@ public sealed class ConsoleUi
         ReasoningEffort? reasoning,
         int? contextTokens,
         SharpCoder.ShellPreference shell,
-        string? savePath,
         string? resolvedShell = null,
         double? compactionThreshold = null,
         int? bashTimeoutMs = null,
@@ -219,7 +218,8 @@ public sealed class ConsoleUi
         int envFileAppliedVariables = 0,
         int envFileSkippedVariables = 0,
         string? configPath = null,
-        bool configFileLoaded = false)
+        bool configFileLoaded = false,
+        ManagedSessionInfo? managedSession = null)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -276,18 +276,41 @@ public sealed class ConsoleUi
         table.AddRow("Cursor", EnableCursorVisibility
             ? "[dim]hidden while rendering, shown for input[/]"
             : "[dim]always visible (--show-cursor)[/]");
-        if (savePath is not null)
-            table.AddRow("Session file", Markup.Escape(savePath));
+        if (managedSession is not null)
+        {
+            table.AddRow("Session home",
+                $"[dim]{Markup.Escape(managedSession.HomePath)}[/] [dim]({managedSession.HomeSourceLabel})[/]");
+            table.AddRow("Session history", managedSession.HistoryEnabled
+                ? managedSession.Restored ? "[green]restored[/]" : "[green]new[/]"
+                : "[dim]off (in memory)[/]");
+            if (managedSession.Name is not null)
+                table.AddRow("Session name", Markup.Escape(managedSession.Name));
+            if (managedSession.Directory is not null)
+                table.AddRow("Session folder", $"[dim]{Markup.Escape(managedSession.Directory)}[/]");
+            if (managedSession.Warning is not null)
+                table.AddRow("Session warning", $"[{Warn}]{Markup.Escape(managedSession.Warning)}[/]");
+        }
         SpectreWidgets.WriteWidget(RenderConsole, table);
     }
 
-    /// <summary>Notes that a session was restored from disk.</summary>
+    /// <summary>Notes that a raw session was restored from disk (legacy API).</summary>
     public void SessionRestored(AgentSession session)
     {
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[{Good}]✓[/] Restored session [dim]{Markup.Escape(session.SessionId)}[/] — " +
             $"{session.MessageHistory.Count} message(s), {session.TotalToolCalls} tool call(s), " +
             $"{session.InputTokensUsed + session.OutputTokensUsed:n0} tokens used so far.");
+    }
+
+    /// <summary>Reports the active managed session's name, identity and folder through widgets.</summary>
+    public void SessionActive(ManagedSessionInfo info, AgentSession session)
+    {
+        var verb = info.Restored ? "Restored" : "Started";
+        var name = info.Name is null ? "in-memory session" : Markup.Escape(info.Name);
+        var folder = info.Directory is null ? "no files" : Markup.Escape(info.Directory);
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{Good}]✓[/] {verb} session [dim]{name}[/] — " +
+            $"id [dim]{Markup.Escape(session.SessionId)}[/], folder [dim]{folder}[/]");
     }
 
     /// <summary>Dim note shown when context compaction starts.</summary>
@@ -483,23 +506,35 @@ public sealed class ConsoleUi
     {
         var table = new Table().Border(TableBorder.Rounded).AddColumn("[dim]Command[/]").AddColumn("[dim]Description[/]");
         table.AddRow("/help", "Show this help");
-        table.AddRow("/save [[path]]", "Save the session (defaults to --save path)");
-        table.AddRow("/session", "Show session statistics");
+        table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
         table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");
-        table.AddRow("/exit, /quit", "Save (if --save) and exit");
+        table.AddRow("/exit, /quit", "Save the managed session and exit");
         SpectreWidgets.WriteWidget(RenderConsole, table);
     }
 
-    /// <summary>Prints session statistics.</summary>
-    public void ShowSessionStats(AgentSession session, int? contextTokens = null, double? compactionThreshold = null)
+    /// <summary>Prints active managed-session details and session statistics.</summary>
+    public void ShowSessionStats(
+        AgentSession session,
+        int? contextTokens = null,
+        double? compactionThreshold = null,
+        ManagedSessionInfo? managedSession = null)
     {
         var threshold = compactionThreshold ?? DefaultCompactionThreshold;
         var effectiveContext = contextTokens ?? CliOptions.DefaultContextTokens;
         var table = new Table().Border(TableBorder.Rounded).AddColumn("[dim]Field[/]").AddColumn("[dim]Value[/]");
+        if (managedSession is not null)
+        {
+            table.AddRow("Session name", Markup.Escape(managedSession.Name ?? "(in memory)"));
+            table.AddRow("Session folder", Markup.Escape(managedSession.Directory ?? "(no files)"));
+            table.AddRow("Session home", $"[dim]{Markup.Escape(managedSession.HomePath)}[/] [dim]({managedSession.HomeSourceLabel})[/]");
+            table.AddRow("History", managedSession.HistoryEnabled ? "on" : "[dim]off[/]");
+            if (managedSession.Warning is not null)
+                table.AddRow("Warning", $"[{Warn}]{Markup.Escape(managedSession.Warning)}[/]");
+        }
         table.AddRow("Session id", Markup.Escape(session.SessionId));
         table.AddRow("Messages", session.MessageHistory.Count.ToString());
         table.AddRow("Tool calls", session.TotalToolCalls.ToString());

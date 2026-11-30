@@ -128,8 +128,9 @@ public class ConfigManagerTests
             HideCursor = false,
             WorkDirectory = dir.Path,
             Task = "one-shot task that must not be saved",
-            SessionPath = "session.json",
-            SavePath = "save.json",
+            HomePath = Path.Combine(dir.Path, "custom-home"),
+            HomeSource = SharpCoderHomeSource.CommandLine,
+            NoSessionHistory = true,
         };
         var manager = new ConfigManager(options, ui, config, []);
 
@@ -156,6 +157,9 @@ public class ConfigManagerTests
         Assert.DoesNotContain("workdir", yaml, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("session.json", yaml, StringComparison.Ordinal);
         Assert.DoesNotContain("save.json", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("custom-home", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("home", yaml, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("session-history", yaml, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("one-shot task", yaml, StringComparison.Ordinal);
         Assert.DoesNotContain("GH_TOKEN=", yaml, StringComparison.Ordinal);
 

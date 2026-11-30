@@ -10,8 +10,8 @@ internal sealed record ConfigLoadResult(string Path, string Directory, ConfigFil
 
 /// <summary>
 /// YAML representation of the CLI settings a user would otherwise repeat on the command line.
-/// Work directory, one-shot tasks, session paths, credentials, and the config path itself are
-/// intentionally not represented. Nullable fields are omitted when the file is written.
+/// Work directory, one-shot tasks, session/home paths, credentials, and the config path itself
+/// are intentionally not represented. Nullable fields are omitted when the file is written.
 /// </summary>
 internal sealed class ConfigFile
 {
@@ -52,11 +52,20 @@ internal sealed class ConfigFile
     public bool? ShowCursor { get; set; }
 
     /// <summary>Default config directory, expanded from the current user's home.</summary>
-    internal static string DefaultDirectory =>
-        Path.Combine(EnvFile.ResolvePath("~"), ".sharpcoder");
+    internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
+
+    /// <summary>Config directory for an already-resolved SharpCoder home.</summary>
+    internal static string DefaultDirectoryFor(string? homeDirectory) =>
+        string.IsNullOrWhiteSpace(homeDirectory)
+            ? DefaultDirectory
+            : Path.GetFullPath(EnvFile.ResolvePath(homeDirectory));
+
+    /// <summary>Default config file path, optionally beneath a custom SharpCoder home.</summary>
+    internal static string DefaultConfigPath(string? homeDirectory = null) =>
+        Path.Combine(DefaultDirectoryFor(homeDirectory), "config.yaml");
 
     /// <summary>Default config file path.</summary>
-    internal static string DefaultPath => Path.Combine(DefaultDirectory, "config.yaml");
+    internal static string DefaultPath => DefaultConfigPath();
 
     internal static bool TryGetAssignedPath(string arg, out string path)
     {
@@ -71,21 +80,29 @@ internal sealed class ConfigFile
     }
 
     /// <summary>
-    /// Resolves a user-supplied config path. A bare filename is placed under the default
-    /// <c>~/.sharpcoder</c> directory; paths containing separators and <c>~/…</c> are resolved
+    /// Resolves a user-supplied config path. A bare filename is placed under the effective
+    /// SharpCoder home directory; paths containing separators and <c>~/…</c> are resolved
     /// as written (relative paths against the current directory).
     /// </summary>
-    internal static string ResolveConfigPath(string? path)
+    internal static string ResolveConfigPath(string? path) => ResolveConfigPath(path, null);
+
+    /// <summary>
+    /// Resolves a config path with the effective SharpCoder home as the bare-filename directory.
+    /// Bare filenames and <c>/config save</c> names follow the home, while explicit path forms
+    /// continue to resolve as written.
+    /// </summary>
+    internal static string ResolveConfigPath(string? path, string? homeDirectory)
     {
+        var defaultDirectory = DefaultDirectoryFor(homeDirectory);
         if (string.IsNullOrWhiteSpace(path))
-            return DefaultPath;
+            return Path.Combine(defaultDirectory, "config.yaml");
         var trimmed = path.Trim();
         if (trimmed.StartsWith('~'))
             return EnvFile.ResolvePath(trimmed);
         if (Path.IsPathRooted(trimmed))
             return Path.GetFullPath(trimmed);
         if (!HasDirectorySeparator(trimmed))
-            return Path.GetFullPath(Path.Combine(DefaultDirectory, trimmed));
+            return Path.GetFullPath(Path.Combine(defaultDirectory, trimmed));
         return Path.GetFullPath(trimmed);
     }
 

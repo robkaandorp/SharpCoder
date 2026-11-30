@@ -20,8 +20,7 @@ public class ConfigurationTableTests
             confirmTools: ToolConfirmationMode.Auto,
             reasoning: null,
             contextTokens: 200_000,
-            shell: SharpCoder.ShellPreference.Auto,
-            savePath: null);
+            shell: SharpCoder.ShellPreference.Auto);
 
         return console.Output;
     }
@@ -65,8 +64,7 @@ public class ConfigurationTableTests
             confirmTools: mode,
             reasoning: null,
             contextTokens: 200_000,
-            shell: SharpCoder.ShellPreference.Auto,
-            savePath: null);
+            shell: SharpCoder.ShellPreference.Auto);
 
         Assert.Contains("Tool confirmation", console.Output);
         Assert.Contains(expected, console.Output);
@@ -102,7 +100,6 @@ public class ConfigurationTableTests
             reasoning: null,
             contextTokens: 200_000,
             shell: SharpCoder.ShellPreference.Auto,
-            savePath: null,
             webToolsEnabled: enabled,
             webBackend: webBackend);
 
@@ -137,7 +134,6 @@ public class ConfigurationTableTests
             reasoning: null,
             contextTokens: 200_000,
             shell: SharpCoder.ShellPreference.Auto,
-            savePath: null,
             configPath: path,
             configFileLoaded: loaded);
 
@@ -161,7 +157,6 @@ public class ConfigurationTableTests
             reasoning: null,
             contextTokens: 200_000,
             shell: SharpCoder.ShellPreference.Auto,
-            savePath: null,
             compactionThreshold: 0.5);
 
         // 200,000 * 0.5 = 100,000; the old hard-coded 0.8 would have printed 160,000.

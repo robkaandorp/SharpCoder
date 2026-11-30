@@ -203,8 +203,7 @@ public class EnvironmentDigestTests
                 confirmTools: ToolConfirmationMode.Auto,
                 reasoning: null,
                 contextTokens: 200_000,
-                shell: SharpCoder.ShellPreference.Auto,
-                savePath: null);
+                shell: SharpCoder.ShellPreference.Auto);
             return console.Output;
         }
 

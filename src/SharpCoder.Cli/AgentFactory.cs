@@ -58,16 +58,16 @@ public sealed class AgentFactory : IAsyncDisposable
         _webBaseUrl = webBaseUrl;
     }
 
+    /// <summary>Creates the chat client and agent with a fresh, in-memory session.</summary>
+    public Task<(CodingAgent Agent, AgentSession Session)> CreateAsync() => CreateAsync(null);
+
     /// <summary>
-    /// Creates the chat client and agent. Restores the session from <c>--session</c> when set,
-    /// otherwise starts a fresh one; reports the restored session via the UI.
+    /// Creates the chat client and agent around an already-loaded managed session. The factory
+    /// never reads a raw session file itself; <c>SessionManager</c> owns all session I/O.
     /// </summary>
-    public async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync()
+    public async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync(AgentSession? session)
     {
-        // Load the session first so a bad path fails before any provider credentials are touched.
-        AgentSession session = _options.SessionPath is { Length: > 0 } path
-            ? await AgentSession.LoadAsync(path).ConfigureAwait(false)
-            : AgentSession.Create();
+        session ??= AgentSession.Create();
 
         _client = _clientFactory(_options.Model);
 
@@ -134,9 +134,6 @@ public sealed class AgentFactory : IAsyncDisposable
                 EnvironmentDigest.ShellPlaceholder, resolved, StringComparison.Ordinal);
         }
 
-        if (_options.SessionPath is not null)
-            _ui.SessionRestored(session);
-
         return (_agent, session);
     }
 
@@ -183,8 +180,8 @@ public sealed class AgentFactory : IAsyncDisposable
         return "https://" + host + port;
     }
 
-    /// <summary>Prints the resolved configuration table.</summary>
-    public void ShowConfiguration() =>
+    /// <summary>Prints the resolved configuration table, including managed-session details.</summary>
+    public void ShowConfiguration(ManagedSessionInfo? managedSession = null) =>
         _ui.Configuration(
             model: _options.Model,
             workDirectory: _options.WorkDirectory,
@@ -196,7 +193,7 @@ public sealed class AgentFactory : IAsyncDisposable
             shell: _options.Shell,
             reasoning: _options.ReasoningEffort,
             contextTokens: _options.ContextTokens,
-            savePath: _options.SavePath,
+            managedSession: managedSession,
             resolvedShell: _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,
             bashTimeoutMs: _options.BashTimeoutMs,

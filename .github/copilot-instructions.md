@@ -36,8 +36,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-1,901 passed, 0 failed, 0 skipped (908 core, 540 provider, 453 CLI; duration
-1m 16s 817ms). To run a targeted class:
+1,980 passed, 0 failed, 0 skipped (908 core, 540 provider, 532 CLI; duration
+1m 16s 448ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -120,10 +120,25 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   fall back to `NullLogger.Instance` when `AgentOptions.Logger` is null.
 - **CLI config files are CLI-only:** schema/loading live in
   `src/SharpCoder.Cli/ConfigFile.cs`; `/config` display and saving live in
-  `ConfigManager.cs`. Workdir, tasks, session paths, secrets, and the config path
-  itself are intentionally excluded from YAML — the current startup folder is
-  always the workdir. Config values become CLI defaults, so explicit CLI flags
-  (and a command-line `--env`) must continue to win.
+  `ConfigManager.cs`. Workdir, tasks, session/home paths, session names,
+  session-history settings, secrets, and the config path itself are
+  intentionally excluded from YAML — the current startup folder is always the
+  workdir. Config values become CLI defaults, so explicit CLI flags (and a
+  command-line `--env`) must continue to win. Resolve `SharpCoderHome` before
+  default config loading; bare config filenames belong under the effective home.
+- **CLI managed sessions are folder-backed:** `SharpCoderHome`, `WorkspacePaths`,
+  `SessionNaming`, `SessionModels`, `SessionLock`, `AtomicFile`,
+  `SessionPermissions`, `ManagedSession` and `SessionManager` own the home layout,
+  canonical workdir registry, safe names, metadata, locks, atomic writes and
+  private modes. `latest.json` is always a directly loadable `AgentSession`;
+  `session.json` is metadata only. No legacy `--session`/`--save` raw paths or
+  `/save` command exist. Never write a numbered post-compaction file: succeeding
+  compaction replaces `latest.json`, while numbered `context/NNNNNN-*.json` files
+  are pre-compaction/initial/fork-source snapshots. A fork must duplicate all
+  regular source files (excluding transient `.lock`/`*.tmp`), assign a new
+  `AgentSession.Fork()` identity and leave the source unchanged. Artifact tools
+  must stay confined to `<session>/artifacts/` and label returned content as
+  untrusted data; do not relax `FileTools`' workdir confinement.
 - **CLI is a .NET tool package:** `src/SharpCoder.Cli/SharpCoder.Cli.csproj` sets
   `PackAsTool`, `ToolCommandName=sharpcoder` and `PackageId=SharpCoder.Cli`, and
   packs its `README.md` as the NuGet readme. Keep the package ID distinct from

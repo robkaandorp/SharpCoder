@@ -34,11 +34,12 @@ internal sealed class ConfigManager
     {
         _options = options;
         _ui = ui;
-        _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultPath;
+        _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
         _cliKeys = ScanCommandLineKeys(args);
-        _resolveSavePath = resolveSavePath ?? ConfigFile.ResolveConfigPath;
+        _resolveSavePath = resolveSavePath ??
+            (path => ConfigFile.ResolveConfigPath(path, options.HomePath));
         _confirmCreateFolder = confirmCreateFolder ?? ConfirmCreateFolder;
         _canPromptInteractively = canPromptInteractively ?? CanPromptInteractively;
         _readCreateFolderKey = readCreateFolderKey ?? (() => ReadCreateFolderKey(ui.RenderConsole));
@@ -83,6 +84,10 @@ internal sealed class ConfigManager
         AddSetting(table, "no-web-tools", _options.NoWebTools ? "on" : "[dim]off[/]", "no-web-tools");
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
+        table.AddRow("session home", Markup.Escape(_options.HomePath),
+            $"[dim]{HomeSourceLabel(_options.HomeSource)}[/]");
+        table.AddRow("session history", _options.NoSessionHistory ? "[dim]off[/]" : "on",
+            $"[dim]{SessionHistorySource()}[/]");
 
         SpectreWidgets.WriteWidget(_ui.RenderConsole, table);
     }
@@ -188,6 +193,20 @@ internal sealed class ConfigManager
                     : "default";
         table.AddRow(Markup.Escape(key), value, $"[dim]{source}[/]");
     }
+
+    private static string HomeSourceLabel(SharpCoderHomeSource source) => source switch
+    {
+        SharpCoderHomeSource.CommandLine => "cli",
+        SharpCoderHomeSource.Environment => "env",
+        _ => "default",
+    };
+
+    private string SessionHistorySource() =>
+        _cliKeys.Contains("no-session-history")
+            ? "cli"
+            : SharpCoderHome.IsTruthy(Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable))
+                ? "env"
+                : "default";
 
     private static void WriteAtomic(string path, string yaml)
     {
@@ -322,8 +341,7 @@ internal sealed class ConfigManager
                 return true;
             case "-w":
             case "--workdir":
-            case "--session":
-            case "--save":
+            case "--home":
             case "--config":
                 key = null;
                 return true;
@@ -344,6 +362,7 @@ internal sealed class ConfigManager
             "--no-web-tools" or "--web-tools" => "no-web-tools",
             "-y" or "--yes" => "confirm-tools",
             "--show-cursor" or "--hide-cursor" => "show-cursor",
+            "--no-session-history" or "--session-history" => "no-session-history",
             _ => string.Empty,
         };
         return key.Length > 0;
