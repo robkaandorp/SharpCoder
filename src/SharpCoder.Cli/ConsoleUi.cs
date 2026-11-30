@@ -26,6 +26,11 @@ public sealed class ConsoleUi
     private const string Warn = "yellow";
     private const string Bad = "red";
 
+    // ANSI 44 is the standard dark-blue background; 92 keeps the prompt glyph readable on it.
+    private const string ReplInputBackground = "\x1b[44m";
+    private const string ReplInputPromptForeground = "\x1b[92m";
+    private const string AnsiReset = "\x1b[0m";
+
     /// <summary>
     /// Fallback when the effective threshold is not supplied by the caller. Taken from the
     /// library's own defaults rather than duplicating the magic 0.8 in the UI.
@@ -117,6 +122,7 @@ public sealed class ConsoleUi
         _cursorVisibility ??= new TerminalCursorVisibilityScope(RenderConsole, CursorVisibilityOverride);
 
     private TerminalCursorVisibilityScope? _cursorVisibility;
+    private bool _replInputStyled;
 
     /// <summary>Exposes the shared status channel to hosts that drive status explicitly.</summary>
     internal TurnStatusIndicator SharedStatus => Status;
@@ -259,12 +265,16 @@ public sealed class ConsoleUi
         }
     }
 
-    /// <summary>Dim note shown when compaction finishes.</summary>
+    /// <summary>
+    /// Shows a visually separated compaction summary with before/after message and token counts.
+    /// Interactive terminals get a blank line, a cyan horizontal rule and a blank line; raw
+    /// output keeps a plain-text notice on stderr.
+    /// </summary>
     public void Compacted(CompactionResult result)
     {
         lock (_turnOutputGate)
             Status.EndCompaction();
-        WriteStatusNotice(
+        WriteCompactionSummary(
             $"↻ compacted {result.MessagesBefore} → {result.MessagesAfter} messages " +
             $"({result.TokensBefore:n0} → {result.TokensAfter:n0} tokens, -{result.ReductionPercent}%)");
     }
@@ -283,15 +293,32 @@ public sealed class ConsoleUi
             RenderConsole.MarkupLine("[dim]↻ compacting context…[/]");
     }
 
-    private void WriteStatusNotice(string text)
+    /// <summary>
+    /// Renders the compaction completion as a separated block. Raw/redirected output stays a
+    /// plain stderr notice; recording harnesses can opt into the rendered console.
+    /// </summary>
+    private void WriteCompactionSummary(string text)
     {
         lock (_turnOutputGate)
         {
             if (EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw &&
                 !ForceCompactionNoticesToRenderConsole)
+            {
+                StatusError.WriteLine();
                 StatusError.WriteLine(text);
-            else
-                RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
+                StatusError.WriteLine();
+                return;
+            }
+
+            RenderConsole.WriteLine();
+            RenderConsole.Write(new Rule
+            {
+                Title = "[cyan]↻ context compacted[/]",
+                Justification = Justify.Center,
+                Style = new Style(Color.Cyan1),
+            });
+            RenderConsole.MarkupLine($"[dim]{Markup.Escape(text)}[/]");
+            RenderConsole.WriteLine();
         }
     }
 
@@ -487,6 +514,44 @@ public sealed class ConsoleUi
     /// <summary>Action form used by independently rendered confirmation prompts.</summary>
     internal Action EndInteractivePromptAction => EndInteractivePrompt;
 
+    /// <summary>
+    /// Writes the REPL prompt on a dark-blue input row. The background is left active while
+    /// <c>Console.ReadLine</c> echoes the user's text, then cleared by <see cref="EndReplInput"/>.
+    /// Raw/redirected, non-interactive, non-ANSI, and no-color consoles get a plain prompt.
+    /// </summary>
+    internal void WriteReplPrompt()
+    {
+        lock (_turnOutputGate)
+        {
+            ResetReplInputStyleCore();
+            if (!CanStyleReplInput)
+            {
+                TerminalStatusWriter.WriteRaw(RenderConsole, "❯ ");
+                return;
+            }
+
+            // One space fewer than the console width avoids a deferred wrap at the last column;
+            // the carriage return returns to column zero without adding a linefeed.
+            var backgroundWidth = Math.Max(1, RenderConsole.Profile.Width - 1);
+            TerminalStatusWriter.WriteRaw(RenderConsole,
+                ReplInputBackground + new string(' ', backgroundWidth) + "\r");
+            // Reset after the green prompt only clears its foreground, then re-arm the background
+            // so typed characters stay on the same dark-blue row.
+            TerminalStatusWriter.WriteRaw(RenderConsole,
+                ReplInputBackground + ReplInputPromptForeground + "❯ " +
+                AnsiReset + ReplInputBackground);
+            _replInputStyled = true;
+        }
+    }
+
+    private void ResetReplInputStyleCore()
+    {
+        if (!_replInputStyled)
+            return;
+        TerminalStatusWriter.WriteRaw(RenderConsole, AnsiReset);
+        _replInputStyled = false;
+    }
+
     /// <summary>Shows the terminal cursor before the REPL reads a line of user input.</summary>
     internal void BeginReplInput()
     {
@@ -497,15 +562,18 @@ public sealed class ConsoleUi
     }
 
     /// <summary>
-    /// Ends one REPL input focus. The cursor stays hidden through any following slash-command or
-    /// agent output; <see cref="EndCursorHiddenTurn"/> restores it once that output is complete.
+    /// Ends one REPL input focus: resets the input background and hides the cursor through any
+    /// following slash-command or agent output. <see cref="EndCursorHiddenTurn"/> restores the
+    /// cursor once that output is complete.
     /// </summary>
     internal void EndReplInput()
     {
-        if (!CanControlCursor)
-            return;
         lock (_turnOutputGate)
-            CursorVisibility.HideAfterInput(force: true);
+        {
+            ResetReplInputStyleCore();
+            if (CanControlCursor)
+                CursorVisibility.HideAfterInput(force: true);
+        }
     }
 
     /// <summary>Hides the cursor for an entire REPL action and its final summary.</summary>
@@ -527,18 +595,33 @@ public sealed class ConsoleUi
             CursorVisibility.ReleaseTurn();
     }
 
+    /// <summary>
+    /// True when the REPL input row can use a dark-blue background. Raw/redirected output,
+    /// non-interactive hosts, terminals without ANSI, and no-color profiles stay plain.
+    /// </summary>
+    private bool CanStyleReplInput =>
+        EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw &&
+        RenderConsole.Profile.Capabilities.Interactive &&
+        RenderConsole.Profile.Capabilities.Ansi &&
+        RenderConsole.Profile.Capabilities.ColorSystem != ColorSystem.NoColors;
+
     private bool CanControlCursor =>
         EnableCursorVisibility &&
         CursorVisibility.Enabled &&
         EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw;
 
-    /// <summary>Restores the terminal cursor on shutdown, even if a turn ended abnormally.</summary>
+    /// <summary>
+    /// Restores the terminal on shutdown, even if a turn ended abnormally. Also clears the
+    /// REPL input background when shutdown happened while a line was being typed.
+    /// </summary>
     internal void RestoreCursor()
     {
-        if (!EnableCursorVisibility || !CursorVisibility.Enabled)
-            return;
         lock (_turnOutputGate)
-            CursorVisibility.Restore();
+        {
+            ResetReplInputStyleCore();
+            if (EnableCursorVisibility && CursorVisibility.Enabled)
+                CursorVisibility.Restore();
+        }
     }
 
     private void TickStatus(TurnStatusIndicator status)

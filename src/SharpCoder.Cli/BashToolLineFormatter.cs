@@ -11,8 +11,6 @@ namespace SharpCoder.Cli;
 /// </summary>
 internal static class BashToolLineFormatter
 {
-    private const string Reset = "\x1b[0m";
-
     /// <summary>The plain, visible and ANSI/visible forms of the two compact lines.</summary>
     internal readonly record struct Lines(
         string SummaryPlain,
@@ -55,7 +53,7 @@ internal static class BashToolLineFormatter
                 ? (code == 0 ? "[green]exit 0[/]" : $"[red]exit {code}[/]", $"exit {code}")
                 : ("[dim]exit ?[/]", "exit ?");
         var glyph = Markup.Remove(status).Trim();
-        var glyphAnsi = PlainAnsi(status);
+        var glyphAnsi = CompactLineLayout.PlainAnsi(status);
 
         return BuildLayout(
             glyph,
@@ -81,6 +79,7 @@ internal static class BashToolLineFormatter
         var timeout = timeoutMs is { } ms
             ? ToolDisplayFormatters.Timeout(ms) + (timeoutIsDefault ? " (default)" : string.Empty)
             : "unknown";
+        var statusMarkup = "[yellow]" + Markup.Escape(glyph) + "[/]";
         return BuildLayout(
             glyph,
             "Bash",
@@ -89,13 +88,13 @@ internal static class BashToolLineFormatter
             $"{Markup.Escape(elapsed)} · [yellow]{Markup.Escape(result)}[/]",
             command,
             width,
-            statusMarkup: "[yellow]" + Markup.Escape(glyph) + "[/]",
-            statusAnsi: PlainAnsi("[yellow]" + Markup.Escape(glyph) + "[/]"));
+            statusMarkup: statusMarkup,
+            statusAnsi: CompactLineLayout.PlainAnsi(statusMarkup));
     }
 
     /// <summary>
-    /// One measurement path for all output forms: icon/label/subject left, metrics right at the
-    /// terminal margin, then the indented command on the second line.
+    /// One measurement path for all output forms: the shared compact summary plus the indented
+    /// command on the second line.
     /// </summary>
     private static Lines BuildLayout(
         string glyph,
@@ -108,37 +107,9 @@ internal static class BashToolLineFormatter
         string? statusMarkup = null,
         string? statusAnsi = null)
     {
+        var summary = CompactLineLayout.Build(
+            glyph, label, subject, right, rightMarkup, width, statusMarkup, statusAnsi);
         var effectiveWidth = Math.Max(40, width);
-        var prefixPlain = $"  \uD83D\uDD27 {glyph} {label}  ";
-        var prefixWidth = ToolDisplayFormatters.CellWidth(prefixPlain);
-
-        const int MinSubjectWidth = 12;
-        var maxRightWidth = Math.Max(1, effectiveWidth - prefixWidth - MinSubjectWidth - 1);
-        var rightText = TrimMetrics(right, maxRightWidth);
-        var rightWidth = ToolDisplayFormatters.CellWidth(rightText);
-
-        var budget = Math.Max(0, effectiveWidth - prefixWidth - rightWidth - 1);
-        var clipped = subject.Clip(budget);
-        var leftWidth = prefixWidth + ToolDisplayFormatters.CellWidth(clipped.Plain);
-        var gap = Math.Max(0, effectiveWidth - leftWidth - rightWidth);
-
-        var summaryPlain = prefixPlain + clipped.Plain + new string(' ', gap) + rightText;
-        var renderedRight = rightText == right
-            ? rightMarkup
-            : Markup.Escape(rightText);
-        var cyanLabel = "[cyan]" + Markup.Escape(label) + "[/]";
-        var cyanLabelAnsi = "\x1b[96m" + Markup.Escape(label) + Reset;
-        var summaryMarkup = statusMarkup is null
-            ? Markup.Escape(summaryPlain)
-            : $"  \uD83D\uDD27 {statusMarkup} {cyanLabel}  "
-                + clipped.Markup + new string(' ', gap) + renderedRight;
-        var renderedRightAnsi = rightText == right
-            ? PlainAnsi(rightMarkup)
-            : Markup.Escape(rightText);
-        var summaryAnsi = statusAnsi is null
-            ? Markup.Escape(summaryPlain)
-            : $"  \uD83D\uDD27 {statusAnsi} {cyanLabelAnsi}  "
-                + PlainAnsi(clipped.Markup) + new string(' ', gap) + renderedRightAnsi;
 
         var commandWidth = Math.Max(20, effectiveWidth - 14);
         // Clip escapes its text for Spectre markup. Keep that escaped form for MarkupLine while
@@ -150,52 +121,18 @@ internal static class BashToolLineFormatter
             : "     " + clippedCommandPlain;
         var commandAnsi = string.IsNullOrWhiteSpace(command)
             ? string.Empty
-            : "     \x1b[2m" + clippedCommandPlain + Reset;
-
+            : "     \x1b[2m" + clippedCommandPlain + "\x1b[0m";
         var commandMarkup = string.IsNullOrWhiteSpace(command)
             ? string.Empty
             : "     [dim]" + clippedCommandMarkup + "[/]";
 
         return new Lines(
-            summaryPlain,
+            summary.Plain,
             commandPlain,
-            summaryMarkup,
+            summary.Markup,
             commandMarkup,
-            summaryAnsi,
+            summary.Ansi,
             commandAnsi);
-    }
-
-    /// <summary>
-    /// Converts the formatter's small Spectre markup vocabulary to ANSI SGR sequences, so the
-    /// transient raw writer emits colors without leaving markup tags on the terminal.
-    /// </summary>
-    private static string PlainAnsi(string markup) =>
-        markup.Replace("[green]", "\x1b[32m", StringComparison.Ordinal)
-            .Replace("[red]", "\x1b[91m", StringComparison.Ordinal)
-            .Replace("[yellow]", "\x1b[93m", StringComparison.Ordinal)
-            .Replace("[cyan]", "\x1b[96m", StringComparison.Ordinal)
-            .Replace("[dim]", "\x1b[2m", StringComparison.Ordinal)
-            .Replace("[bold]", "\x1b[1m", StringComparison.Ordinal)
-            .Replace("[/]", Reset, StringComparison.Ordinal);
-
-    /// <summary>Drops whole leading metric segments until the right column fits.</summary>
-    private static string TrimMetrics(string right, int maxWidth)
-    {
-        if (ToolDisplayFormatters.CellWidth(right) <= maxWidth) return right;
-
-        var text = right;
-        while (ToolDisplayFormatters.CellWidth(text) > maxWidth)
-        {
-            var separator = text.IndexOf(" · ", StringComparison.Ordinal);
-            if (separator < 0) break;
-            var next = text[(separator + 3)..];
-            if (next.Length == 0) break;
-            text = next;
-        }
-
-        return ToolDisplayFormatters.CellWidth(text) <= maxWidth
-            ? text
-            : ToolDisplayFormatters.ClipStart(text, maxWidth);
     }
 
     /// <summary>Whole seconds with no sub-second precision for the running preview.</summary>

@@ -21,10 +21,11 @@ internal static class TerminalStatusWriter
     /// Writes a carriage-return-prefixed frame without adding a line break. A trailing
     /// carriage return leaves the cursor at column zero for the next in-place repaint.
     /// </summary>
-    public static void WriteFrame(IAnsiConsole console, string frame)
+    public static void WriteFrame(IAnsiConsole console, string frame,
+        ColorSystem colorSystem = ColorSystem.Standard)
     {
         var value = frame.EndsWith('\r') ? frame[..^1] : frame;
-        WriteRaw(console, "\r" + value + "\r");
+        WriteRaw(console, "\r" + NormalizeAnsi(value, colorSystem) + "\r");
     }
 
     /// <summary>Writes one raw, already-framed status payload without adding a line break.</summary>

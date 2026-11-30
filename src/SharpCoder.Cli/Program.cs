@@ -159,7 +159,7 @@ internal static class Program
 
         while (true)
         {
-            AnsiConsole.Markup("[green]❯[/] ");
+            ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line;
             try

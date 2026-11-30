@@ -21,7 +21,7 @@ Before committing a change, run the tests for the touched namespaces/classes as 
 
 MTP uses xUnit v3 filter options instead of VSTest's `FullyQualifiedName` filter.
 A class filter selects matching test classes; repeated `--filter-class` options are
-combined as alternatives. These verified examples select 80 and 122 tests,
+combined as alternatives. These verified examples select 90 and 132 tests,
 respectively:
 
 ```bash
@@ -30,14 +30,14 @@ dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests' --filter-c
 ```
 
 Other supported filter forms can target a namespace, method, or query. This
-namespace example selected 729 tests:
+namespace example selected 908 tests:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-namespace 'SharpCoder.Tests'
 ```
 
 Use `--filter-method` to select a method name; this verified class-name glob
-selected 80 tests:
+selected 90 tests:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-method '*ContextCompactorTests*'
@@ -54,12 +54,15 @@ After running tests, look for the MTP summary. A verified full-suite run produce
 
 ```
 Test run summary: Passed!
-  total: 1122
+  total: 1808
   failed: 0
-  succeeded: 1122
+  succeeded: 1808
   skipped: 0
-  duration: 1m 01s 162ms
+  duration: 1m 15s 901ms
 ```
+
+The solution now includes the CLI test suite; that run was 908 core, 540 provider,
+and 360 CLI tests.
 
 Record:
 - **total_tests**: `total`

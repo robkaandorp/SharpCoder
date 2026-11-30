@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpCoder;
@@ -224,13 +225,19 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     private async Task<ToolConfirmationAnswer> AskCoreAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
         _console.WriteLine();
-        _console.Write(new Rule
+        var friendly = ToolDisplayLabels.Plain(context.ToolName);
+        var panel = new Panel(new Rows(Describe(context).Select(line => new Markup(line))))
         {
-            Title = $"[yellow]tool authorization: {Markup.Escape(context.ToolName)}[/]",
-            Justification = Justify.Left,
-        });
-        foreach (var line in Describe(context))
-            _console.MarkupLine(line);
+            Header = new PanelHeader(
+                $" \uD83D\uDD27 [cyan]{Markup.Escape(friendly)}[/]  " +
+                $"[dim]tool authorization: {Markup.Escape(context.ToolName)}[/] ",
+                Justify.Left),
+            Border = BoxBorder.Rounded,
+            BorderStyle = new Style(Color.Cyan1),
+            Padding = new Padding(1, 0),
+            Expand = true,
+        };
+        _console.Write(panel);
         _console.WriteLine();
 
         // Read a single key so no Enter is needed. EOF / non-interactive input fails closed.
@@ -254,20 +261,33 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         return answer;
     }
 
-    /// <summary>Returns already-escaped markup lines describing the tool arguments.</summary>
+    /// <summary>
+    /// Returns already-escaped markup lines describing the tool arguments inside a fenced
+    /// triple-tick block. Bash commands get simple shell syntax highlighting; other values stay
+    /// escaped and verbatim so brackets and Spectre markup in file contents remain visible.
+    /// </summary>
     private static IReadOnlyList<string> Describe(ToolAuthorizationContext context)
     {
         var lines = new List<string>();
+        var isBash = context.ToolName == "execute_bash_command";
+        var language = isBash ? "bash" : "text";
+        lines.Add($"[dim]```{language}[/]");
         foreach (var (name, value) in context.Arguments)
         {
             var text = value?.ToString() ?? "(null)";
             if (text.Length > 600) text = text[..599] + "…";
+            var contentLines = text.Replace("\r\n", "\n").Split('\n');
             lines.Add($"  [dim]{Markup.Escape(name)}:[/]");
-            foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
-                lines.Add($"    {Markup.Escape(line)}");
+            foreach (var line in contentLines.Take(20))
+                lines.Add(isBash && name == "command"
+                    ? "  " + ShellSyntaxHighlighter.Highlight(line)
+                    : "  " + Markup.Escape(line));
+            if (contentLines.Length > 20)
+                lines.Add("  [dim]…[/]");
         }
-        if (lines.Count == 0)
+        if (context.Arguments.Count == 0)
             lines.Add("  [dim](no arguments)[/]");
+        lines.Add("[dim]```[/]");
         return lines;
     }
 

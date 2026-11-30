@@ -1,0 +1,26 @@
+using Spectre.Console;
+
+namespace SharpCoder.Cli;
+
+/// <summary>Friendly, compact labels shared by finished and in-flight tool renderings.</summary>
+internal static class ToolDisplayLabels
+{
+    /// <summary>Returns the plain friendly label (not yet escaped for Spectre markup).</summary>
+    public static string Plain(string name) => name switch
+    {
+        "read_file" => "Read",
+        "edit_file" => "Edit",
+        "write_file" => "Write",
+        "load_skill" => "Skill",
+        "list_skills" => "Skills",
+        "glob" => "Glob",
+        "grep" => "Grep",
+        "execute_bash_command" => "Bash",
+        "web_search" => "Search",
+        "web_fetch" => "Fetch",
+        _ => name,
+    };
+
+    /// <summary>Returns the friendly label escaped for direct use inside Spectre markup.</summary>
+    public static string Markup(string name) => Spectre.Console.Markup.Escape(Plain(name));
+}

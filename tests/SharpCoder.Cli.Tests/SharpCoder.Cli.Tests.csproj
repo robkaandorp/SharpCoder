@@ -1,9 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- The CLI targets net11.0 and is deliberately not in SharpCoder.slnx (CI builds with the .NET 10 SDK).
-         This test project likewise stays out of the solution and CI; run it explicitly with
-         `dotnet test tests/SharpCoder.Cli.Tests` on a machine with the .NET 11 SDK. -->
+    <!-- The CLI and its tests target net11.0 and are included in SharpCoder.slnx;
+         CI builds and tests them with the .NET 11 SDK. -->
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

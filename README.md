@@ -18,7 +18,7 @@ SharpCoder gives any `IChatClient` (OpenAI, Ollama, Azure, Anthropic, etc.) the 
 - **Workspace-aware** — auto-loads `AGENTS.md` and `.github/copilot-instructions.md`
 - **Rich results and usage accounting** — per-call token usage, tool call count, full message history, diagnostics
 - **XML documentation** — shipped with both packages for IntelliSense
-- **Targets `netstandard2.1`** — runs on .NET Core 3+, .NET 5–10, and beyond
+- **Targets `net11.0`** — requires the .NET 11 runtime and SDK
 
 ## Quick Start
 
@@ -502,7 +502,7 @@ dotnet run --project src/SharpCoder.Cli -- \
 dotnet run --project src/SharpCoder.Cli
 ```
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`).
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a dark-blue background, so the prompt and the text you type stand out from earlier output; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`).
 
 #### Web search and fetch
 
@@ -540,6 +540,8 @@ The CLI renders tool calls in two modes, switched with `/verbose [on|off]` (or `
 
   `read_file` shows the line range and characters read; `edit_file` shows occurrences replaced plus characters removed/added; `glob`/`grep` show match and file counts; `load_skill`/`list_skills` show the skill name or count; bash shows the effective timeout (human-readable, "(default)" when it came from `--bash-timeout`) on the left and elapsed time + exit code on the right, with the command on a second line. Unknown/custom tools fall back to a generic one-liner. On very narrow terminals whole metric segments are dropped (keeping the elapsed time) so the filename never vanishes and the line never wraps. Errors are red with `✗`.
 
+  While a compact call is running, the CLI shows the same styled line with a yellow spinner and `Ns · running` in the right column (Bash reserves its two-row preview). The preview is repainted in place at the shared 80 ms heartbeat and cleared before the permanent result. Context compaction is separated from the surrounding output by blank lines and a cyan `↻ context compacted` rule carrying the before/after statistics.
+
 - **Verbose** — one Spectre panel per call with all arguments, the full untruncated result, running/success/error status, elapsed time, and a round/step progress line. Useful for build/test logs.
 
 In `--markdown raw` mode (redirected output) neither mode writes anything, so `SharpCoder.Cli run "..." > out.txt` contains only the model's text. The compact/verbose choice applies only to tool-call display; markdown rendering of assistant prose is controlled separately by `--markdown`.
@@ -564,7 +566,7 @@ The flag has no effect on the default streaming path, where `FunctionInvokingCha
 
 ### Tool confirmation
 
-By default the CLI asks for consent before `write_file`, `edit_file`, `execute_bash_command`, `web_search` and `web_fetch` run. The prompt shows the tool name and its arguments; answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Local read/search tools and skills are never prompted; web tools are guarded because they disclose model-chosen inputs to an external service and return untrusted content. A denial is returned to the agent as a refusal — the tool does not run and no file, command, or web request is affected.
+By default the CLI asks for consent before `write_file`, `edit_file`, `execute_bash_command`, `web_search` and `web_fetch` run. The prompt is a rounded cyan panel whose header shows the friendly tool label (e.g. `Bash`) and the actual tool name; arguments appear in a fenced triple-backtick block, with simple shell syntax highlighting for Bash commands. Answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Local read/search tools and skills are never prompted; web tools are guarded because they disclose model-chosen inputs to an external service and return untrusted content. A denial is returned to the agent as a refusal — the tool does not run and no file, command, or web request is affected.
 
 `--confirm-tools` selects the mode:
 
@@ -597,7 +599,7 @@ Assistant output is rendered as markdown in the terminal. The CLI renders comple
 
 The CLI sets the context window used for compaction decisions to **1,000,000 tokens by default** (the library default is 100,000), and keeps up to **16,000 tokens** of recent conversation verbatim when compacting (`--retain-tokens`); older tool results are first replaced with one-line elision stubs, and only if that is not enough is the remainder summarized. Override it with `--context-tokens` — accepts a raw number or a `k`/`m` suffix (e.g. `--context-tokens 200000`, `--context-tokens 200k`, `--context-tokens 1m`). Compaction triggers at 80% of the configured window. Set this to your model's real window: set it too low and the agent compacts long before it needs to; set it too high and a smaller model fails with context-overflow errors (the agent then force-compacts and retries once, at the cost of the failed request and a more aggressive compaction than pre-emptive one).
 
-The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is deliberately **not** in `SharpCoder.slnx` (CI builds the solution with the .NET 10 SDK); build it directly with `dotnet build src/SharpCoder.Cli` until CI moves to .NET 11.
+The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is included in `SharpCoder.slnx`, so CI builds and tests it with the .NET 11 SDK. Build the whole solution with `dotnet build SharpCoder.slnx`, or build the CLI directly with `dotnet build src/SharpCoder.Cli`.
 
 ## Security
 

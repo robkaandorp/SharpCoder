@@ -31,7 +31,9 @@ public class PromptPauseCompositionTests
             StructuredToolScript(gate, TestContext.Current.CancellationToken),
             TestContext.Current.CancellationToken);
         var startedOutput = console.Output;
-        Assert.Contains("read_file: src/SlowTool.cs", startedOutput);
+        Assert.Contains("Read", startedOutput);
+        Assert.Contains("SlowTool.cs", startedOutput);
+        Assert.Contains("running", startedOutput);
 
         var promptConsole = CompositionConsole.Recording();
         var promptEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -55,7 +57,8 @@ public class PromptPauseCompositionTests
 
         Assert.Contains("tool authorization: execute_bash_command", promptConsole.Output);
         Assert.True(pausedOutput.Length > beforePrompt);
-        Assert.Contains("read_file: src/SlowTool.cs", startedOutput);
+        Assert.Contains("Read", startedOutput);
+        Assert.Contains("SlowTool.cs", startedOutput);
         Assert.EndsWith("\r", pausedOutput, StringComparison.Ordinal);
         Assert.DoesNotContain("read_file: src/SlowTool.cs",
             pausedOutput[beforePrompt..], StringComparison.Ordinal);

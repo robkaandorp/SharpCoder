@@ -8,18 +8,18 @@ NuGet package.
 
 ## Solution layout
 
-- `src/SharpCoder/` — the library (the NuGet package). Target: `netstandard2.1`,
-  `LangVersion 12.0`, nullable enabled, **`TreatWarningsAsErrors=true`**.
+- `src/SharpCoder/` — the library (the NuGet package). Target: `net11.0`,
+  `LangVersion latest`, nullable enabled, **`TreatWarningsAsErrors=true`**.
 - `src/SharpCoder.Providers/` — model-provider library (packable NuGet package).
-  Target: `net10.0`.
+  Target: `net11.0`.
 - `src/SharpCoder.Cli/` — console app (not packable). Target: `net11.0`.
-  Spectre.Console UI over `SharpCoder` + `SharpCoder.Providers`;
-  build directly with `dotnet build src/SharpCoder.Cli`. Deliberately NOT in
-  `SharpCoder.slnx` so CI (.NET 10 SDK) does not build it until CI moves to .NET 11.
-- `tests/SharpCoder.Tests/` — xUnit v3 tests. Target: `net10.0`.
+  Spectre.Console UI over `SharpCoder` + `SharpCoder.Providers`; included in
+  `SharpCoder.slnx` and built/tested by CI with the .NET 11 SDK.
+- `tests/SharpCoder.Tests/` — xUnit v3 tests. Target: `net11.0`.
   `InternalsVisibleTo` is granted so tests can touch internals.
 - `tests/SharpCoder.Providers.Tests/` — xUnit v3 tests for the provider library.
-  Target: `net10.0`.
+  Target: `net11.0`.
+- `tests/SharpCoder.Cli.Tests/` — xUnit v3 tests for the CLI. Target: `net11.0`.
 - Solution file is `SharpCoder.slnx` (new XML format; use it, not a `.sln`).
 
 ## Build / test / run
@@ -33,14 +33,15 @@ dotnet test    --configuration Release --no-build
 ```
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
-`global.json` test-runner setting. The full command above was verified: 1,122
-passed, 0 failed, 0 skipped. To run a targeted class (verified: 42 tests):
+`global.json` test-runner setting. The full solution command above was verified with
+1,808 passed, 0 failed, 0 skipped (908 core, 540 provider, 360 CLI; duration
+1m 15s 901ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
 ```
 
-Or select tests by namespace (verified: 729 tests):
+Or select tests by namespace:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-namespace 'SharpCoder.Tests'
@@ -53,7 +54,7 @@ test skill for verified filtering examples and counts.
 There is no separate lint step — `TreatWarningsAsErrors` is enabled across the
 solution's projects, so any new warning fails the build. CI
 (`.github/workflows/nuget-publish.yml`) runs restore → build → test on
-`ubuntu-latest` with the .NET 10 SDK.
+`ubuntu-latest` with the .NET 11 SDK.
 
 ## Architecture (the big picture)
 
@@ -97,12 +98,13 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   parameters to `CodingAgent`; add a property to `AgentOptions` with a sensible
   default that preserves existing behavior (backward compat is a stated goal of
   every minor release — see `CHANGELOG.md`).
-- **Target stays `netstandard2.1`** for the library. Do not introduce APIs that
-  require a newer BCL, and do not add `net*` TFMs to `src/SharpCoder`. The test
-  project is `net10.0` and may use anything.
+- **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
+  `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
+  Keep the public API source-compatible where practical, but the package now
+  requires a .NET 11 runtime.
 - **No new top-level dependencies** in `src/SharpCoder.csproj` without a reason —
-  the library intentionally ships with only `Microsoft.Extensions.AI` and
-  `Microsoft.Extensions.Logging.Abstractions`.
+  the library intentionally ships with only `Microsoft.Extensions.AI`; logging
+  abstractions come from the .NET 11 shared framework.
 - **Compaction safety:** when you touch the streaming tool loop, remember that
   compaction rebuilds `session.MessageHistory` in place. `StreamWithToolCallsAsync`
   must **not** re-append response messages after mid-loop compaction (prior bug;
@@ -123,8 +125,10 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   `develop` branch via `--version-suffix`. Do not set `<VersionSuffix>` in the
   csproj (caused `0.5.0-beta-beta.42`-style double-beta; see `0.6.0`).
 - **Skills:** agent-loadable skills live under `.github/skills/` as Markdown
-  files with YAML frontmatter (`name`, `description`). The agent auto-loads
-  `AGENTS.md` and `.github/copilot-instructions.md` into the system prompt when
+  files with YAML frontmatter (`name`, `description`). The `build`, `test`,
+  `install-dotnet-sdk`, and `upgrade-nuget-packages` skills document the common
+  workflows. The agent auto-loads `AGENTS.md` and
+  `.github/copilot-instructions.md` into the system prompt when
   `AutoLoadWorkspaceInstructions = true`.
 
 ## Release flow

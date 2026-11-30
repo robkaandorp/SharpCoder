@@ -11,7 +11,11 @@ namespace SharpCoder.Cli.Tests;
 /// </summary>
 public class SpectreToolConfirmationPrompterTests
 {
-    private static ToolAuthorizationContext Context(params (string Name, object? Value)[] args)
+    private static ToolAuthorizationContext Context(params (string Name, object? Value)[] args) =>
+        ContextFor("write_file", args);
+
+    private static ToolAuthorizationContext ContextFor(
+        string toolName, params (string Name, object? Value)[] args)
     {
         var ctor = typeof(ToolAuthorizationContext).GetConstructor(
             BindingFlags.Instance | BindingFlags.NonPublic,
@@ -25,7 +29,7 @@ public class SpectreToolConfirmationPrompterTests
 
         return (ToolAuthorizationContext)ctor.Invoke(new object?[]
         {
-            "write_file", "test-correlation", dictionary,
+            toolName, "test-correlation", dictionary,
         });
     }
 
@@ -90,6 +94,8 @@ public class SpectreToolConfirmationPrompterTests
         Assert.DoesNotContain("[red]", console.Output);
         Assert.DoesNotContain("[bold]", console.Output);
         Assert.DoesNotContain("[yellow]", console.Output);
+        Assert.DoesNotContain("[cyan]", console.Output);
+        Assert.DoesNotContain("[magenta]", console.Output);
         Assert.Contains("denied", console.Output);
     }
 
@@ -102,6 +108,8 @@ public class SpectreToolConfirmationPrompterTests
         await prompter.AskAsync(Context(("filePath", "src/[red]a.cs[/]")), TestContext.Current.CancellationToken);
 
         Assert.Contains("tool authorization: write_file", console.Output);
+        Assert.Contains("Write", console.Output);
+        Assert.Contains("```text", console.Output);
         Assert.Contains("filePath:", console.Output);
         // Markup.Escape doubles the brackets and MarkupLine parses them back to literal
         // characters, so the argument must be visible as the original verbatim value.
@@ -196,6 +204,28 @@ public class SpectreToolConfirmationPrompterTests
             policy.AuthorizeAsync(Context(), TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             policy.AuthorizeAsync(Context(), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task AskAsync_RendersFriendlyHeaderAndFencedBashBlock()
+    {
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(console, _ => Key(null));
+
+        await prompter.AskAsync(
+            ContextFor("execute_bash_command", ("command", "git status --short && echo \"ok\"")),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("tool authorization: execute_bash_command", console.Output);
+        Assert.Contains("Bash", console.Output);
+        Assert.Contains("```bash", console.Output);
+        Assert.Contains("```", console.Output);
+        Assert.Contains("git", console.Output);
+        Assert.Contains("--short", console.Output);
+        Assert.Contains("echo", console.Output);
+        Assert.DoesNotContain("[dim]", console.Output);
+        Assert.DoesNotContain("[yellow]", console.Output);
+        Assert.DoesNotContain("[magenta]", console.Output);
     }
 
     private sealed class ThrowingPrompter : IToolConfirmationPrompter

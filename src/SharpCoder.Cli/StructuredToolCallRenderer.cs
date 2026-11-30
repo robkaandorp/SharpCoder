@@ -37,8 +37,9 @@ internal sealed class StructuredToolCallRenderer
 
     /// <summary>
     /// Shows the current tool call immediately in every display mode. Compact Bash calls use a
-    /// transient two-line preview of their final result; other calls use a one-line status.
-    /// Verbose output keeps its in-flight panel shell.
+    /// transient two-line preview of their final result; other compact calls use a styled
+    /// one-line preview shaped like their finished result. Verbose output keeps its in-flight
+    /// panel shell.
     /// </summary>
     public void Started(ToolCallUpdate detail)
     {
@@ -82,7 +83,7 @@ internal sealed class StructuredToolCallRenderer
         }
         else
         {
-            _status?.BeginToolCall(label);
+            _status?.BeginToolCall(label, CompactStart(detail));
         }
     }
 
@@ -295,20 +296,39 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Plain(string.Join(", ", parts)), string.Empty);
     }
 
-    private static string Label(string name) => name switch
+    /// <summary>
+    /// Builds the start-time data for a compact non-Bash preview. It reuses the finished
+    /// line's friendly label and styled subject, so the in-flight row looks like the result.
+    /// </summary>
+    private static CompactToolStart CompactStart(ToolCallUpdate detail) =>
+        new(ToolDisplayLabels.Plain(detail.Name), StartSubject(detail));
+
+    private static CompactSubject StartSubject(ToolCallUpdate detail)
     {
-        "read_file" => "Read",
-        "edit_file" => "Edit",
-        "write_file" => "Write",
-        "load_skill" => "Skill",
-        "list_skills" => "Skills",
-        "glob" => "Glob",
-        "grep" => "Grep",
-        "execute_bash_command" => "Bash",
-        "web_search" => "Search",
-        "web_fetch" => "Fetch",
-        _ => Markup.Escape(name),
-    };
+        var args = detail.Arguments;
+        return detail.Name switch
+        {
+            "read_file" or "edit_file" or "write_file" =>
+                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")),
+            "glob" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "pattern") ?? "?"),
+            "grep" => CompactSubject.Bold(GrepStartSubject(args)),
+            "load_skill" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "name") ?? "?"),
+            "list_skills" => CompactSubject.Plain(string.Empty),
+            "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
+            "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
+            _ => CompactSubject.Plain(string.Join(", ", args.Take(3)
+                .Select(a => $"{a.Key}={a.Value?.ToString()}"))),
+        };
+    }
+
+    private static string GrepStartSubject(IReadOnlyDictionary<string, object?> args)
+    {
+        var pattern = ToolDisplayFormatters.Argument(args, "pattern") ?? "?";
+        var include = ToolDisplayFormatters.Argument(args, "include");
+        return string.IsNullOrEmpty(include) ? pattern : $"{pattern}  {include}";
+    }
+
+    private static string Label(string name) => ToolDisplayLabels.Markup(name);
 
     // ---------------------------------------------------------------- verbose
 

@@ -2,13 +2,12 @@
   <Folder Name="/src/">
     <Project Path="src/SharpCoder/SharpCoder.csproj" />
     <Project Path="src/SharpCoder.Providers/SharpCoder.Providers.csproj" />
-    <!-- SharpCoder.Cli targets net11.0 and CI uses the .NET 10 SDK, so the CLI
-         stays out of the solution (and CI) until CI moves to .NET 11.
-         Build it directly: dotnet build src/SharpCoder.Cli -->
+    <Project Path="src/SharpCoder.Cli/SharpCoder.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/SharpCoder.Tests/SharpCoder.Tests.csproj" />
     <Project Path="tests/SharpCoder.Providers.Tests/SharpCoder.Providers.Tests.csproj" />
     <Project Path="tests/SharpCoder.ProcessFixture/SharpCoder.ProcessFixture.csproj" />
+    <Project Path="tests/SharpCoder.Cli.Tests/SharpCoder.Cli.Tests.csproj" />
   </Folder>
 </Solution>

@@ -8,7 +8,8 @@ namespace SharpCoder.Cli;
 /// A small, thread-safe status channel for a single streaming turn.
 ///
 /// In an interactive terminal it paints a delayed thinking spinner while the provider is
-/// idle, or a two-row transient region for compact Bash tool calls, with raw cursor control.
+/// idle, a two-row transient region for compact Bash tool calls, or a styled one-row preview
+/// for other compact tools, with raw cursor control.
 /// It clears that region before the next rendered widget. In redirected/non-interactive output
 /// it stays quiet except for bounded start/finish notices written through the host's notice
 /// callbacks, so piped stdout remains plain model text. Recording hosts can enable deterministic
@@ -58,6 +59,7 @@ internal sealed class TurnStatusIndicator
     private int _promptPauseCount;
     private string? _toolLabel;
     private BashToolStart? _bash;
+    private CompactToolStart? _compact;
     private int _toolFrame;
     private int _thinkingFrame;
     private bool _toolNoticeWritten;
@@ -123,6 +125,12 @@ internal sealed class TurnStatusIndicator
         IsInteractive &&
         _console.Profile.Capabilities.Ansi &&
         _console.Profile.Width >= MinTwoRowWidth;
+
+    /// <summary>True when a one-row compact tool preview can use ANSI colors and cursor repaints.</summary>
+    private bool CanUseStyledToolRegion =>
+        IsTransient &&
+        _console.Profile.Capabilities.Ansi &&
+        _console.Profile.Width >= 40;
 
     /// <summary>True while an independently rendered interactive prompt owns the terminal.</summary>
     public bool IsPromptPaused
@@ -239,16 +247,19 @@ internal sealed class TurnStatusIndicator
 
     /// <summary>
     /// Shows an in-flight tool call. A compact Bash call can reserve a two-row preview that
-    /// mirrors its final two-line result; all other tools use the bounded one-line spinner.
+    /// mirrors its final two-line result; other compact tools reserve a styled one-row preview
+    /// shaped like their finished result. Callers without a preview use the bounded plain-text
+    /// spinner.
     /// </summary>
-    public void BeginToolCall(string label, BashToolStart? bash)
+    public void BeginToolCall(string label, ToolCallStart? start)
     {
         lock (_gate)
         {
             var now = _clock();
             ClearThinkingCore(now, restartIdle: false);
             _toolLabel = TruncateToolLabel(label, _console.Profile.Width);
-            _bash = bash;
+            _bash = start as BashToolStart;
+            _compact = start as CompactToolStart;
             _toolFrame = 0;
             _toolNoticeWritten = false;
             _kind = StatusKind.ToolCall;
@@ -256,7 +267,7 @@ internal sealed class TurnStatusIndicator
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
-            _regionRows = UseBashRegion(bash) ? 2 : 1;
+            _regionRows = UseBashRegion(_bash) ? 2 : 1;
             _regionWidth = 0;
             if (PromptPaused)
                 return; // An interactive prompt owns the terminal; do not paint a tool frame.
@@ -277,6 +288,7 @@ internal sealed class TurnStatusIndicator
             _kind = StatusKind.None;
             _toolLabel = null;
             _bash = null;
+            _compact = null;
             _toolNoticeWritten = false;
             _regionRows = 1;
             _regionWidth = 0;
@@ -431,9 +443,10 @@ internal sealed class TurnStatusIndicator
             {
                 _paused = false;
                 _idleSince = _clock();
-                // The prompt erased the live region. Recreate the colored two-row preview as soon
-                // as "yes"/"all" is answered, without waiting for the next heartbeat.
-                if (_kind == StatusKind.ToolCall && _bash is not null && IsTransient)
+                // The prompt erased the live region. Recreate the styled preview as soon as
+                // "yes"/"all" is answered, without waiting for the next heartbeat.
+                if (_kind == StatusKind.ToolCall && IsTransient &&
+                    (_bash is not null || _compact is not null))
                     Paint(_clock(), force: true);
             }
         }
@@ -478,6 +491,8 @@ internal sealed class TurnStatusIndicator
         {
             if (_kind == StatusKind.ToolCall && _bash is not null && _regionRows == 2)
                 PaintBashRegion(elapsed, first: !_linePainted);
+            else if (_kind == StatusKind.ToolCall && _compact is not null && CanUseStyledToolRegion)
+                PaintCompactToolRegion(elapsed);
             else
                 PaintOneLine(now, seconds);
         }
@@ -557,6 +572,26 @@ internal sealed class TurnStatusIndicator
         _lastLength = _regionWidth;
     }
 
+    /// <summary>
+    /// Repaints one transient compact tool line with the same two-column layout and colors as
+    /// the permanent result, using raw ANSI frames so heartbeats never add a linefeed.
+    /// </summary>
+    private void PaintCompactToolRegion(TimeSpan elapsed)
+    {
+        var line = CompactToolLineFormatter.Busy(
+            elapsed,
+            _compact!,
+            _console.Profile.Width,
+            SpinnerFrames[_toolFrame % SpinnerFrames.Length]);
+        TerminalStatusWriter.WriteFrame(
+            _console, line.Ansi, _console.Profile.Capabilities.ColorSystem);
+        _linePainted = true;
+        _regionRows = 1;
+        var width = ToolDisplayFormatters.CellWidth(line.Plain);
+        _regionWidth = Math.Max(_regionWidth, width);
+        _lastLength = Math.Max(_lastLength, width);
+    }
+
     private string StatusLabel(DateTimeOffset now, int seconds) => _kind switch
     {
         StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
@@ -576,6 +611,7 @@ internal sealed class TurnStatusIndicator
         _regionWidth = 0;
         // Preserve the active Bash region's row count: a prompt can clear and repaint it during
         // authorization without downgrading later heartbeats to the generic one-line spinner.
+        // Compact previews always use one row, so the same reset is harmless for them.
         if (_kind != StatusKind.ToolCall || _bash is null)
             _regionRows = 1;
     }
@@ -591,6 +627,7 @@ internal sealed class TurnStatusIndicator
         _paused = false;
         _toolLabel = null;
         _bash = null;
+        _compact = null;
         _toolNoticeWritten = false;
         _thinking = false;
         _thinkingFrame = 0;

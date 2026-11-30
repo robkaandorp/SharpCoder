@@ -109,7 +109,9 @@ public class RenderStreamCompositionTests
             TestContext.Current.CancellationToken);
         await firstUpdate.Task.WaitAsync(TestContext.Current.CancellationToken);
         var whileRunning = console.Output;
-        Assert.Contains("read_file: src/SlowTool.cs", whileRunning);
+        Assert.Contains("Read", whileRunning);
+        Assert.Contains("SlowTool.cs", whileRunning);
+        Assert.Contains("running", whileRunning);
 
         // Explicit ticks prove repaints happen while no stream updates are produced.
         for (var i = 0; i < 5; i++)
@@ -197,7 +199,9 @@ public class RenderStreamCompositionTests
 
         Assert.Equal("plain model text\n", console.Output);
         Assert.DoesNotContain("generating", console.Output);
-        Assert.DoesNotContain("\x1b[?", console.Output); // no DECTCEM cursor controls
+        // Ordinal check: xUnit's string DoesNotContain is culture-sensitive, and ESC is
+        // ignorable in some cultures.
+        Assert.Equal(-1, console.Output.IndexOf("\x1b[?", StringComparison.Ordinal));
         Assert.DoesNotContain("\r", console.Output); // no transient repaints
     }
 
@@ -243,6 +247,7 @@ public class RenderStreamCompositionTests
         var output = console.Output;
         Assert.Contains("… generating 10 chars · 0s", output);
         Assert.Contains("↻ compacting context…", output);
+        Assert.Contains("context compacted", output);
         Assert.Contains("compacted 8 → 2 messages", output);
         var compacting = output.IndexOf("↻ compacting context…", StringComparison.Ordinal);
         var completed = output.IndexOf("compacted 8 → 2 messages", StringComparison.Ordinal);

@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -40,7 +40,7 @@
 
   <PropertyGroup>
     <ProcessFixtureSubdirectory>ProcessFixture</ProcessFixtureSubdirectory>
-    <ProcessFixtureOutputDir>$(MSBuildThisFileDirectory)..\SharpCoder.ProcessFixture\bin\$(Configuration)\net10.0\</ProcessFixtureOutputDir>
+    <ProcessFixtureOutputDir>$(MSBuildThisFileDirectory)..\SharpCoder.ProcessFixture\bin\$(Configuration)\net11.0\</ProcessFixtureOutputDir>
   </PropertyGroup>
 
   <!--
