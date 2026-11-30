@@ -245,7 +245,8 @@ public sealed class CliOptions
             session paths, secrets and the config path itself are not stored; the current folder
             remains the workdir. Use /config in the REPL to show effective values with their
             source (repl, cli, config or default), and /config save [file] to write only
-            non-default settings. It asks before creating a missing folder (default: no).
+            non-default settings. A missing folder gets a single-key y/N prompt on the same
+            line (default: no; no Enter needed).
 
             Bare --config and /config save filenames resolve under ~/.sharpcoder; paths with
             separators and ~/... resolve as written. Explicit CLI flags override config values;

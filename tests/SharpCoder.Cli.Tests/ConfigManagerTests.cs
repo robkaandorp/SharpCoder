@@ -251,6 +251,103 @@ public class ConfigManagerTests
     }
 
     [Fact]
+    public void Save_MissingFolder_ReadsSingleKeyOnPromptLine()
+    {
+        using var dir = new TempDir();
+        var missingDirectory = Path.Combine(dir.Path, "missing");
+        var path = Path.Combine(missingDirectory, "custom.yaml");
+        var console = TestConsoleFactory.Create(width: 240);
+        var ui = new ConsoleUi { RenderConsole = console };
+        string? outputAtKeyRead = null;
+        var keyReadCount = 0;
+        var manager = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            _ => path,
+            canPromptInteractively: () => true,
+            readCreateFolderKey: () =>
+            {
+                keyReadCount++;
+                outputAtKeyRead = console.Output;
+                return 'y';
+            });
+
+        manager.Save("custom.yaml");
+
+        Assert.Equal(1, keyReadCount);
+        Assert.NotNull(outputAtKeyRead);
+        var promptAtKeyRead = outputAtKeyRead!;
+        Assert.Contains("Create it?", promptAtKeyRead, StringComparison.Ordinal);
+        Assert.Contains("[y/N]", promptAtKeyRead, StringComparison.Ordinal);
+        Assert.False(promptAtKeyRead.EndsWith("\n", StringComparison.Ordinal) ||
+                     promptAtKeyRead.EndsWith("\r", StringComparison.Ordinal));
+        Assert.Contains("[y/N] yes", console.Output, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(missingDirectory));
+        Assert.True(File.Exists(path));
+    }
+
+    [Theory]
+    [InlineData('y', true, "yes")]
+    [InlineData('Y', true, "yes")]
+    [InlineData('n', false, "no")]
+    [InlineData('x', false, "no")]
+    public void AskCreateFolder_MapsSingleKeyAnswer(char key, bool expected, string expectedAnswer)
+    {
+        var console = TestConsoleFactory.Create(width: 200);
+        var keyReadCount = 0;
+
+        var result = ConfigManager.AskCreateFolder(
+            console,
+            "/tmp/config",
+            () =>
+            {
+                keyReadCount++;
+                return key;
+            });
+
+        Assert.Equal(expected, result);
+        Assert.Equal(1, keyReadCount);
+        Assert.Contains($"[y/N] {expectedAnswer}", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AskCreateFolder_NullKey_DefaultsToNo()
+    {
+        var console = TestConsoleFactory.Create(width: 200);
+
+        var result = ConfigManager.AskCreateFolder(console, "/tmp/config", () => null);
+
+        Assert.False(result);
+        Assert.Contains("[y/N] no", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Save_MissingFolder_NonInteractive_FailsBeforeWritingPrompt()
+    {
+        using var dir = new TempDir();
+        var missingDirectory = Path.Combine(dir.Path, "missing");
+        var path = Path.Combine(missingDirectory, "custom.yaml");
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var manager = new ConfigManager(
+            new CliOptions(),
+            ui,
+            null,
+            [],
+            _ => path,
+            canPromptInteractively: () => false);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => manager.Save("custom.yaml"));
+
+        Assert.Contains("create it or rerun interactively", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(string.Empty, console.Output);
+        Assert.False(Directory.Exists(missingDirectory));
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public void Save_BareFilename_UsesConfigPathResolver()
     {
         using var dir = new TempDir();

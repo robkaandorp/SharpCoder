@@ -17,6 +17,8 @@ internal sealed class ConfigManager
     private readonly HashSet<string> _liveKeys = new(StringComparer.Ordinal);
     private readonly Func<string?, string> _resolveSavePath;
     private readonly Func<string, bool> _confirmCreateFolder;
+    private readonly Func<bool> _canPromptInteractively;
+    private readonly Func<char?> _readCreateFolderKey;
     private string _activePath;
     private bool _configFileLoaded;
 
@@ -26,7 +28,9 @@ internal sealed class ConfigManager
         ConfigLoadResult? config,
         string[] args,
         Func<string?, string>? resolveSavePath = null,
-        Func<string, bool>? confirmCreateFolder = null)
+        Func<string, bool>? confirmCreateFolder = null,
+        Func<bool>? canPromptInteractively = null,
+        Func<char?>? readCreateFolderKey = null)
     {
         _options = options;
         _ui = ui;
@@ -36,6 +40,8 @@ internal sealed class ConfigManager
         _cliKeys = ScanCommandLineKeys(args);
         _resolveSavePath = resolveSavePath ?? ConfigFile.ResolveConfigPath;
         _confirmCreateFolder = confirmCreateFolder ?? ConfirmCreateFolder;
+        _canPromptInteractively = canPromptInteractively ?? CanPromptInteractively;
+        _readCreateFolderKey = readCreateFolderKey ?? ReadCreateFolderKey;
     }
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
@@ -200,12 +206,42 @@ internal sealed class ConfigManager
 
     private bool ConfirmCreateFolder(string directory)
     {
-        if (Console.IsInputRedirected || Console.IsOutputRedirected)
+        if (!_canPromptInteractively())
             throw new InvalidOperationException(
                 $"Config folder '{directory}' does not exist; create it or rerun interactively.");
-        _ui.RenderConsole.MarkupLine(CreateFolderPrompt(directory));
-        var answer = Console.ReadLine();
-        return string.Equals(answer?.Trim(), "y", StringComparison.OrdinalIgnoreCase);
+        return AskCreateFolder(_ui.RenderConsole, directory, _readCreateFolderKey);
+    }
+
+    /// <summary>
+    /// Writes the question without a trailing newline, reads one key, and echoes the result on the
+    /// same line. Only <c>y</c>/<c>Y</c> accepts; any other key (or EOF) keeps the default no.
+    /// </summary>
+    internal static bool AskCreateFolder(IAnsiConsole console, string directory, Func<char?> readKey)
+    {
+        ArgumentNullException.ThrowIfNull(console);
+        ArgumentNullException.ThrowIfNull(readKey);
+
+        console.Markup(CreateFolderPrompt(directory) + " ");
+        var key = readKey();
+        var accepted = key is 'y' or 'Y';
+        console.MarkupLine(accepted ? "[green]yes[/]" : "[red]no[/]");
+        return accepted;
+    }
+
+    private static bool CanPromptInteractively() =>
+        !Console.IsInputRedirected && !Console.IsOutputRedirected;
+
+    private static char? ReadCreateFolderKey()
+    {
+        try
+        {
+            // Intercept the key so the echoed yes/no is the only visible answer.
+            return Console.ReadKey(intercept: true).KeyChar;
+        }
+        catch (InvalidOperationException)
+        {
+            return null; // EOF or no interactive console: keep the default no.
+        }
     }
 
     /// <summary>

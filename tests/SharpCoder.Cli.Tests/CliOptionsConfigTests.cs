@@ -183,6 +183,8 @@ public class CliOptionsConfigTests
         Assert.Contains("context-tokens:", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("retain-tokens:", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("/config save [file]", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("single-key y/N prompt", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("no Enter needed", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("repl, cli, config or default", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("Bare --config", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("k/m suffixes", CliOptions.HelpText, StringComparison.Ordinal);
