@@ -404,6 +404,11 @@ public static class ChatClientFactory
     /// </summary>
     /// <param name="modelOverride">Optional model ID, optionally prefixed with a recognized provider and slash, such as <c>copilot/claude-sonnet-4.6</c>; null or empty selects provider defaults.</param>
     /// <returns>A client configured for the selected provider and model.</returns>
+    /// <remarks>
+    /// Ollama clients report native <c>prompt_eval_cached_count</c> as
+    /// <see cref="UsageDetails.CachedInputTokenCount"/> by default. No opt-in or opt-out is provided:
+    /// the bridge only observes responses and does not add anything to the request body.
+    /// </remarks>
     /// <exception cref="InvalidOperationException">Thrown when the selected Ollama Cloud provider lacks <c>OLLAMA_API_KEY</c>, the GitHub provider has no non-whitespace <c>GH_TOKEN</c>/<c>GITHUB_TOKEN</c>, the Copilot provider has no non-whitespace OAuth token or <c>GH_TOKEN</c>/<c>GITHUB_TOKEN</c>, or the resolved provider is unknown.</exception>
     public static IChatClient Create(string? modelOverride = null)
     {
@@ -416,7 +421,8 @@ public static class ChatClientFactory
                     var apiKey = Environment.GetEnvironmentVariable("OLLAMA_API_KEY");
                     if (string.IsNullOrEmpty(apiKey)) throw new InvalidOperationException("OLLAMA_API_KEY is required for ollama-cloud provider");
 
-                    var httpClient = new HttpClient(CreateOllamaHandlerChain())
+                    var cachedUsageStore = new OllamaCachedUsageStore();
+                    var httpClient = new HttpClient(CreateOllamaHandlerChain(cachedUsageStore))
                     {
                         BaseAddress = new Uri("https://ollama.com"),
                         Timeout = Timeout.InfiniteTimeSpan,
@@ -424,17 +430,19 @@ public static class ChatClientFactory
                     httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
                     model ??= Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "gpt-oss:120b";
-                    var ollamaClient = new OllamaApiClient(httpClient);
+                    var ollamaClient = new OllamaCachedUsageApiClient(httpClient);
                     ollamaClient.SelectedModel = model;
 
                     // OllamaSharp collapses ExtraHigh into "high" during ChatOptions→request
                     // mapping, so the distinction must be preserved before serialization.
                     // See OllamaExtraHighReasoningClient for the investigation and mechanism.
                     //
-                    // The wrapper is also given ownership of httpClient: OllamaSharp only disposes
-                    // an HTTP client it created itself, so an injected one would otherwise leak its
-                    // handler chain and sockets.
-                    return new OllamaExtraHighReasoningClient(ollamaClient, httpClient);
+                    // The ExtraHigh wrapper owns httpClient: OllamaSharp only disposes an HTTP client
+                    // it created itself, so an injected one would otherwise leak its handler chain
+                    // and sockets. The outer cached-usage decorator owns the inner client and thus
+                    // that whole chain through DelegatingChatClient.Dispose.
+                    return new OllamaCachedUsageAugmentingChatClient(
+                        new OllamaExtraHighReasoningClient(ollamaClient, httpClient), cachedUsageStore);
                 }
 
             case "ollama-local":
@@ -451,19 +459,22 @@ public static class ChatClientFactory
                     // routinely exceed the default. The conversion also moves HttpClient ownership
                     // to us (OllamaSharp only disposes clients it created itself), which is why the
                     // returned wrapper is handed the instance to dispose.
-                    var httpClient = new HttpClient(CreateOllamaHandlerChain())
+                    var cachedUsageStore = new OllamaCachedUsageStore();
+                    var httpClient = new HttpClient(CreateOllamaHandlerChain(cachedUsageStore))
                     {
                         BaseAddress = new Uri(url),
                         Timeout = Timeout.InfiniteTimeSpan,
                     };
 
-                    var ollamaClient = new OllamaApiClient(httpClient);
+                    var ollamaClient = new OllamaCachedUsageApiClient(httpClient);
                     ollamaClient.SelectedModel = model;
 
                     // See the ollama-cloud branch / OllamaExtraHighReasoningClient for why the
                     // ExtraHigh mapping must happen at the ChatOptions level, and why the wrapper
-                    // takes ownership of the injected httpClient.
-                    return new OllamaExtraHighReasoningClient(ollamaClient, httpClient);
+                    // takes ownership of the injected httpClient. The outer cached-usage decorator
+                    // owns that wrapper and therefore the full transport chain.
+                    return new OllamaCachedUsageAugmentingChatClient(
+                        new OllamaExtraHighReasoningClient(ollamaClient, httpClient), cachedUsageStore);
                 }
 
             case "github":
@@ -544,24 +555,39 @@ public static class ChatClientFactory
     internal const string OllamaReasoningPropertyName = "think";
 
     /// <summary>
-    /// Builds the Ollama transport chain: <c>ResilienceHandler → ReasoningEffortMappingHandler →
-    /// HttpClientHandler</c>.
+    /// Builds the Ollama transport chain: <c>OllamaCachedUsageSniffingHandler → ResilienceHandler →
+    /// ReasoningEffortMappingHandler → HttpClientHandler</c>.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// This is defence-in-depth only. The load-bearing ExtraHigh mechanism for Ollama is
-    /// <see cref="OllamaExtraHighReasoningClient"/>, which acts at the <see cref="ChatOptions"/>
-    /// level — see that type for the full investigation. The handler still runs so that a
-    /// hand-built body (or a future OllamaSharp that emits the canonical <c>extra_high</c> value,
-    /// or a <c>reasoning_effort</c>/<c>reasoning.effort</c> property) is normalized too. It never
-    /// rewrites <c>"high"</c>, which is indistinguishable from a genuine
+    /// The cache-usage handler sits outside the resilience handler and observes the single response
+    /// that resilience ultimately returns. Failed retry attempts are not inspected, so their missing
+    /// or stale usage cannot overwrite the successful attempt's observation. It only reads the
+    /// response and never changes the request body. See <see cref="OllamaCachedUsageSniffingHandler"/>.
+    /// </para>
+    /// <para>
+    /// The reasoning handler is defence-in-depth only. The load-bearing ExtraHigh mechanism for
+    /// Ollama is <see cref="OllamaExtraHighReasoningClient"/>, which acts at the
+    /// <see cref="ChatOptions"/> level — see that type for the full investigation. The handler still
+    /// runs so that a hand-built body (or a future OllamaSharp that emits the canonical
+    /// <c>extra_high</c> value, or a <c>reasoning_effort</c>/<c>reasoning.effort</c> property) is
+    /// normalized too. It never rewrites <c>"high"</c>, which is indistinguishable from a genuine
     /// <see cref="ReasoningEffort.High"/> request.
     /// </para>
     /// </remarks>
-    private static HttpMessageHandler CreateOllamaHandlerChain() =>
-        CreateResilientHandler(BuildHandlerChain(
+    private static HttpMessageHandler CreateOllamaHandlerChain(OllamaCachedUsageStore cachedUsageStore) =>
+        CreateResilientHandlerWithCacheSniffing(BuildHandlerChain(
             new ReasoningEffortMappingHandler(OllamaExtraHighMapping, customPropertyName: OllamaReasoningPropertyName),
-            new HttpClientHandler()));
+            new HttpClientHandler()), cachedUsageStore);
+
+    /// <summary>
+    /// Composes the resilience handler with the always-enabled cache-usage sniffer as its outermost
+    /// link. The sniffer therefore sees the final response chosen by resilience, not failed attempts
+    /// that were retried away.
+    /// </summary>
+    private static HttpMessageHandler CreateResilientHandlerWithCacheSniffing(
+        HttpMessageHandler innerHandler, OllamaCachedUsageStore cachedUsageStore)
+        => new OllamaCachedUsageSniffingHandler(cachedUsageStore, CreateResilientHandler(innerHandler));
 
     /// <summary>
     /// Composes an <see cref="HttpMessageHandler"/> chain from outermost to innermost without
@@ -1057,31 +1083,38 @@ public static class ChatClientFactory
             useResponsesApi, extraHighMapping, terminalHandler, out copilotHandler, retryDelay, endpointToken);
 
     /// <summary>
-    /// Test seam: builds the FULL production Ollama client stack —
-    /// <see cref="OllamaExtraHighReasoningClient"/> over an <see cref="OllamaApiClient"/> whose
-    /// transport is the production handler chain (resilience → reasoning-effort mapping) — but with
-    /// an injectable terminal handler, so the real
+    /// Test seam: builds the FULL production Ollama client stack — cached-usage decorator →
+    /// <see cref="OllamaExtraHighReasoningClient"/> → <see cref="OllamaApiClient"/> — whose transport
+    /// is the production handler chain (cache sniffing → resilience → reasoning-effort mapping), but
+    /// with an injectable terminal handler, so the real
     /// <c>ChatOptions → OllamaApiClient → handler → terminal</c> path can be exercised offline.
     /// </summary>
     /// <param name="model">The model to select on the underlying client.</param>
     /// <param name="terminalHandler">The innermost handler that replaces the real transport.</param>
-    internal static IChatClient CreateOllamaClientForTest(string model, HttpMessageHandler terminalHandler)
+    /// <param name="store">
+    /// Optional per-call observation store, allowing tests to inspect correlation cleanup. Production
+    /// always creates one store per client; the workaround itself is never optional.
+    /// </param>
+    internal static IChatClient CreateOllamaClientForTest(
+        string model, HttpMessageHandler terminalHandler, OllamaCachedUsageStore? store = null)
     {
         ArgumentNullException.ThrowIfNull(terminalHandler);
+        store ??= new OllamaCachedUsageStore();
 
-        var httpClient = new HttpClient(CreateResilientHandler(BuildHandlerChain(
+        var httpClient = new HttpClient(CreateResilientHandlerWithCacheSniffing(BuildHandlerChain(
             new ReasoningEffortMappingHandler(OllamaExtraHighMapping, customPropertyName: OllamaReasoningPropertyName),
-            terminalHandler)))
+            terminalHandler), store))
         {
             BaseAddress = new Uri("http://localhost:11434"),
             Timeout = Timeout.InfiniteTimeSpan,
         };
 
-        var ollamaClient = new OllamaApiClient(httpClient);
+        var ollamaClient = new OllamaCachedUsageApiClient(httpClient);
         ollamaClient.SelectedModel = model;
 
         // Mirror production ownership so disposal behaviour is exercised by tests too.
-        return new OllamaExtraHighReasoningClient(ollamaClient, httpClient);
+        return new OllamaCachedUsageAugmentingChatClient(
+            new OllamaExtraHighReasoningClient(ollamaClient, httpClient), store);
     }
 
     /// <summary>

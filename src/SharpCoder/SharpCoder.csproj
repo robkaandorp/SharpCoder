@@ -22,6 +22,7 @@
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
     <InternalsVisibleTo Include="SharpCoder.Tests" />
+    <InternalsVisibleTo Include="SharpCoder.Providers.Tests" />
   </ItemGroup>
 
   <ItemGroup>

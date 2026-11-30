@@ -149,4 +149,28 @@ public class ConfigurationTableTests
         Assert.Contains($"100{separator}000", console.Output);
         Assert.DoesNotContain($"160{separator}000", console.Output);
     }
+
+    [Fact]
+    public void ShowSessionStats_WithReportedCachedInputTokens_ShowsCumulativeCachedRow()
+    {
+        var console = TestConsoleFactory.Create(width: 120);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var session = SharpCoder.AgentSession.Create("cached-usage-test");
+        session.Usage.Add(new SharpCoder.UsageEvent(
+            SharpCoder.UsageSource.Agent,
+            "ollama-cloud/test",
+            new SharpCoder.TokenUsage
+            {
+                InputTokens = 9_000,
+                OutputTokens = 100,
+                CachedInputTokens = 4_096,
+                Calls = 2,
+                CachedInputReportedCalls = 2,
+            }));
+
+        ui.ShowSessionStats(session);
+
+        Assert.Contains("Cached input", console.Output);
+        Assert.Contains($"4{CultureInfo.CurrentCulture.NumberFormat.NumberGroupSeparator}096", console.Output);
+    }
 }

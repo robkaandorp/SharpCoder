@@ -432,6 +432,9 @@ public sealed class ConsoleUi
         table.AddRow("Messages", session.MessageHistory.Count.ToString());
         table.AddRow("Tool calls", session.TotalToolCalls.ToString());
         table.AddRow("Tokens in / out", $"{session.InputTokensUsed:n0} / {session.OutputTokensUsed:n0}");
+        var cumulative = session.Usage.Total;
+        if (cumulative.CachedInputReportedCalls > 0)
+            table.AddRow("Cached input", $"{cumulative.CachedInputTokens:n0} tokens ({cumulative.CachedInputReportedCalls:n0} call(s) reported)");
         table.AddRow("Context window", $"{effectiveContext:n0} tokens (compacts at ~{(long)(effectiveContext * threshold):n0})");
         table.AddRow("Last known context", session.LastKnownContextTokens > 0 ? $"{session.LastKnownContextTokens:n0} tokens" : "unknown");
         table.AddRow("Created", session.CreatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
