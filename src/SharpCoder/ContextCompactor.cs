@@ -11,24 +11,63 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace SharpCoder;
 
 /// <summary>
-/// Compacts conversation history by summarizing old messages when context approaches token limits.
-/// Preserves the system prompt and recent messages, replacing older ones with a summary.
+/// Compacts conversation history when context approaches token limits.
+/// <para>
+/// When attached to an agent loop with no dedicated compaction model (the default), the session
+/// is replayed verbatim as the provider's cached prompt prefix and the model's summary replaces the
+/// whole history, with the first user request restored. When a dedicated compaction client is used —
+/// or when a host constructs this compactor directly — the bounded path summarizes old messages
+/// into a flattened prompt and preserves the system prompt and recent messages instead.
+/// </para>
 /// </summary>
 public sealed class ContextCompactor
 {
     private readonly IChatClient _client;
     private readonly ILogger _logger;
 
+    /// <summary>
+    /// True when this compactor uses the same client as the agent loop, so its requests can reuse
+    /// the provider's cached prompt prefix. Set by <see cref="CodingAgent"/> only when no dedicated
+    /// <see cref="AgentOptions.CompactionClient"/> was configured — in that case cache-friendly
+    /// compaction is the ONLY mode, not an option.
+    /// </summary>
+    private readonly bool _sharesClientWithAgent;
+
     /// <summary>Prefix identifying an assistant message that replaces compacted history.</summary>
     private const string SummaryHeaderPrefix = "[CONTEXT SUMMARY";
+
+    /// <summary>Instruction appended after the replayed history on the cache-friendly path.</summary>
+    private const string CacheFriendlyInstruction =
+        "Replace the conversation above with a compact summary of it. " +
+        "Preserve key decisions and their rationale, important findings, the current state and progress, " +
+        "unresolved issues and pending work, and any file paths or code changes mentioned. " +
+        "Ignore tool call mechanics (names, arguments, raw results) except where the outcome matters. " +
+        "Reply with the summary only — no preamble, no headings, no meta-commentary.";
 
     /// <summary>Creates a compactor that uses the specified chat client for summaries.</summary>
     /// <param name="client">The chat client used to generate summaries.</param>
     /// <param name="logger">Optional logger for compaction diagnostics; when <see langword="null"/>, logging is disabled.</param>
     public ContextCompactor(IChatClient client, ILogger? logger = null)
+        : this(client, logger, sharesClientWithAgent: false)
+    {
+    }
+
+    /// <summary>
+    /// Creates a compactor that uses the specified chat client for summaries and records whether
+    /// that client is shared with the agent loop. A shared client always uses cache-friendly
+    /// auto-compaction; a dedicated or host-supplied client uses the bounded summarization path.
+    /// </summary>
+    /// <param name="client">The chat client used to generate summaries.</param>
+    /// <param name="logger">Optional logger for compaction diagnostics.</param>
+    /// <param name="sharesClientWithAgent">
+    /// True when <paramref name="client"/> is the main agent client, i.e. no dedicated compaction
+    /// client was configured. Direct/host-initiated constructions leave this <c>false</c>.
+    /// </param>
+    internal ContextCompactor(IChatClient client, ILogger? logger, bool sharesClientWithAgent)
     {
         _client = client;
         _logger = logger ?? NullLogger.Instance;
+        _sharesClientWithAgent = sharesClientWithAgent;
     }
 
     /// <summary>
@@ -62,6 +101,12 @@ public sealed class ContextCompactor
     /// <summary>
     /// Compact message history if estimated tokens exceed the threshold.
     /// Returns true if compaction was performed.
+    /// <para>
+    /// On a compactor created by <see cref="CodingAgent"/> without a dedicated compaction model,
+    /// this uses the cache-friendly replay path (one summary call, whole history replaced). A
+    /// directly constructed compactor, or one with a dedicated client, uses the bounded path
+    /// described below.
+    /// </para>
     /// <para>
     /// The summarisation call (or calls, when the old history is summarized in chunks) is recorded
     /// with <see cref="UsageSource.Compaction"/> into <paramref name="session"/>'s cumulative usage
@@ -101,10 +146,36 @@ public sealed class ContextCompactor
     /// <paramref name="recorder"/> (creating its own when <c>null</c>), so compaction performed
     /// during an agent execution also appears in that execution's <see cref="AgentResult.TokenUsage"/>.
     /// </summary>
+    internal Task<bool> CompactIfNeededAsync(
+        AgentSession session,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        CancellationToken ct)
+        => CompactIfNeededAsync(session, options, recorder, chatOptions: null, ct);
+
+    /// <summary>
+    /// Internal compaction entry point that additionally carries the agent execution's
+    /// <see cref="ChatOptions"/>, so the cache-friendly path can reproduce the exact cached prefix
+    /// (tool definitions and instructions included).
+    /// </summary>
+    internal Task<bool> CompactIfNeededAsync(
+        AgentSession session,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatOptions? chatOptions,
+        CancellationToken ct)
+        => CompactIfNeededAsync(session, options, recorder, chatOptions, systemPrompt: null, ct);
+
+    /// <summary>
+    /// Internal compaction entry point carrying both the execution's <see cref="ChatOptions"/> and
+    /// its built system prompt, so the cache-friendly path can reproduce the exact cached prefix.
+    /// </summary>
     internal async Task<bool> CompactIfNeededAsync(
         AgentSession session,
         AgentOptions options,
         UsageRecorder? recorder,
+        ChatOptions? chatOptions,
+        string? systemPrompt,
         CancellationToken ct)
     {
         if (!options.EnableAutoCompaction) return false;
@@ -115,6 +186,10 @@ public sealed class ContextCompactor
             : session.EstimatedContextTokens;
 
         if (estimated < threshold) return false;
+
+        if (UseProviderCache())
+            return await CompactWithProviderCacheAsync(
+                session, options, recorder, chatOptions, null, systemPrompt, ct);
 
         var startIndex = FindStartIndex(session.MessageHistory);
         if (session.MessageHistory.Count - startIndex <= options.CompactionRetainRecent)
@@ -489,7 +564,8 @@ public sealed class ContextCompactor
         AgentOptions options,
         UsageRecorder? recorder,
         CancellationToken ct)
-        => CompactIfNeededAsync(session, messages, options, recorder, protectedMessage: null, ct);
+        => CompactIfNeededAsync(session, messages, options, recorder, protectedMessage: null,
+            chatOptions: null, ct);
 
     /// <summary>
     /// Streaming-tool-loop overload that additionally preserves <paramref name="protectedMessage"/>
@@ -498,12 +574,27 @@ public sealed class ContextCompactor
     /// user task. Direct callers of the public live-list overload pass <c>null</c> and retain the
     /// existing behavior.
     /// </summary>
+    internal Task<bool> CompactIfNeededAsync(
+        AgentSession? session,
+        IList<ChatMessage> messages,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatMessage? protectedMessage,
+        CancellationToken ct)
+        => CompactIfNeededAsync(session, messages, options, recorder, protectedMessage,
+            chatOptions: null, ct);
+
+    /// <summary>
+    /// Streaming-tool-loop entry point used by <see cref="CodingAgent"/>; carries the execution's
+    /// <see cref="ChatOptions"/> for the cache-friendly path.
+    /// </summary>
     internal async Task<bool> CompactIfNeededAsync(
         AgentSession? session,
         IList<ChatMessage> messages,
         AgentOptions options,
         UsageRecorder? recorder,
         ChatMessage? protectedMessage,
+        ChatOptions? chatOptions,
         CancellationToken ct)
     {
         if (!options.EnableAutoCompaction) return false;
@@ -533,6 +624,14 @@ public sealed class ContextCompactor
 
         var threshold = (long)(options.MaxContextTokens * options.CompactionThreshold);
         if (estimated < threshold) return false;
+
+        if (UseProviderCache())
+        {
+            // The live list already starts with the system prompt; the cache-friendly call replays
+            // it as-is. The active user turn is restored by CompactWithProviderCacheAsync.
+            return await CompactWithProviderCacheAsync(
+                session, options, recorder, chatOptions, messages, systemPrompt: null, ct, protectedMessage);
+        }
 
         // Count non-system messages
         int nonSystemCount = messages.Count - startIndex;
@@ -636,6 +735,180 @@ public sealed class ContextCompactor
     private static bool IsContextSummary(ChatMessage message) =>
         message.Role == ChatRole.Assistant &&
         message.Text?.StartsWith(SummaryHeaderPrefix, StringComparison.Ordinal) == true;
+
+    /// <summary>
+    /// True when this compaction should reuse the provider's cached prompt prefix instead of
+    /// building a separate (flattened) summarization prompt. This is the ONLY mode when the
+    /// compactor shares the agent's own client (no dedicated compaction model was configured):
+    /// that client has a cached prefix to reuse, whereas a dedicated compaction model does not.
+    /// <para>
+    /// <c>_sharesClientWithAgent</c> was captured at construction, when <see cref="CodingAgent"/>
+    /// chose <c>options.CompactionClient ?? client</c>, so later mutations of the options object
+    /// cannot switch the strategy. Directly constructed compactors (public API, host-initiated
+    /// compaction) are not attached to an agent loop and keep the bounded path.
+    /// </para>
+    /// </summary>
+    private bool UseProviderCache() => _sharesClientWithAgent;
+
+    /// <summary>
+    /// Cache-friendly compaction: replays the exact conversation to the main model, appends one
+    /// instruction, and stores the model's reply as the whole history (plus the first user request).
+    /// No message is truncated, reordered or flattened, so the provider can serve the prefix from
+    /// its prompt cache.
+    /// </summary>
+    /// <param name="session">Session to rewrite; may be <c>null</c> on the mid-loop path.</param>
+    /// <param name="options">Agent options.</param>
+    /// <param name="recorder">Execution-local usage recorder.</param>
+    /// <param name="chatOptions">
+    /// The agent execution's chat options (system instructions and tool definitions). Reproduced
+    /// on the summary call so the cached prefix is byte-identical; <c>null</c> for direct calls.
+    /// </param>
+    /// <param name="liveMessages">
+    /// The live request list from a streaming tool loop, when one is available. It is rewritten
+    /// in place on success. When <c>null</c>, the session's history is used to build the request.
+    /// </param>
+    /// <param name="systemPrompt">
+    /// The system prompt the agent execution sent, used to rebuild the cached prefix for
+    /// session-only compactions. Ignored when <paramref name="liveMessages"/> is supplied.
+    /// </param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <param name="protectedMessage">
+    /// An already-materialized active user turn whose exact instance must survive the rewrite;
+    /// falls back to the first user message of the replayed history.
+    /// </param>
+    private async Task<bool> CompactWithProviderCacheAsync(
+        AgentSession? session,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatOptions? chatOptions,
+        IList<ChatMessage>? liveMessages,
+        string? systemPrompt,
+        CancellationToken ct,
+        ChatMessage? protectedMessage = null)
+    {
+        // Build the request from the most authoritative list available. The live list already
+        // includes the current in-flight turn; a session-only call does not, so the existing
+        // history is replayed verbatim.
+        IList<ChatMessage> replay = liveMessages is not null
+            ? new List<ChatMessage>(liveMessages)
+            : session is not null
+                ? PrependSystemPrompt(session.MessageHistory,
+                    systemPrompt ?? BuildSystemInstructions(chatOptions))
+                : new List<ChatMessage>();
+
+        if (replay.Count == 0) return false;
+
+        // "Restore the first user request": keep the ORIGINAL message object, with its text and
+        // attachments, rather than a rewritten copy. Prefer the explicitly protected active turn.
+        var firstUserMessage = protectedMessage
+            ?? FirstUserMessage(replay)
+            ?? (session is not null ? FirstUserMessage(session.MessageHistory) : null);
+        if (firstUserMessage is null) return false;
+
+        var request = new List<ChatMessage>(replay.Count + 1);
+        request.AddRange(replay);
+        request.Add(new ChatMessage(ChatRole.User, CacheFriendlyInstruction));
+
+        // Capture the pre-compaction size BEFORE any state is rewritten, so OnCompacted reports a
+        // real reduction rather than the same value for "before" and "after".
+        var tokensBefore = EstimateTokens(replay);
+        var messagesBefore = replay.Count;
+
+        _logger.LogInformation(
+            "Cache-friendly context compaction: replaying {Messages} messages verbatim (~{Tokens} tokens)",
+            request.Count, tokensBefore);
+
+        options.OnCompacting?.Invoke();
+
+        try
+        {
+            var response = await CreateRecordingClient(ResolveRecorder(recorder, session, options))
+                .GetResponseAsync(request, chatOptions, ct).ConfigureAwait(false);
+
+            var summary = response.Text;
+            if (string.IsNullOrWhiteSpace(summary))
+            {
+                _logger.LogWarning("Cache-friendly compaction returned no summary; history left unchanged");
+                return false;
+            }
+
+            // The summary is an assistant message, so the next request has a valid alternation.
+            var compacted = new List<ChatMessage>(2)
+            {
+                new ChatMessage(ChatRole.Assistant, $"{SummaryHeaderPrefix} — conversation summarized]\n{summary}"),
+                firstUserMessage
+            };
+
+            if (liveMessages is not null)
+            {
+                // Preserve any leading system messages of the live request; drop everything else.
+                var startIndex = FindStartIndex(liveMessages);
+                while (liveMessages.Count > startIndex)
+                    liveMessages.RemoveAt(liveMessages.Count - 1);
+                foreach (var msg in compacted)
+                    liveMessages.Add(msg);
+            }
+
+            if (session is not null)
+            {
+                // A stored leading system message is part of the cached prefix and must survive.
+                var prefix = session.MessageHistory.Take(FindStartIndex(session.MessageHistory)).ToList();
+                var newHistory = liveMessages is not null
+                    ? liveMessages.Skip(FindStartIndex(liveMessages))
+                    : compacted;
+                session.MessageHistory = new List<ChatMessage>(prefix.Concat(newHistory));
+                session.LastKnownContextTokens = 0;
+            }
+
+            var tokensAfter = EstimateTokens(compacted);
+            options.OnCompacted?.Invoke(new CompactionResult(
+                tokensBefore, tokensAfter, messagesBefore, compacted.Count));
+
+            _logger.LogInformation(
+                "Cache-friendly compaction complete: {OldCount} messages replaced by a summary and the first user request",
+                messagesBefore);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Caller cancellation: state has not been mutated.
+            throw;
+        }
+        catch (System.Exception ex)
+        {
+            _logger.LogWarning(ex, "Cache-friendly context compaction failed, continuing with full history");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Returns the replay list with a leading system message built from the execution's
+    /// <see cref="ChatOptions.Instructions"/>, when any. Session history does not store the system
+    /// prompt, so this reconstructs the same prefix the agent would send.
+    /// </summary>
+    private static IList<ChatMessage> PrependSystemPrompt(
+        IList<ChatMessage> history, string? instructions)
+    {
+        var result = new List<ChatMessage>(history.Count + 1);
+        if (!string.IsNullOrEmpty(instructions))
+            result.Add(new ChatMessage(ChatRole.System, instructions!));
+        foreach (var msg in history)
+            result.Add(msg);
+        return result;
+    }
+
+    /// <summary>System instructions the agent execution sent, if available.</summary>
+    private static string? BuildSystemInstructions(ChatOptions? chatOptions)
+        => chatOptions?.Instructions;
+
+    /// <summary>First user message of a list, or <c>null</c> when there is none.</summary>
+    private static ChatMessage? FirstUserMessage(IList<ChatMessage> messages)
+    {
+        foreach (var msg in messages)
+            if (msg.Role == ChatRole.User && !string.IsNullOrWhiteSpace(msg.Text))
+                return msg;
+        return null;
+    }
 
     /// <summary>
     /// Core compaction logic: computes the split, invokes the LLM to summarize the old messages,

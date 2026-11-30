@@ -318,9 +318,26 @@ public sealed class AgentOptions
 
     /// <summary>
     /// Optional <see cref="IChatClient"/> to use for context compaction summaries.
-    /// When <c>null</c>, the main agent client is used (default behavior).
-    /// Set this to a cheaper/faster model to avoid consuming the main model's
-    /// rate limit or context window during compaction.
+    /// <para>
+    /// When <c>null</c> (the default), compaction uses the main agent client and reuses the
+    /// provider's prompt cache: automatic compaction replays the whole session verbatim as the
+    /// cached prefix, appends only a summary instruction, and stores the model's reply as the new
+    /// history (an assistant summary followed by the original first user request). No flattened
+    /// summary prompt, retained tail, chunking or tool-result elision is used, and the conversation
+    /// plus the summary must fit in <see cref="MaxContextTokens"/> — normally the case because
+    /// auto-compaction triggers at <see cref="CompactionThreshold"/>. This is cheaper and faster on
+    /// providers with automatic prompt caching.
+    /// </para>
+    /// <para>
+    /// Set this to a dedicated model to get the bounded, flattened summarization path instead
+    /// (a dedicated model has no cached prefix to reuse). That path retains recent messages and
+    /// supports chunking via <see cref="CompactionMaxTokens"/>.
+    /// </para>
+    /// <para>
+    /// Regardless of this setting, explicit <c>ForceCompactAsync</c> calls and context-overflow
+    /// recovery use the bounded path: an overflow proves the full context does not fit, so
+    /// replaying it verbatim cannot help.
+    /// </para>
     /// </summary>
     public IChatClient? CompactionClient { get; set; }
 
