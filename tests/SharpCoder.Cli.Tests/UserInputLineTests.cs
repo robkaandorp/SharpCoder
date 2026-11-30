@@ -18,9 +18,11 @@ public class UserInputLineTests
     private const string BrightWhiteText = "\x1b[97m";
     private const string Reset = "\x1b[0m";
     private const string EraseToEndOfLine = "\x1b[0K";
-    private const string ReplInputBlankLine = "\r\n";
+    // Spectre renders line breaks as Environment.NewLine (CRLF on Windows, LF on Linux),
+    // so the expected blank separator must not be hard-coded to Windows CRLF.
+    private static readonly string ReplInputBlankLine = Environment.NewLine;
     private const string ClearSubmittedLine = Reset + EraseToEndOfLine;
-    private const string SubmittedLineSeparator = ClearSubmittedLine + ReplInputBlankLine;
+    private static readonly string SubmittedLineSeparator = ClearSubmittedLine + ReplInputBlankLine;
 
     private static TestConsole InteractiveConsole(
         int width = 100,

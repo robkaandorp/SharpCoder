@@ -39,9 +39,10 @@ public sealed class ConsoleUi
     // Erase from the cursor to the end of the row. After Enter the cursor is at column zero,
     // so this clears the terminal's newly created line with the default background.
     private const string EraseToEndOfLine = "\x1b[0K";
-    // One explicit CRLF after a submitted input leaves a blank, default-background row before
-    // the next prompt or agent output. Raw writes are not translated by the console host.
-    private const string ReplInputBlankLine = "\r\n";
+    // One blank, default-background row before the next prompt or agent output. Spectre's
+    // widget renderer emits line breaks using the host newline, so use Environment.NewLine
+    // instead of a hard-coded CRLF: Windows gets CRLF, Linux/macOS get LF.
+    private static readonly string ReplInputBlankLine = Environment.NewLine;
 
     private static string ReplInputBackground(ColorSystem colorSystem) =>
         colorSystem == ColorSystem.TrueColor
