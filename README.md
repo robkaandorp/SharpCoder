@@ -508,6 +508,18 @@ sharpcoder chat                                # interactive REPL (default)
 
 Prerelease `develop` builds: `dotnet tool install -g SharpCoder.Cli --prerelease` (or pin `--version 0.25.0-beta.N`). Run once without installing on SDK 10+: `dnx SharpCoder.Cli -- --help`. To pin a version per repository, use `dotnet new tool-manifest` + `dotnet tool install SharpCoder.Cli` + `dotnet tool run sharpcoder`. Update or remove with `dotnet tool update -g SharpCoder.Cli` / `dotnet tool uninstall -g SharpCoder.Cli`. The tool package bundles the library and provider assemblies, so it has no NuGet dependency on the library packages. Full install notes and requirements are in [`src/SharpCoder.Cli/README.md`](src/SharpCoder.Cli/README.md), which is also the package readme on NuGet.
 
+#### Standalone binaries (GitHub Releases)
+
+Every `vX.Y.Z` tag also publishes six self-contained, single-file archives on the [GitHub Releases page](https://github.com/robkaandorp/SharpCoder/releases), built by `.github/workflows/github-release.yml`. The archives are named `sharpcoder-<version>-<rid>.zip` for `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64` and `osx-arm64`. Each contains one executable (`sharpcoder.exe` or `sharpcoder`), the CLI readme and the MIT license. **No .NET SDK or runtime is needed** — extract it and put the binary on your `PATH`:
+
+```bash
+unzip sharpcoder-0.25.0-linux-x64.zip
+chmod +x sharpcoder        # if the archive did not preserve the executable bit
+./sharpcoder --help
+```
+
+Verify downloads with the release's `SHA256SUMS` asset (`sha256sum -c SHA256SUMS`). These binaries bundle the runtime, so they are ~85–95 MB each (a framework-dependent single file would be ~12 MB but needs .NET 11 installed); use the [.NET tool](#install-the-net-tool) when size matters more than a standalone install. The binaries are currently **unsigned**: Windows SmartScreen may warn, and macOS Gatekeeper may require `xattr -d com.apple.quarantine sharpcoder` before the first run. `develop` prereleases are published to NuGet only — zips are produced for tags, or on demand via the workflow's `workflow_dispatch` input with an existing tag. Code signing/notarization and OS package-manager manifests are follow-up work.
+
 #### Run from source
 
 ```bash

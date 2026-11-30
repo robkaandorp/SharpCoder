@@ -57,7 +57,9 @@ There is no separate lint step — `TreatWarningsAsErrors` is enabled across the
 solution's projects, so any new warning fails the build. CI
 (`.github/workflows/nuget-publish.yml`) runs restore → build → test → CLI tool
 pack (validation) on `ubuntu-latest` with the .NET 11 SDK; the publish job adds
-a local-feed tool install smoke test before pushing to NuGet.
+a local-feed tool install smoke test before pushing to NuGet. Tag pushes also
+run `.github/workflows/github-release.yml`, which cross-publishes six RIDs as
+self-contained single-file zips and attaches them to the GitHub Release.
 
 ## Architecture (the big picture)
 
@@ -147,6 +149,12 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   and breaks restore. Tool packages bundle their project references, so the CLI
   package has no dependency on the library packages. CI builds and packs with
   the same `--version-suffix` so `sharpcoder --version` matches the package.
+- **Two CLI distribution channels:** the NuGet tool (above) for SDK users, and
+  `github-release.yml` for `v*` tags, producing self-contained single-file
+  `sharpcoder-<version>-<rid>.zip` archives plus `SHA256SUMS` for six RIDs.
+  Keep the RID list, archive naming and README install notes in sync; the
+  release job needs `contents: write` and uploads with `--clobber` so a
+  `workflow_dispatch` re-run replaces assets.
 - **CLI output/input:** all CLI output goes through `SpectreWidgets` as
   `IRenderable` widgets — including blank lines, plain stderr diagnostics, and
   raw terminal-control frames — and always uses the injected `IAnsiConsole`.
@@ -175,7 +183,8 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
 
 - Push to `develop` → CI publishes `-beta.<run_number>` prereleases of all three
   packages (`SharpCoder`, `SharpCoder.Providers`, `SharpCoder.Cli` tool) to NuGet.
-- Tag `vX.Y.Z` on `main`/`master` → CI publishes the clean `X.Y.Z` packages.
+- Tag `vX.Y.Z` on `main`/`master` → CI publishes the clean `X.Y.Z` packages
+  and creates/updates a GitHub Release with six standalone zip assets.
 - Before pushing, the publish job installs the CLI tool package from its local
   `./nupkg` feed into `./tools` and checks `sharpcoder --version`.
 - Never commit a populated `<VersionSuffix>`; let CI provide it.

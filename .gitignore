@@ -484,3 +484,8 @@ $RECYCLE.BIN/
 runs/
 .scratch/
 .session/
+
+# GitHub Release binary staging (see .github/workflows/github-release.yml)
+/publish/
+/stage/
+/dist/

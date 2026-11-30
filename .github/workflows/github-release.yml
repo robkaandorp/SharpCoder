@@ -1,0 +1,155 @@
+name: Publish GitHub Release Binaries
+
+# Phase 2 of CLI distribution: standalone, single-file archives attached to
+# each vX.Y.Z release. Phase 1 (the SharpCoder.Cli .NET tool on NuGet) stays in
+# nuget-publish.yml; these zips are for machines without the .NET SDK/runtime.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build release assets for (e.g. v0.25.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Resolve version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=${TAG#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building $TAG (version $version) for ${{ matrix.rid }}"
+
+      - name: Ensure zip is available
+        run: |
+          if ! command -v zip >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zip unzip
+          fi
+
+      # Self-contained + single-file: one executable per RID, no .NET runtime
+      # required. -p:Version makes `sharpcoder --version` match the tag.
+      - name: Publish single-file binary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet publish src/SharpCoder.Cli/SharpCoder.Cli.csproj \
+            --configuration Release \
+            --runtime ${{ matrix.rid }} \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:Version="$VERSION" \
+            --output ./publish \
+            --nologo
+
+      - name: Package archive
+        env:
+          RID: ${{ matrix.rid }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist
+          if [[ "$RID" == win-* ]]; then
+            published=SharpCoder.Cli.exe
+            binary=sharpcoder.exe
+          else
+            published=SharpCoder.Cli
+            binary=sharpcoder
+            chmod +x "./publish/$published"
+          fi
+          cp "./publish/$published" "stage/$binary"
+          cp LICENSE stage/LICENSE
+          cp src/SharpCoder.Cli/README.md stage/README.md
+          (cd stage && zip -9 "../dist/sharpcoder-$VERSION-$RID.zip" *)
+          ls -lh dist
+
+      # The Linux x64 build can actually be executed on this runner, so verify
+      # the single-file binary and that the archive keeps it runnable.
+      - name: Smoke test the binary and archive (linux-x64)
+        if: matrix.rid == 'linux-x64'
+        run: |
+          set -euo pipefail
+          ./stage/sharpcoder --version
+          mkdir -p verify
+          (cd verify && unzip -q ../dist/*.zip)
+          if [[ ! -x verify/sharpcoder ]]; then
+            echo "::warning::archive lost the executable bit; users must run chmod +x"
+            chmod +x verify/sharpcoder
+          fi
+          ./verify/sharpcoder --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sharpcoder-${{ matrix.rid }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create/update release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets"
+          elif [[ "$TAG" == *-* ]]; then
+            gh release create "$TAG" --title "$TAG" --generate-notes --prerelease
+          else
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --clobber

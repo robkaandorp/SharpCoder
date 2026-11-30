@@ -44,6 +44,10 @@ dotnet tool update --global SharpCoder.Cli
 dotnet tool uninstall --global SharpCoder.Cli
 ```
 
+## Standalone binaries
+
+No .NET SDK or runtime installed? Every `vX.Y.Z` [GitHub Release](https://github.com/robkaandorp/SharpCoder/releases) ships six self-contained, single-file zips named `sharpcoder-<version>-<rid>.zip` (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`). Unzip and put `sharpcoder` / `sharpcoder.exe` on your `PATH`; on Unix run `chmod +x sharpcoder` if the executable bit was lost. Verify downloads with the release's `SHA256SUMS`. The binaries are unsigned, so Windows SmartScreen and macOS Gatekeeper may warn on first launch (`xattr -d com.apple.quarantine sharpcoder` on macOS).
+
 ## Quick start
 
 ```bash
