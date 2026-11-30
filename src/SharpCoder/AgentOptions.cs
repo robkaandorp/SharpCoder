@@ -197,6 +197,26 @@ public sealed class AgentOptions
     /// </summary>
     public Action<CompactionResult>? OnCompacted { get; set; }
 
+    /// <summary>
+    /// Optional additive async hook fired by <see cref="ContextCompactor"/> for every compaction
+    /// attempt on all paths (threshold, live-list mid-loop, context-overflow recovery, host-triggered
+    /// and elision-only compaction). It receives a <see cref="CompactionCheckpointPhase.Before"/>
+    /// snapshot with a deep copy of the authoritative, system-prompt-free history plus a detached
+    /// <see cref="AgentSession"/>, and a matching <see cref="CompactionCheckpointPhase.After"/>
+    /// snapshot carrying the compacted history and a <see cref="CompactionResult"/>. A failed or
+    /// cancelled compaction produces an <c>After</c> snapshot with a null result and a bounded
+    /// <see cref="CompactionCheckpoint.Error"/>.
+    /// <para>
+    /// Unlike the synchronous <see cref="OnCompacting"/>/<see cref="OnCompacted"/> UI callbacks,
+    /// this hook carries the exact live history — including tool-loop messages not yet written back
+    /// to <see cref="AgentSession.MessageHistory"/> — so a host can persist a complete
+    /// pre-compaction checkpoint. Exceptions thrown by the hook are caught and logged; they never
+    /// fail the agent turn. Handlers must be safe to call from a streaming loop, potentially several
+    /// times in one turn.
+    /// </para>
+    /// </summary>
+    public Func<CompactionCheckpoint, CancellationToken, ValueTask>? OnCompactionCheckpointAsync { get; set; }
+
     /// <summary>Logger used for agent, tool, and compaction diagnostics; defaults to <see cref="NullLogger.Instance"/>.</summary>
     public ILogger Logger { get; set; } = NullLogger.Instance;
 

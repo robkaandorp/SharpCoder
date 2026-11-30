@@ -46,6 +46,25 @@ public class ConsoleUiWidgetTests
     }
 
     [Fact]
+    public void Warning_WritesPlainStderrWidgetAndLeavesRenderedOutputUntouched()
+    {
+        using var diagnostics = new StringWriter();
+        var console = TestConsoleFactory.Create(width: 120);
+        var ui = new ConsoleUi
+        {
+            RenderConsole = console,
+            StatusErrorWriter = diagnostics,
+        };
+
+        ui.Warning("checkpoint failed [details]");
+
+        var text = diagnostics.ToString();
+        Assert.Equal(string.Empty, console.Output);
+        Assert.Contains("warning: checkpoint failed [details]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain('\u001B', text);
+    }
+
+    [Fact]
     public void Compacted_RawMode_WritesPlainDiagnosticsThroughWidgetConsole()
     {
         using var diagnostics = new StringWriter();

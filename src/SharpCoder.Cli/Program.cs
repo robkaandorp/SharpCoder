@@ -94,10 +94,18 @@ internal static class Program
             config,
             args,
             path => ConfigFile.ResolveConfigPath(path, home.Path));
-        using var sessions = new SessionManager(home, options, Version);
+        using var sessions = new SessionManager(home, options, Version)
+        {
+            WarningSink = ui.Warning,
+        };
         var sessionCommands = new SessionCommandHandler(sessions, ui, options.ContextTokens);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
-        await using var factory = new AgentFactory(options, ui);
+        await using var factory = new AgentFactory(options, ui)
+        {
+            // The manager reads its active session on every notification, so REPL switches are
+            // never followed by a checkpoint written into the previous session's folder.
+            CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
+        };
 
         CodingAgent agent;
         AgentSession session;
@@ -176,7 +184,7 @@ internal static class Program
         {
             exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
-            await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
+            await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
         }
         finally
         {
@@ -201,7 +209,7 @@ internal static class Program
             try
             {
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
-                await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
             finally
             {
@@ -253,7 +261,7 @@ internal static class Program
                 // Session switches replace the active AgentSession; always read it fresh here.
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
-                await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
             }
             finally
             {
@@ -443,10 +451,14 @@ internal static class Program
     }
 
     /// <summary>
-    /// Silently replaces the managed session's <c>latest.json</c> after a completed turn. Errors
-    /// are reported through widgets but never turn a successful agent response into a crash.
+    /// Silently replaces the managed session's <c>latest.json</c> after a completed turn and
+    /// appends a bounded turn event. Errors are reported through widgets but never turn a
+    /// successful agent response into a crash. Finalizers pass no user input and only save state.
     /// </summary>
-    private static async Task SaveLatestAsync(ConsoleUi ui, SessionManager sessions)
+    private static async Task SaveLatestAsync(
+        ConsoleUi ui,
+        SessionManager sessions,
+        string? userInput = null)
     {
         var session = sessions.Active?.Session;
         if (session is null)
@@ -458,6 +470,12 @@ internal static class Program
         catch (Exception ex) when (IsSessionWriteError(ex))
         {
             ui.Error($"failed to save managed session: {ex.Message}");
+        }
+
+        if (userInput is not null)
+        {
+            // RecordTurnAsync reports its own non-fatal event I/O warnings through the UI.
+            await sessions.RecordTurnAsync(session, userInput).ConfigureAwait(false);
         }
     }
 

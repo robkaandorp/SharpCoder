@@ -36,8 +36,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,032 passed, 0 failed, 0 skipped (908 core, 540 provider, 584 CLI; duration
-1m 16s 344ms). To run a targeted class:
+2,054 passed, 0 failed, 0 skipped (920 core, 540 provider, 594 CLI; duration
+1m 16s 186ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -87,7 +87,10 @@ form the core and are tightly coupled — change one, check the others:
   `model_max_prompt_tokens_exceeded`-class error (detected by
   `IsContextOverflowError`, which walks the inner-exception chain and matches
   several provider-specific phrasings) the agent force-compacts and retries once.
-  Uses `CompactionClient` if set, else the main `IChatClient`.
+  Uses `CompactionClient` if set, else the main `IChatClient`. Every path also
+  fires the additive `AgentOptions.OnCompactionCheckpointAsync` hook with a
+  deep-copied `CompactionCheckpoint` (system prompt stripped); keep its scope
+  inert when no hook is attached and never let hook faults fail a turn.
 - **`AgentResult.cs` / `SessionDiagnostics.cs` / `StreamingUpdate.cs`** — return
   types. `Diagnostics` is snapshotted **before** the LLM call so it is available
   even on failure.
@@ -149,11 +152,16 @@ description in sync; never expose a model-controlled bypass.
   `session.json` is metadata only. No legacy `--session`/`--save` raw paths or
   `/save` command exist. Never write a numbered post-compaction file: succeeding
   compaction replaces `latest.json`, while numbered `context/NNNNNN-*.json` files
-  are pre-compaction/initial/fork-source snapshots. A fork must duplicate all
-  regular source files (excluding transient `.lock`/`*.tmp`), assign a new
-  `AgentSession.Fork()` identity and leave the source unchanged. Artifact tools
-  must stay confined to `<session>/artifacts/` and label returned content as
-  untrusted data; do not relax `FileTools`' workdir confinement. The phase-2
+  are pre-compaction/initial/fork-source snapshots. `SessionManager.WriteCompactionCheckpointAsync`
+  owns one pre-compaction snapshot and `pending`/`compacted`/`aborted` rows per
+  attempt; `SessionEventLog` writes compact one-object-per-line JSONL with a
+  process-wide gate, bounded sanitized previews and non-fatal warning-sink I/O.
+  `Program` must wire both the hook and `WarningSink`, and pass turn input to
+  `RecordTurnAsync`. A fork must duplicate all regular source files (excluding
+  transient `.lock`/`*.tmp`), assign a new `AgentSession.Fork()` identity and
+  leave the source unchanged. Artifact tools must stay confined to
+  `<session>/artifacts/` and label returned content as untrusted data; do not
+  relax `FileTools`' workdir confinement. The phase-2
   lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,
   `/new [name]`, `/session open|rename|list|path`) are CLI-only: parsing and help
   live in `CliOptions`, REPL dispatch in `SessionCommandHandler`, and folder,

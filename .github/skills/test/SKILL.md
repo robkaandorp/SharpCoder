@@ -30,7 +30,7 @@ dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests' --filter-c
 ```
 
 Other supported filter forms can target a namespace, method, or query. This
-namespace example selected 908 tests:
+namespace example selected 920 tests:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-namespace 'SharpCoder.Tests'
@@ -54,15 +54,15 @@ After running tests, look for the MTP summary. A verified full-suite run produce
 
 ```
 Test run summary: Passed!
-  total: 2032
+  total: 2054
   failed: 0
-  succeeded: 2032
+  succeeded: 2054
   skipped: 0
-  duration: 1m 16s 344ms
+  duration: 1m 16s 186ms
 ```
 
-The solution now includes the CLI test suite; that run was 908 core, 540 provider,
-and 584 CLI tests.
+The solution now includes the CLI test suite; that run was 920 core, 540 provider,
+and 594 CLI tests.
 
 Record:
 - **total_tests**: `total`

@@ -278,8 +278,11 @@ public sealed class CliOptions
             contains one folder per session with latest.json (current AgentSession JSON),
             session.json (metadata), context/000000-initial.json, checkpoints.jsonl,
             events.jsonl, artifacts/ and .lock. <home>/workspaces.json maps canonical workdirs
-            to their latest session. latest.json is atomically replaced after each turn and at
-            exit. Missing or unreadable state is preserved and a new session is created.
+            to their latest session. latest.json is atomically replaced after each turn, after
+            successful compaction and at exit. Missing or unreadable state is preserved and a
+            new session is created. Each compaction writes one numbered pre-compaction snapshot
+            and pending/compacted (or aborted) metadata; there is no post-compaction file.
+            events.jsonl holds bounded turn, compaction and lifecycle records.
             --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
             and a single-word task immediately after it is read as the optional name — prefer
             --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --open <name> makes

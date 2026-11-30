@@ -377,7 +377,14 @@ var options = new AgentOptions
 
     // Optional: callback invoked after compaction completes
     OnCompacted = result =>
-        Console.WriteLine($"Compacted {result.TokensBefore} → {result.TokensAfter} tokens")
+        Console.WriteLine($"Compacted {result.TokensBefore} → {result.TokensAfter} tokens"),
+
+    // Optional: durable Before/After snapshots for every compaction attempt
+    OnCompactionCheckpointAsync = (checkpoint, _) =>
+    {
+        Console.WriteLine($"{checkpoint.Phase}: {checkpoint.Messages.Count} messages ({checkpoint.Reason})");
+        return ValueTask.CompletedTask;
+    }
 };
 ```
 
@@ -473,6 +480,7 @@ Long-running sessions can exceed model context limits. SharpCoder automatically 
 
 - Disable with `EnableAutoCompaction = false` if you manage context manually.
 - Use `OnCompacting` / `OnCompacted` callbacks to hook into the compaction lifecycle — e.g. to show a loading indicator before the summarisation call starts.
+- **Durable checkpoints** — `OnCompactionCheckpointAsync` is an additive async hook fired for threshold, mid-loop, overflow-recovery, host-triggered and elision-only compactions. Its `Before` phase receives a deep copy of the authoritative live history (leading system prompts stripped) and a detached, directly saveable `AgentSession` with the session identity, counters, usage and timestamps. Its `After` phase carries the compacted history and `CompactionResult`; an `After` with a null `Result` and bounded `Error` marks a failed/cancelled attempt. Hook exceptions are logged and never fail the agent turn, and existing synchronous UI callbacks are unchanged.
 - **Separate compaction model** — Configure `CompactionClient` to use a cheaper/smaller model (e.g., `llama3.2` via Ollama) just for context compaction summaries. When not set, the main `IChatClient` is used (backward compatible).
 - **Chunked compaction** — When `CompactionMaxTokens` is set and old messages exceed that budget, they are split into token-budgeted chunks and each chunk is summarized separately. The per-chunk summaries are concatenated into one summary message. This prevents the compaction model from overflowing when it has a smaller context window than the main model. When `CompactionMaxTokens` is null (default), all old messages are summarized in a single call (existing behavior).
 - **Cancellation** — When a summarization call throws `OperationCanceledException` while the caller's token is cancelled, compaction rethrows it without changing history or `LastKnownContextTokens` or invoking `OnCompacted`; the attempted call is still recorded in usage, and chunked summarization stops without fallback text. Exceptions from `OnCompacting`/`OnCompacted` are not covered by this guarantee. No-op paths (such as auto-compaction disabled or too few messages) may still return `false` with a cancelled token; client-originated cancellation/timeout failures while the caller's token is not cancelled are handled by path: single-call summarization logs and returns `false`; automatic chunked paths log and substitute fallback text, while chunked `CompactOldestPercentAsync`/`ForceCompactAsync` return `false` without logging or fallback text.
@@ -627,15 +635,18 @@ Sessions are managed automatically per workdir. On startup the CLI reads `<home>
       session.json             # metadata only (name, immutable session id, workdir, timestamps)
       latest.json             # current AgentSession JSON, directly loadable
       context/000000-initial.json
-      checkpoints.jsonl       # index for future compaction/checkpoint events (initially empty)
-      events.jsonl            # future message-level log (initially empty)
+      context/000001-pre-compaction.json  # one per compaction attempt
+      checkpoints.jsonl       # pending / compacted / aborted metadata
+      events.jsonl            # bounded turn, compaction and lifecycle records
       artifacts/
       .lock                   # PID/process-start owner while a CLI is active
 ```
 
-`latest.json` is atomically replaced after every turn and at exit, including Ctrl+C and REPL EOF. Writes use a sibling temp file and `File.Move(overwrite: true)`, so an interrupted write leaves either the previous complete state or the new complete state. Missing, corrupt or mismatched registry/state is **preserved**: the CLI warns, starts a new session and points the workdir at it. A live `.lock` owner fails startup with an actionable message rather than racing writes. Home, session directories and transcripts get user-only Unix modes; Windows relies on the inherited user ACL.
+`latest.json` is atomically replaced after every turn, after a successful compaction and at exit, including Ctrl+C and REPL EOF. Writes use a sibling temp file and `File.Move(overwrite: true)`, so an interrupted write leaves either the previous complete state or the new complete state. Missing, corrupt or mismatched registry/state is **preserved**: the CLI warns, starts a new session and points the workdir at it. A live `.lock` owner fails startup with an actionable message rather than racing writes. Home, session directories and transcripts get user-only Unix modes; Windows relies on the inherited user ACL.
 
-`--home <dir>` overrides `SHARPCODER_HOME`, which overrides the default `~/.sharpcoder`; a command-line `--env` file may supply the variable. `--no-session-history` or `SHARPCODER_NO_SESSION_HISTORY=1` skips every registry/session read and write (use `--session-history` to override the variable for one run), and is mutually exclusive with the lifecycle flags and commands below — bare `/session` statistics still work in memory. The startup table, `/config` and `/session` show the effective name, folder, home and source. The legacy `--session`, `--save` and `/save` forms are removed; passing them produces an actionable error. `--fork`, compaction-checkpoint writing and artifact tools are planned for later phases.
+Before each compaction attempt, the CLI writes one numbered, directly loadable `context/NNNNNN-pre-compaction.json` snapshot of the authoritative live history (including in-flight tool-loop messages) and a `pending` record in `checkpoints.jsonl`. Success atomically replaces `latest.json` with the compacted state and appends a `compacted` record with the reduction statistics; there is deliberately **no** numbered post-compaction file. Failure or cancellation appends `aborted`, keeps the pre-compaction snapshot and leaves `latest.json` unchanged. Numbering is monotonic from `session.json`, so repeated mid-loop compactions in one turn are supported. Bounded, control-character-sanitized turn, lifecycle and compaction records are appended to `events.jsonl`; full transcript bodies remain in `latest.json` and the numbered snapshots. Checkpoint/event I/O failures produce a plain stderr warning and never fail an agent turn.
+
+`--home <dir>` overrides `SHARPCODER_HOME`, which overrides the default `~/.sharpcoder`; a command-line `--env` file may supply the variable. `--no-session-history` or `SHARPCODER_NO_SESSION_HISTORY=1` skips every registry/session read and write (use `--session-history` to override the variable for one run), and is mutually exclusive with the lifecycle flags and commands below — bare `/session` statistics still work in memory. The startup table, `/config` and `/session` show the effective name, folder, home and source. The legacy `--session`, `--save` and `/save` forms are removed; passing them produces an actionable error. `--fork`, checkpoint browsing/pruning and artifact tools are planned for later phases.
 
 Start, switch and inspect sessions explicitly:
 
@@ -651,7 +662,7 @@ SharpCoder.Cli --open 20261130-150713 chat                # make an existing ses
 
 Inside the REPL, `/new [name]` finalizes the current session and starts a new one; `/session open <name>` switches to an existing session; `/session rename <name>` moves the active folder, updates `session.json` and every `workspaces.json` entry pointing at the old name, and leaves `sessionId` unchanged; `/session list [all]` lists sessions for the current workdir (or every workdir) from metadata only; `/session path` prints the active folder. A switch finalizes `latest.json` first, releases the old `.lock` and acquires the new one. Opening or creating a session from a different workdir intentionally keeps that folder's original metadata while the registry now points at it.
 
-Transcripts are stored **unencrypted** and can contain source snippets, secrets, tool output and retrieved web content. Protect the SharpCoder home, avoid committing it, and use `--no-session-history` for sensitive or ephemeral runs.
+Transcripts and numbered pre-compaction snapshots are stored **unencrypted** and can contain source snippets, secrets, tool output and retrieved web content. Protect the SharpCoder home, avoid committing it, and use `--no-session-history` for sensitive or ephemeral runs.
 
 #### Web search and fetch
 

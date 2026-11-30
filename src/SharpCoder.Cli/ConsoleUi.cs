@@ -507,6 +507,16 @@ public sealed class ConsoleUi
     public void Info(string message) =>
         SpectreWidgets.WriteMarkupLine(RenderConsole, $"[dim]{Markup.Escape(message)}[/]");
 
+    /// <summary>
+    /// Reports a non-fatal diagnostic through plain stderr widgets. Used by session-history I/O
+    /// warnings that can fire during a turn: raw/redirected stdout must stay byte-pure.
+    /// </summary>
+    public void Warning(string message)
+    {
+        lock (_turnOutputGate)
+            SpectreWidgets.WriteTextLine(StatusConsole, $"warning: {message}");
+    }
+
     /// <summary>Prints the in-REPL slash-command help.</summary>
     public void ShowReplHelp()
     {

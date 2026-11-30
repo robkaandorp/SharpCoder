@@ -99,6 +99,37 @@ public sealed class ContextCompactor
         => new UsageRecordingChatClient(_client, recorder, UsageSource.Compaction);
 
     /// <summary>
+    /// Delivers one <see cref="CompactionCheckpoint"/> to the host's additive async hook. A hook
+    /// failure is logged and never fails the agent turn; abort notifications pass
+    /// <see cref="CancellationToken.None"/> so a cancelled compaction still leaves a durable
+    /// <c>aborted</c> record.
+    /// </summary>
+    private async ValueTask NotifyCheckpointAsync(
+        CompactionCheckpoint checkpoint,
+        AgentOptions options,
+        CancellationToken ct)
+    {
+        var hook = options.OnCompactionCheckpointAsync;
+        if (hook is null)
+            return;
+
+        try
+        {
+            await hook(checkpoint, ct).ConfigureAwait(false);
+        }
+        catch (System.Exception ex)
+        {
+            _logger.LogWarning(ex, "Compaction checkpoint hook failed; continuing compaction");
+        }
+    }
+
+    private CompactionCheckpointScope CreateCheckpointScope(
+        AgentSession? session,
+        AgentOptions options,
+        CompactionCheckpointReason reason)
+        => new(this, session, options, reason);
+
+    /// <summary>
     /// Compact message history if estimated tokens exceed the threshold.
     /// Returns true if compaction was performed.
     /// <para>
@@ -189,7 +220,8 @@ public sealed class ContextCompactor
 
         if (UseProviderCache())
             return await CompactWithProviderCacheAsync(
-                session, options, recorder, chatOptions, null, systemPrompt, ct);
+                session, options, recorder, chatOptions, null, systemPrompt,
+                CompactionCheckpointReason.Threshold, ct);
 
         var startIndex = FindStartIndex(session.MessageHistory);
         if (session.MessageHistory.Count - startIndex <= options.CompactionRetainRecent)
@@ -202,14 +234,19 @@ public sealed class ContextCompactor
             "Context compaction triggered: ~{Tokens} tokens (threshold: {Threshold}), {Messages} messages",
             estimated, threshold, messagesBefore);
 
+        var checkpoint = CreateCheckpointScope(session, options, CompactionCheckpointReason.Threshold);
         try
         {
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 session.MessageHistory, startIndex, null, options,
                 substituteNullSummary: true, ResolveRecorder(recorder, session, options),
-                protectedMessage: null, ct);
+                protectedMessage: null, ct, checkpoint);
 
-            if (!compacted) return false;
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
 
             var systemPrefix = session.MessageHistory.Take(startIndex).ToList();
             session.MessageHistory = new List<ChatMessage>(systemPrefix.Concat(compactedMessages));
@@ -218,12 +255,14 @@ public sealed class ContextCompactor
                 "Compacted {OldCount} messages into summary. {NewCount} messages remaining (~{Tokens} tokens)",
                 oldCount, session.MessageHistory.Count - startIndex, session.EstimatedContextTokens);
 
-            options.OnCompacted?.Invoke(new CompactionResult(
+            var result = new CompactionResult(
                 tokensBefore, session.EstimatedContextTokens,
                 messagesBefore, session.MessageHistory.Count - startIndex)
-                { TokensElided = tokensElided });
+                { TokensElided = tokensElided };
 
             session.LastKnownContextTokens = 0;
+            await checkpoint.CompleteAsync(session.MessageHistory, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -231,10 +270,12 @@ public sealed class ContextCompactor
             // Cancellation during summarization is not a compaction failure: propagate it.
             // For summary-call cancellation, history has not been mutated; callback exceptions
             // are not covered by that guarantee.
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
             throw;
         }
         catch (System.Exception ex)
         {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Context compaction failed, continuing with full history");
             return false;
         }
@@ -373,14 +414,19 @@ public sealed class ContextCompactor
             "Compacting oldest {Percent}% of context: ~{Tokens} tokens, {Messages} messages, split at index {Split}",
             percent, tokensBefore, messagesBefore, splitPoint);
 
+        var checkpoint = CreateCheckpointScope(session, options, CompactionCheckpointReason.Manual);
         try
         {
             var (compacted, compactedMessages, summaryOldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, messages.Count - splitPoint, options,
                 substituteNullSummary: false, ResolveRecorder(recorder, session, options),
-                protectedMessage: null, ct);
+                protectedMessage: null, ct, checkpoint);
 
-            if (!compacted) return false;
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
 
             var systemPrefix = messages.Take(startIndex).ToList();
             session.MessageHistory = new List<ChatMessage>(systemPrefix.Concat(compactedMessages));
@@ -389,12 +435,14 @@ public sealed class ContextCompactor
                 "Compacted oldest {OldCount} messages into summary. {NewCount} messages remaining (~{Tokens} tokens)",
                 summaryOldCount, session.MessageHistory.Count - startIndex, session.EstimatedContextTokens);
 
-            options.OnCompacted?.Invoke(new CompactionResult(
+            var result = new CompactionResult(
                 tokensBefore, session.EstimatedContextTokens,
                 messagesBefore, session.MessageHistory.Count - startIndex)
-                { TokensElided = tokensElided });
+                { TokensElided = tokensElided };
 
             session.LastKnownContextTokens = 0;
+            await checkpoint.CompleteAsync(session.MessageHistory, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -402,10 +450,12 @@ public sealed class ContextCompactor
             // Cancellation during summarization is not a compaction failure: propagate it.
             // For summary-call cancellation, history has not been mutated; callback exceptions
             // are not covered by that guarantee.
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
             throw;
         }
         catch (System.Exception ex)
         {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Oldest-percent context compaction failed, returning false");
             return false;
         }
@@ -452,10 +502,22 @@ public sealed class ContextCompactor
     /// <paramref name="recorder"/> (creating its own when <c>null</c>), so the force-compaction of a
     /// context-overflow retry appears in the triggering execution's <see cref="AgentResult.TokenUsage"/>.
     /// </summary>
+    internal Task<bool> ForceCompactAsync(
+        AgentSession session,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        CancellationToken ct)
+        => ForceCompactAsync(session, options, recorder, CompactionCheckpointReason.Manual, ct);
+
+    /// <summary>
+    /// Overload used by <see cref="CodingAgent"/>'s context-overflow retry, so checkpoint records
+    /// can distinguish an overflow recovery from a host-triggered manual compaction.
+    /// </summary>
     internal async Task<bool> ForceCompactAsync(
         AgentSession session,
         AgentOptions options,
         UsageRecorder? recorder,
+        CompactionCheckpointReason reason,
         CancellationToken ct)
     {
         var messages = session.MessageHistory;
@@ -471,6 +533,7 @@ public sealed class ContextCompactor
             "Force context compaction: ~{Tokens} tokens, {Messages} messages",
             tokensBefore, messagesBefore);
 
+        var checkpoint = CreateCheckpointScope(session, options, reason);
         try
         {
             // Single-call summarization exceptions are caught and logged instead of
@@ -480,9 +543,13 @@ public sealed class ContextCompactor
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, null, options,
                 substituteNullSummary: false, ResolveRecorder(recorder, session, options),
-                protectedMessage: null, ct);
+                protectedMessage: null, ct, checkpoint);
 
-            if (!compacted) return false;
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
 
             session.MessageHistory = new List<ChatMessage>(messages.Take(startIndex).Concat(compactedMessages));
 
@@ -490,12 +557,14 @@ public sealed class ContextCompactor
                 "Force-compacted {OldCount} messages into summary. {NewCount} messages remaining (~{Tokens} tokens)",
                 oldCount, session.MessageHistory.Count - startIndex, session.EstimatedContextTokens);
 
-            options.OnCompacted?.Invoke(new CompactionResult(
+            var result = new CompactionResult(
                 tokensBefore, session.EstimatedContextTokens,
                 messagesBefore, session.MessageHistory.Count - startIndex)
-                { TokensElided = tokensElided });
+                { TokensElided = tokensElided };
 
             session.LastKnownContextTokens = 0;
+            await checkpoint.CompleteAsync(session.MessageHistory, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -503,10 +572,12 @@ public sealed class ContextCompactor
             // Cancellation during summarization is not a compaction failure: propagate it.
             // For summary-call cancellation, history has not been mutated; callback exceptions
             // are not covered by that guarantee.
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
             throw;
         }
         catch (System.Exception ex)
         {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Force context compaction failed, returning false");
             return false;
         }
@@ -630,7 +701,8 @@ public sealed class ContextCompactor
             // The live list already starts with the system prompt; the cache-friendly call replays
             // it as-is. The active user turn is restored by CompactWithProviderCacheAsync.
             return await CompactWithProviderCacheAsync(
-                session, options, recorder, chatOptions, messages, systemPrompt: null, ct, protectedMessage);
+                session, options, recorder, chatOptions, messages, systemPrompt: null,
+                CompactionCheckpointReason.MidLoop, ct, protectedMessage);
         }
 
         // Count non-system messages
@@ -645,14 +717,19 @@ public sealed class ContextCompactor
             "Mid-loop context compaction triggered: ~{Tokens} tokens (threshold: {Threshold}), {Messages} non-system messages",
             estimated, threshold, messagesBefore);
 
+        var checkpoint = CreateCheckpointScope(session, options, CompactionCheckpointReason.MidLoop);
         try
         {
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 messages, startIndex, null, options,
                 substituteNullSummary: true, ResolveRecorder(recorder, session, options),
-                protectedMessage, ct);
+                protectedMessage, ct, checkpoint);
 
-            if (!compacted) return false;
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
 
             // Rebuild the live messages list in-place
             // Keep system prompt if present, then append compacted messages (summary + recent)
@@ -674,13 +751,16 @@ public sealed class ContextCompactor
                 "Mid-loop compacted {OldCount} messages into summary. {NewCount} messages remaining",
                 oldCount, messagesAfter);
 
-            options.OnCompacted?.Invoke(new CompactionResult(
+            var result = new CompactionResult(
                 tokensBefore, session?.EstimatedContextTokens ?? 0,
                 messagesBefore, messagesAfter)
-                { TokensElided = tokensElided });
+                { TokensElided = tokensElided };
 
             if (session != null)
                 session.LastKnownContextTokens = 0;
+            // The live list (with its leading system prompt) is authoritative for the checkpoint.
+            await checkpoint.CompleteAsync(messages, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -688,10 +768,12 @@ public sealed class ContextCompactor
             // Cancellation during summarization is not a compaction failure: propagate it.
             // For summary-call cancellation, history and the live list have not been mutated;
             // callback exceptions are not covered by that guarantee.
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
             throw;
         }
         catch (System.Exception ex)
         {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Mid-loop context compaction failed, continuing with full history");
             return false;
         }
@@ -771,6 +853,7 @@ public sealed class ContextCompactor
     /// The system prompt the agent execution sent, used to rebuild the cached prefix for
     /// session-only compactions. Ignored when <paramref name="liveMessages"/> is supplied.
     /// </param>
+    /// <param name="reason">Why this compaction was triggered, recorded in its checkpoints.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <param name="protectedMessage">
     /// An already-materialized active user turn whose exact instance must survive the rewrite;
@@ -783,6 +866,7 @@ public sealed class ContextCompactor
         ChatOptions? chatOptions,
         IList<ChatMessage>? liveMessages,
         string? systemPrompt,
+        CompactionCheckpointReason reason,
         CancellationToken ct,
         ChatMessage? protectedMessage = null)
     {
@@ -818,16 +902,19 @@ public sealed class ContextCompactor
             "Cache-friendly context compaction: replaying {Messages} messages verbatim (~{Tokens} tokens)",
             request.Count, tokensBefore);
 
-        options.OnCompacting?.Invoke();
-
+        var checkpoint = CreateCheckpointScope(session, options, reason);
         try
         {
+            await checkpoint.BeginAsync(replay, reason, ct).ConfigureAwait(false);
+            options.OnCompacting?.Invoke();
+
             var response = await CreateRecordingClient(ResolveRecorder(recorder, session, options))
                 .GetResponseAsync(request, chatOptions, ct).ConfigureAwait(false);
 
             var summary = response.Text;
             if (string.IsNullOrWhiteSpace(summary))
             {
+                await checkpoint.AbortAsync("Cache-friendly compaction returned no summary.").ConfigureAwait(false);
                 _logger.LogWarning("Cache-friendly compaction returned no summary; history left unchanged");
                 return false;
             }
@@ -861,8 +948,14 @@ public sealed class ContextCompactor
             }
 
             var tokensAfter = EstimateTokens(compacted);
-            options.OnCompacted?.Invoke(new CompactionResult(
-                tokensBefore, tokensAfter, messagesBefore, compacted.Count));
+            var result = new CompactionResult(
+                tokensBefore, tokensAfter, messagesBefore, compacted.Count);
+
+            var afterMessages = liveMessages is not null
+                ? liveMessages
+                : (session is not null ? session.MessageHistory : compacted);
+            await checkpoint.CompleteAsync(afterMessages, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
 
             _logger.LogInformation(
                 "Cache-friendly compaction complete: {OldCount} messages replaced by a summary and the first user request",
@@ -872,10 +965,12 @@ public sealed class ContextCompactor
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Caller cancellation: state has not been mutated.
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
             throw;
         }
         catch (System.Exception ex)
         {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Cache-friendly context compaction failed, continuing with full history");
             return false;
         }
@@ -940,6 +1035,10 @@ public sealed class ContextCompactor
     /// <c>null</c> for host-initiated compactions.
     /// </param>
     /// <param name="ct">Cancellation token.</param>
+    /// <param name="checkpoint">
+    /// Scope that fires the additive <c>Before</c>/<c>After</c> checkpoint notifications; may be
+    /// <c>null</c> when no host hook is attached to an internal caller.
+    /// </param>
     /// <returns>
     /// A tuple of <c>(compacted, compactedMessages, oldCount, tokensElided)</c>. When <c>compacted</c> is
     /// <c>true</c>, <c>compactedMessages</c> contains the compacted history followed by the
@@ -957,7 +1056,8 @@ public sealed class ContextCompactor
             bool substituteNullSummary,
             UsageRecorder recorder,
             ChatMessage? protectedMessage,
-            CancellationToken ct)
+            CancellationToken ct,
+            CompactionCheckpointScope? checkpoint = null)
     {
         var slice = messages.Skip(startIndex).ToList();
         if (slice.Count <= options.CompactionRetainRecent)
@@ -1002,12 +1102,16 @@ public sealed class ContextCompactor
                 _logger.LogInformation(
                     "Elided {Items} bulky items from the compacted range (~{Tokens:n0} tokens reclaimed); no summary call needed",
                     elidedItems, reclaimed);
+                if (checkpoint is not null)
+                    await checkpoint.BeginAsync(slice, CompactionCheckpointReason.Elision, ct).ConfigureAwait(false);
                 options.OnCompacting?.Invoke();
                 return (true, RestoreProtectedMessage(elidedOnly, protectedMessage),
                     oldMessages.Count, reclaimed);
             }
         }
 
+        if (checkpoint is not null)
+            await checkpoint.BeginAsync(slice, checkpoint.Reason, ct).ConfigureAwait(false);
         options.OnCompacting?.Invoke();
 
         // Budget is 75% of the compaction model's context window. When no dedicated
@@ -1024,7 +1128,11 @@ public sealed class ContextCompactor
                 oldMessages, (int)budget, options, substituteNullSummary, recorder, ct);
 
             if (!success)
+            {
+                if (checkpoint is not null)
+                    await checkpoint.AbortAsync("Chunked summarization did not produce a summary.").ConfigureAwait(false);
                 return (false, Array.Empty<ChatMessage>(), 0, 0);
+            }
 
             summary = chunkedSummary;
             chunkCount = chunksUsed;
@@ -1048,7 +1156,11 @@ public sealed class ContextCompactor
             if (string.IsNullOrWhiteSpace(rawSummary))
             {
                 if (!substituteNullSummary)
+                {
+                    if (checkpoint is not null)
+                        await checkpoint.AbortAsync("Summarization returned no content.").ConfigureAwait(false);
                     return (false, Array.Empty<ChatMessage>(), 0, 0);
+                }
                 summary = "No summary available.";
             }
             else
@@ -1337,6 +1449,94 @@ public sealed class ContextCompactor
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Pairs the <c>Before</c>/<c>After</c> notifications of one compaction attempt. The scope is
+    /// created without firing anything: <c>CompactMessageSliceAsync</c> and the cache-friendly path
+    /// fire <see cref="BeginAsync"/> only once they know compaction will actually be committed
+    /// (and whether elision alone is enough), so the reason is correct for both phases.
+    /// </summary>
+    private sealed class CompactionCheckpointScope(
+        ContextCompactor owner,
+        AgentSession? session,
+        AgentOptions options,
+        CompactionCheckpointReason reason)
+    {
+        private AgentSession? _beforeSnapshot;
+        private bool _started;
+        private bool _closed;
+
+        // Without a host hook the scope is deliberately inert: serializing the full history twice
+        // per compaction would be a large, silent cost for callers that never use checkpoints.
+        private bool Enabled => options.OnCompactionCheckpointAsync is not null;
+
+        public CompactionCheckpointReason Reason { get; private set; } = reason;
+
+        public async Task BeginAsync(
+            IList<ChatMessage> authoritative,
+            CompactionCheckpointReason finalReason,
+            CancellationToken ct)
+        {
+            if (!Enabled || _started)
+                return;
+            _started = true;
+            Reason = finalReason;
+            _beforeSnapshot = CompactionSnapshot.Create(session, authoritative);
+            await owner.NotifyCheckpointAsync(new CompactionCheckpoint
+            {
+                Phase = CompactionCheckpointPhase.Before,
+                Reason = Reason,
+                SessionId = _beforeSnapshot.SessionId,
+                Messages = _beforeSnapshot.MessageHistory.ToArray(),
+                SessionSnapshot = _beforeSnapshot,
+            }, options, ct).ConfigureAwait(false);
+        }
+
+        public async Task CompleteAsync(
+            IList<ChatMessage> afterMessages,
+            CompactionResult result,
+            CancellationToken ct)
+        {
+            if (!Enabled || !_started || _closed)
+                return;
+            _closed = true;
+            var snapshot = CompactionSnapshot.Create(session, afterMessages);
+            await owner.NotifyCheckpointAsync(new CompactionCheckpoint
+            {
+                Phase = CompactionCheckpointPhase.After,
+                Reason = Reason,
+                SessionId = snapshot.SessionId,
+                Messages = snapshot.MessageHistory.ToArray(),
+                SessionSnapshot = snapshot,
+                Result = result,
+            }, options, ct).ConfigureAwait(false);
+        }
+
+        public async Task AbortAsync(string error)
+        {
+            if (!Enabled || !_started || _closed || _beforeSnapshot is null)
+                return;
+            _closed = true;
+            await owner.NotifyCheckpointAsync(new CompactionCheckpoint
+            {
+                Phase = CompactionCheckpointPhase.After,
+                Reason = Reason,
+                SessionId = _beforeSnapshot.SessionId,
+                Messages = _beforeSnapshot.MessageHistory.ToArray(),
+                SessionSnapshot = _beforeSnapshot,
+                Result = null,
+                Error = BoundError(error),
+            }, options, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        private static string BoundError(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return "Compaction did not produce a summary.";
+            var clean = new string(text.Where(ch => !char.IsControl(ch)).ToArray());
+            return clean.Length <= 200 ? clean : clean[..200] + "...";
+        }
     }
 
     /// <summary>

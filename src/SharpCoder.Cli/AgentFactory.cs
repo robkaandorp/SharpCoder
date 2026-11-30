@@ -27,6 +27,13 @@ public sealed class AgentFactory : IAsyncDisposable
     private OllamaWebToolBundle? _webTools;
     private string? _webBackend;
 
+    /// <summary>
+    /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
+    /// composition sets this to <c>SessionManager.WriteCompactionCheckpointAsync</c> so compaction
+    /// checkpoints are written under the active session's lock.
+    /// </summary>
+    public Func<CompactionCheckpoint, CancellationToken, ValueTask>? CompactionCheckpointHook { get; set; }
+
     public AgentFactory(CliOptions options, ConsoleUi ui)
         : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
     {
@@ -105,6 +112,7 @@ public sealed class AgentFactory : IAsyncDisposable
             ToolAuthorizationCorrelationId = "SharpCoder.Cli",
             OnCompacting = _ui.Compacting,
             OnCompacted = _ui.Compacted,
+            OnCompactionCheckpointAsync = CompactionCheckpointHook,
         };
         // The CLI defaults to a 1M-token window (the library keeps a conservative 100k default).
         agentOptions.MaxContextTokens = _options.ContextTokens ?? CliOptions.DefaultContextTokens;

@@ -405,7 +405,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 {
                     overflowRetried = true;
                     _logger.LogWarning(overflow, "Context overflow — compacting and retrying");
-                    if (!await _compactor.ForceCompactAsync(session, _options, recorder, ct))
+                    if (!await _compactor.ForceCompactAsync(
+                            session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
                         throw;
                     messages = BuildMessages(session, userMessage, images);
                     diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
@@ -714,7 +715,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 if (ContextCompactor.IsContextOverflowError(streamError))
                 {
                     _logger.LogWarning(streamError, "Context overflow — compacting and retrying");
-                    if (session != null && await _compactor.ForceCompactAsync(session, _options, recorder, ct))
+                    if (session != null && await _compactor.ForceCompactAsync(
+                            session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
                     {
                         messages = BuildMessages(session, userMessage, images); // rebuild from compacted session
                         activeUserMessage = messages[messages.Count - 1];

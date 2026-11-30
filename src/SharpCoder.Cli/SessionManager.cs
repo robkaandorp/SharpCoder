@@ -5,9 +5,9 @@ namespace SharpCoder.Cli;
 /// <summary>
 /// Foundation for automatic, managed sessions: resolves the current workdir's session from the
 /// workspace registry, creates the folder layout, owns its single-writer lock, and atomically
-/// maintains <c>latest.json</c> and the metadata manifest. Lifecycle commands (new, open,
-/// rename and list) are implemented here; compaction checkpoints, forks and artifact tools
-/// build on this class in later phases.
+/// maintains <c>latest.json</c>, compaction checkpoints, bounded event records and the metadata
+/// manifest. Lifecycle commands (new, open, rename and list) are implemented here; forks and
+/// artifact tools build on this class in later phases.
 /// </summary>
 internal sealed class SessionManager : IDisposable
 {
@@ -19,7 +19,18 @@ internal sealed class SessionManager : IDisposable
     private readonly string _workDirectory;
     private readonly string _workDirectoryKey;
 
+    private readonly SemaphoreSlim _checkpointGate = new(1, 1);
     private ManagedSession? _active;
+    private int? _pendingCheckpointNumber;
+    private string? _pendingCheckpointFile;
+    private int _lastRecordedMessageCount;
+    private bool _disposed;
+
+    /// <summary>
+    /// Receives non-fatal checkpoint/event I/O warnings. The CLI wires this to its injected
+    /// <c>ConsoleUi</c> so a failed checkpoint never fails an agent turn.
+    /// </summary>
+    public Action<string>? WarningSink { get; set; }
 
     public SessionManager(
         SharpCoderHome home,
@@ -83,6 +94,8 @@ internal sealed class SessionManager : IDisposable
                 };
                 await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
                 _active = resumed;
+                _lastRecordedMessageCount = resumed.Session.MessageHistory.Count;
+                await RecordLifecycleEventAsync("session_restored", resumed, null, ct).ConfigureAwait(false);
                 return resumed;
             }
             warning = resumeWarning;
@@ -91,6 +104,8 @@ internal sealed class SessionManager : IDisposable
         var created = await CreateSessionAsync(registry, explicitName: null, warning, ct)
             .ConfigureAwait(false);
         _active = created;
+        _lastRecordedMessageCount = created.Session.MessageHistory.Count;
+        await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
         return created;
     }
 
@@ -121,6 +136,8 @@ internal sealed class SessionManager : IDisposable
         var (registry, warning) = await LoadRegistryAsync(ct).ConfigureAwait(false);
         var created = await CreateSessionAsync(registry, explicitName, warning, ct).ConfigureAwait(false);
         ReplaceActive(created);
+        _lastRecordedMessageCount = 0;
+        await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
         return created;
     }
 
@@ -173,7 +190,11 @@ internal sealed class SessionManager : IDisposable
             };
             await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
             if (!alreadyActive)
+            {
                 ReplaceActive(opened);
+                _lastRecordedMessageCount = opened.Session.MessageHistory.Count;
+            }
+            await RecordLifecycleEventAsync("session_opened", opened, null, ct).ConfigureAwait(false);
             return opened;
         }
         catch
@@ -259,6 +280,8 @@ internal sealed class SessionManager : IDisposable
             var info = current.Info with { Name = requested.DisplayName, Directory = newDirectory };
             current.Info = info;
             current.Lock = SessionLock.Acquire(newDirectory);
+            await RecordLifecycleEventAsync("session_renamed", current, requested.DisplayName, ct)
+                .ConfigureAwait(false);
             return info;
         }
         catch
@@ -367,7 +390,333 @@ internal sealed class SessionManager : IDisposable
         return new SessionListResult(ordered, warning);
     }
 
-    public void Dispose() => _active?.Dispose();
+    /// <summary>
+    /// Host hook for <c>AgentOptions.OnCompactionCheckpointAsync</c>. A <c>Before</c> checkpoint
+    /// writes one numbered pre-compaction snapshot and a <c>pending</c> metadata record; a
+    /// successful <c>After</c> replaces <c>latest.json</c> atomically and appends <c>compacted</c>
+    /// metadata (never a numbered post-compaction file); an aborted <c>After</c> appends
+    /// <c>aborted</c> and leaves <c>latest.json</c> untouched. Numbering comes from
+    /// <c>session.json.nextCheckpoint</c> and is monotonic across repeated mid-loop compactions.
+    /// All checkpoint I/O failures are reported through <see cref="WarningSink"/> and never fail
+    /// the agent turn.
+    /// </summary>
+    public async ValueTask WriteCompactionCheckpointAsync(
+        CompactionCheckpoint checkpoint,
+        CancellationToken ct)
+    {
+        // Checkpoint I/O deliberately does not observe the turn's cancellation token: an aborted
+        // record must still be durable when a compaction was cancelled.
+        _ = ct;
+        if (!CanWriteMetadata())
+            return;
+        if (!string.Equals(checkpoint.SessionId, _active!.Session.SessionId, StringComparison.Ordinal))
+        {
+            TryWarn("compaction checkpoint ignored: it belongs to a different session.");
+            return;
+        }
+
+        await _checkpointGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            if (checkpoint.Phase == CompactionCheckpointPhase.Before)
+                await WritePendingCheckpointAsync(checkpoint).ConfigureAwait(false);
+            else
+                await ClosePendingCheckpointAsync(checkpoint).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            TryWarn($"compaction checkpoint failed: {ex.Message}");
+        }
+        finally
+        {
+            _checkpointGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Appends bounded, sanitized message-level records for the messages added since the previous
+    /// turn. Compaction (which rebuilds history) is described by its own events instead.
+    /// </summary>
+    public async Task RecordTurnAsync(
+        AgentSession session,
+        string? userInput,
+        CancellationToken ct = default)
+    {
+        _ = ct;
+        if (!CanWriteMetadata() ||
+            !string.Equals(session.SessionId, _active!.Session.SessionId, StringComparison.Ordinal))
+            return;
+
+        var count = session.MessageHistory.Count;
+        if (count == _lastRecordedMessageCount)
+            return;
+        if (count < _lastRecordedMessageCount)
+        {
+            // Compaction shortened the history; its own events and pre-compaction snapshot
+            // already describe the messages that were summarized away.
+            _lastRecordedMessageCount = count;
+            return;
+        }
+
+        var messages = session.MessageHistory
+            .Skip(_lastRecordedMessageCount)
+            .Take(SessionEventLog.MaxMessagesPerTurn)
+            .Select(message =>
+            {
+                var text = message.Text ?? string.Join(", ", message.Contents.Select(c => c.GetType().Name));
+                return new SessionMessageRecord
+                {
+                    Role = message.Role.ToString(),
+                    Chars = text.Length,
+                    Preview = SessionEventLog.Sanitize(text, SessionEventLog.MaxPreviewChars),
+                };
+            })
+            .ToArray();
+
+        await TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "turn",
+            TimestampUtc = _utcNow(),
+            SessionId = session.SessionId,
+            Name = _active.Manifest?.DisplayName,
+            UserInput = userInput is null
+                ? null
+                : SessionEventLog.Sanitize(userInput, SessionEventLog.MaxPreviewChars),
+            TotalMessages = count,
+            Messages = messages,
+        }).ConfigureAwait(false);
+        _lastRecordedMessageCount = count;
+    }
+
+    private bool CanWriteMetadata() =>
+        HistoryEnabled && _active?.Manifest is not null && _active.Info.Directory is not null;
+
+    private async Task WritePendingCheckpointAsync(CompactionCheckpoint checkpoint)
+    {
+        var active = _active!;
+        var manifest = active.Manifest!;
+        if (_pendingCheckpointNumber is { } stale)
+        {
+            await AppendAbortedAsync(
+                stale, _pendingCheckpointFile,
+                "A new compaction started before the previous one finished.").ConfigureAwait(false);
+        }
+
+        var number = manifest.NextCheckpoint;
+        var fileName = SessionNaming.FormatCheckpoint(number, "pre-compaction");
+        var relativeFile = $"context/{fileName}";
+        var contextDirectory = Path.Combine(active.Info.Directory!, "context");
+        SessionPermissions.CreateDirectory(contextDirectory, _home.Path);
+        await SessionFileWriter.SaveAtomicAsync(
+            checkpoint.SessionSnapshot,
+            Path.Combine(contextDirectory, fileName),
+            CancellationToken.None).ConfigureAwait(false);
+
+        manifest.NextCheckpoint = number + 1;
+        manifest.UpdatedAt = _utcNow();
+        await AtomicFile.WriteJsonAsync(
+            active.ManifestPath!, manifest, SessionJson.Options, CancellationToken.None)
+            .ConfigureAwait(false);
+
+        // The snapshot and monotonic manifest number are durable before metadata logging. Keep
+        // the pending pair even if an events/checkpoints append fails, so the matching After can
+        // still close this compaction instead of fabricating a different checkpoint number.
+        _pendingCheckpointNumber = number;
+        _pendingCheckpointFile = fileName;
+
+        await SessionEventLog.AppendAsync(active.CheckpointsPath!, new CheckpointRecord
+        {
+            Kind = "pending",
+            TimestampUtc = _utcNow(),
+            Number = number,
+            File = relativeFile,
+            Reason = checkpoint.Reason.ToString(),
+            Model = manifest.Model ?? _options.Model,
+            WorkDirectoryKey = manifest.WorkDirectoryKey,
+            SessionId = checkpoint.SessionId,
+            MessagesBefore = checkpoint.Messages.Count,
+            TokensBefore = checkpoint.SessionSnapshot.EstimatedContextTokens,
+        }, CancellationToken.None).ConfigureAwait(false);
+
+        await RecordEventAsync(
+            "compaction_pending", checkpoint.Reason.ToString(), number, relativeFile, null)
+            .ConfigureAwait(false);
+    }
+
+    private async Task ClosePendingCheckpointAsync(CompactionCheckpoint checkpoint)
+    {
+        var active = _active!;
+        var manifest = active.Manifest!;
+        if (_pendingCheckpointNumber is not { } number)
+        {
+            // A failed Before write must not invent a numbered snapshot. The turn can still
+            // persist its compacted state; the warning sink already explained the missing index.
+            if (checkpoint.Succeeded)
+            {
+                await SessionFileWriter.SaveAtomicAsync(
+                    checkpoint.SessionSnapshot, active.LatestPath!, CancellationToken.None)
+                    .ConfigureAwait(false);
+                manifest.UpdatedAt = _utcNow();
+                await AtomicFile.WriteJsonAsync(
+                    active.ManifestPath!, manifest, SessionJson.Options, CancellationToken.None)
+                    .ConfigureAwait(false);
+                _lastRecordedMessageCount = checkpoint.SessionSnapshot.MessageHistory.Count;
+            }
+            return;
+        }
+        var file = _pendingCheckpointFile;
+
+        if (checkpoint.Succeeded && checkpoint.Result is { } result)
+        {
+            // latest.json becomes the post-compaction state. No numbered post-compaction file.
+            await SessionFileWriter.SaveAtomicAsync(
+                checkpoint.SessionSnapshot, active.LatestPath!, CancellationToken.None)
+                .ConfigureAwait(false);
+            _lastRecordedMessageCount = checkpoint.SessionSnapshot.MessageHistory.Count;
+            manifest.UpdatedAt = _utcNow();
+            await AtomicFile.WriteJsonAsync(
+                active.ManifestPath!, manifest, SessionJson.Options, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            await SessionEventLog.AppendAsync(active.CheckpointsPath!, new CheckpointRecord
+            {
+                Kind = "compacted",
+                TimestampUtc = _utcNow(),
+                Number = number,
+                File = file is null ? null : $"context/{file}",
+                Reason = checkpoint.Reason.ToString(),
+                Model = manifest.Model ?? _options.Model,
+                WorkDirectoryKey = manifest.WorkDirectoryKey,
+                SessionId = checkpoint.SessionId,
+                MessagesBefore = result.MessagesBefore,
+                TokensBefore = result.TokensBefore,
+                MessagesAfter = result.MessagesAfter,
+                TokensAfter = result.TokensAfter,
+                TokensElided = result.TokensElided,
+                ReductionPercent = result.ReductionPercent,
+            }, CancellationToken.None).ConfigureAwait(false);
+            await RecordEventAsync(
+                "compaction_completed", checkpoint.Reason.ToString(), number,
+                file is null ? null : $"context/{file}", null).ConfigureAwait(false);
+        }
+        else
+        {
+            await AppendAbortedAsync(
+                number, file, checkpoint.Error ?? "Compaction failed or was cancelled.")
+                .ConfigureAwait(false);
+        }
+
+        _pendingCheckpointNumber = null;
+        _pendingCheckpointFile = null;
+    }
+
+    private async Task AppendAbortedAsync(int number, string? file, string error)
+    {
+        await SessionEventLog.AppendAsync(_active!.CheckpointsPath!, new CheckpointRecord
+        {
+            Kind = "aborted",
+            TimestampUtc = _utcNow(),
+            Number = number,
+            File = file is null ? null : $"context/{file}",
+            Error = SessionEventLog.Sanitize(error, SessionEventLog.MaxDetailChars),
+        }, CancellationToken.None).ConfigureAwait(false);
+        await RecordEventAsync("compaction_aborted", null, number, null, error).ConfigureAwait(false);
+    }
+
+    private Task RecordEventAsync(
+        string kind, string? reason, int? checkpoint, string? file, string? detail) =>
+        SessionEventLog.AppendAsync(_active!.EventsPath!, new SessionEventRecord
+        {
+            Kind = kind,
+            TimestampUtc = _utcNow(),
+            SessionId = _active.Session.SessionId,
+            Name = _active.Manifest?.DisplayName,
+            Reason = reason,
+            Checkpoint = checkpoint,
+            File = file,
+            Detail = detail is null
+                ? null
+                : SessionEventLog.Sanitize(detail, SessionEventLog.MaxDetailChars),
+        }, CancellationToken.None);
+
+    private Task RecordLifecycleEventAsync(
+        string kind, ManagedSession active, string? detail, CancellationToken ct)
+    {
+        _ = ct;
+        if (!HistoryEnabled || active.Info.Directory is null)
+            return Task.CompletedTask;
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = kind,
+            TimestampUtc = _utcNow(),
+            SessionId = active.Session.SessionId,
+            Name = active.Manifest?.DisplayName,
+            Detail = detail is null
+                ? null
+                : SessionEventLog.Sanitize(detail, SessionEventLog.MaxDetailChars),
+        }, active.EventsPath!);
+    }
+
+    /// <summary>
+    /// Appends a nonessential event record. A broken events log must never abort startup, a
+    /// lifecycle command or an agent turn; <c>checkpoints.jsonl</c> and the numbered snapshots
+    /// remain the durable compaction index.
+    /// </summary>
+    private async Task TryAppendEventAsync(SessionEventRecord record, string? path = null)
+    {
+        var target = path ?? _active?.EventsPath;
+        if (!HistoryEnabled || target is null)
+            return;
+        try
+        {
+            await SessionEventLog.AppendAsync(target, record, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            TryWarn($"failed to append session event '{record.Kind}': {ex.Message}");
+        }
+    }
+
+    private void TryWarn(string message)
+    {
+        try
+        {
+            WarningSink?.Invoke(message);
+        }
+        catch (Exception)
+        {
+            // A diagnostic sink must never turn a checkpoint warning into an agent failure.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        var active = _active;
+        if (active is not null && HistoryEnabled && active.Info.Directory is not null)
+        {
+            try
+            {
+                SessionEventLog.Append(active.EventsPath!, new SessionEventRecord
+                {
+                    Kind = "session_end",
+                    TimestampUtc = _utcNow(),
+                    SessionId = active.Session.SessionId,
+                    Name = active.Manifest?.DisplayName,
+                    TotalMessages = active.Session.MessageHistory.Count,
+                });
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                TryWarn($"failed to append session-end event: {ex.Message}");
+            }
+        }
+        active?.Dispose();
+    }
 
     private void RequireHistory()
     {
@@ -389,6 +738,9 @@ internal sealed class SessionManager : IDisposable
     {
         var previous = _active;
         _active = replacement;
+        _pendingCheckpointNumber = null;
+        _pendingCheckpointFile = null;
+        _lastRecordedMessageCount = replacement.Session.MessageHistory.Count;
         previous?.Dispose();
     }
 
