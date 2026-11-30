@@ -106,6 +106,18 @@ public sealed class CliOptions
     /// </summary>
     public bool NoSessionHistory { get; init; }
 
+    /// <summary>
+    /// True when <c>--new</c> / <c>--new=&lt;name&gt;</c> was passed: start a fresh managed session
+    /// instead of resuming the workdir's latest one. <c>--open</c> is ignored when this is set.
+    /// </summary>
+    public bool NewSessionRequested { get; init; }
+
+    /// <summary>Optional explicit name for <c>--new</c>; <c>null</c> uses the timestamp default.</summary>
+    public string? NewSessionName { get; init; }
+
+    /// <summary>Name of an existing managed session to open for this workdir (<c>--open</c>).</summary>
+    public string? OpenSessionName { get; init; }
+
     /// <summary>Resolved path of the dotenv file loaded before startup, or <c>null</c> when none was used.</summary>
     public string? EnvFilePath { get; init; }
 
@@ -223,6 +235,10 @@ public sealed class CliOptions
                                       rendering an interactive turn.
                 --home <dir>          SharpCoder home for config, sessions and workspaces.json.
                                       Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
+                --new [name]          Start a fresh managed session instead of resuming; the
+                                      optional single-token name may also be --new=<name>.
+                --open <name>         Open an existing managed session and make it current for
+                                      this workdir. Takes a name, never a file path.
                 --no-session-history  Run entirely in memory: read/write no managed session files.
                 --session-history     Re-enable history when SHARPCODER_NO_SESSION_HISTORY=1.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
@@ -264,9 +280,15 @@ public sealed class CliOptions
             events.jsonl, artifacts/ and .lock. <home>/workspaces.json maps canonical workdirs
             to their latest session. latest.json is atomically replaced after each turn and at
             exit. Missing or unreadable state is preserved and a new session is created.
-            --home selects another home; --no-session-history skips every read/write. The legacy
-            --session and --save flags are removed. Transcripts may contain secrets and tool
-            output: protect the home directory (user-only Unix modes are applied, unencrypted).
+            --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
+            and a single-word task immediately after it is read as the optional name — prefer
+            --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --open <name> makes
+            an existing session current for this workdir. In the REPL use /new [name],
+            /session open <name>, /session rename <name>, /session list [all] and /session path.
+            Session commands are unavailable with --no-session-history. --home selects another
+            home; --no-session-history skips every read/write. The legacy --session and --save
+            flags are removed. Transcripts may contain secrets and tool output: protect the home
+            directory (user-only Unix modes are applied, unencrypted).
 
         CONFIG FILE
             <home>/config.yaml is loaded automatically when present. The current folder
@@ -305,6 +327,9 @@ public sealed class CliOptions
             SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b
             SharpCoder.Cli --config work.yaml chat
             SharpCoder.Cli --home /tmp/sharpcoder-test chat
+            SharpCoder.Cli --new run "Start a fresh review"
+            SharpCoder.Cli --new=review-1 run "Fix the failing test"
+            SharpCoder.Cli --open 20261130-150713 chat
             SharpCoder.Cli --no-session-history run "Temporary task"
         """;
 
@@ -370,6 +395,9 @@ public sealed class CliOptions
         string? homePath = null;
         var noSessionHistory = noSessionHistoryFromEnvironment ??
             SharpCoderHome.IsTruthy(Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable));
+        var newSessionRequested = false;
+        string? newSessionName = null;
+        string? openSessionName = null;
         string? envFilePath = null;
         string? configFilePath = null;
         var markdown = MarkdownMode.Auto;
@@ -480,6 +508,16 @@ public sealed class CliOptions
                 case "--home":
                     SetHomePath(ref homePath, RequireValue(args, ref i, arg), arg);
                     break;
+                case "--new":
+                    if (newSessionRequested)
+                        throw new ArgumentException("--new may be specified only once.");
+                    newSessionRequested = true;
+                    if (TryConsumeOptionalSessionName(args, ref i, out var optionalName))
+                        newSessionName = optionalName;
+                    break;
+                case "--open":
+                    SetOpenSessionName(ref openSessionName, RequireValue(args, ref i, arg), arg);
+                    break;
                 case "--no-session-history":
                     noSessionHistory = true;
                     break;
@@ -516,6 +554,19 @@ public sealed class CliOptions
                         SetHomePath(ref homePath, assignedHomePath, arg);
                         break;
                     }
+                    if (arg.StartsWith("--new=", StringComparison.Ordinal))
+                    {
+                        if (newSessionRequested)
+                            throw new ArgumentException("--new may be specified only once.");
+                        newSessionRequested = true;
+                        newSessionName = RequireExplicitSessionName(arg["--new=".Length..], "--new=<name>");
+                        break;
+                    }
+                    if (arg.StartsWith("--open=", StringComparison.Ordinal))
+                    {
+                        SetOpenSessionName(ref openSessionName, arg["--open=".Length..], "--open=<name>");
+                        break;
+                    }
                     if (arg.StartsWith("--session=", StringComparison.Ordinal) ||
                         arg.StartsWith("--save=", StringComparison.Ordinal))
                     {
@@ -530,6 +581,15 @@ public sealed class CliOptions
 
         if (showVersion)
             return new CliOptions { ShowVersion = true };
+
+        // --new wins over --open by design: starting a fresh session never reads the named one.
+        if (newSessionRequested)
+            openSessionName = null;
+
+        if (noSessionHistory && (newSessionRequested || openSessionName is not null))
+            throw new ArgumentException(
+                "--new and --open require managed session history. Remove --no-session-history " +
+                "(or SHARPCODER_NO_SESSION_HISTORY=1), or pass --session-history for one run.");
 
         var task = positionals.Count > 0 ? string.Join(' ', positionals).Trim() : null;
         if (task is { Length: 0 })
@@ -566,6 +626,9 @@ public sealed class CliOptions
             HomePath = effectiveHome.Path,
             HomeSource = effectiveHome.Source,
             NoSessionHistory = noSessionHistory,
+            NewSessionRequested = newSessionRequested,
+            NewSessionName = newSessionName,
+            OpenSessionName = openSessionName,
             EnvFilePath = envFile?.Path ?? envFilePath,
             ConfigPath = config?.Path ?? configFilePath,
             ConfigFileLoaded = config?.File is not null,
@@ -595,6 +658,55 @@ public sealed class CliOptions
         candidate = EnvFile.RequireNonEmptyPath(candidate, flag);
         if (current is not null)
             throw new ArgumentException("--home may be specified only once.");
+        current = candidate;
+    }
+
+    private const string SessionNameHint =
+        "Use a single token without whitespace or path separators (e.g. review-1); see --help.";
+
+    /// <summary>
+    /// Strict lookahead for <c>--new [name]</c>. A following option, command keyword or quoted
+    /// task stays a normal argument; only a valid single-token name is consumed. Options with a
+    /// required value consume their own value before this loop reaches <c>--new</c>, so a name
+    /// candidate can never be a value another option still needs.
+    /// </summary>
+    private static bool TryConsumeOptionalSessionName(string[] args, ref int i, out string? name)
+    {
+        name = null;
+        if (i + 1 >= args.Length)
+            return false;
+
+        var candidate = args[i + 1];
+        if (candidate.Length == 0 || candidate.StartsWith('-') ||
+            candidate is "run" or "chat" ||
+            !SessionNaming.IsValidFolderName(candidate, out _))
+        {
+            return false;
+        }
+
+        name = candidate;
+        i++;
+        return true;
+    }
+
+    private static string RequireExplicitSessionName(string? value, string flag)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            throw new ArgumentException($"Missing session name for {flag}. {SessionNameHint}");
+        // --open <name> consumes its value so a following flag must never be swallowed as a name.
+        if (value.StartsWith('-'))
+            throw new ArgumentException(
+                $"Invalid session name for {flag}: a name cannot start with '-'. {SessionNameHint}");
+        if (!SessionNaming.IsValidFolderName(value, out var error))
+            throw new ArgumentException($"Invalid session name for {flag}: {error} {SessionNameHint}");
+        return value;
+    }
+
+    private static void SetOpenSessionName(ref string? current, string? candidate, string flag)
+    {
+        candidate = RequireExplicitSessionName(candidate, flag);
+        if (current is not null)
+            throw new ArgumentException("--open may be specified only once.");
         current = candidate;
     }
 

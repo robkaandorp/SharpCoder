@@ -23,12 +23,20 @@ internal sealed class SessionTestRoot : IDisposable
     public SharpCoderHome Home(SharpCoderHomeSource source = SharpCoderHomeSource.Default) =>
         new(HomePath, source);
 
-    public CliOptions Options(string? workDirectory = null, bool noSessionHistory = false) => new()
+    public CliOptions Options(
+        string? workDirectory = null,
+        bool noSessionHistory = false,
+        bool newSessionRequested = false,
+        string? newSessionName = null,
+        string? openSessionName = null) => new()
     {
         WorkDirectory = workDirectory ?? WorkDirectory,
         HomePath = HomePath,
         HomeSource = SharpCoderHomeSource.CommandLine,
         NoSessionHistory = noSessionHistory,
+        NewSessionRequested = newSessionRequested,
+        NewSessionName = newSessionName,
+        OpenSessionName = openSessionName,
         Model = "copilot/test",
     };
 

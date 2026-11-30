@@ -103,6 +103,20 @@ internal sealed class SessionLockInfo
     public string MachineName { get; set; } = string.Empty;
 }
 
+/// <summary>Metadata-only row for <c>/session list</c>; never contains transcript contents.</summary>
+internal sealed record SessionListEntry(
+    string Name,
+    string DisplayName,
+    string Directory,
+    string WorkDirectory,
+    bool CurrentWorkdir,
+    DateTimeOffset UpdatedAt,
+    string SessionId,
+    bool Active);
+
+/// <summary>Result of listing managed sessions, including a bounded warning for skipped folders.</summary>
+internal sealed record SessionListResult(IReadOnlyList<SessionListEntry> Sessions, string? Warning);
+
 /// <summary>Read-only display details for the active managed session.</summary>
 public sealed record ManagedSessionInfo(
     string? Name,

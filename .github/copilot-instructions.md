@@ -36,8 +36,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-1,980 passed, 0 failed, 0 skipped (908 core, 540 provider, 532 CLI; duration
-1m 16s 448ms). To run a targeted class:
+2,032 passed, 0 failed, 0 skipped (908 core, 540 provider, 584 CLI; duration
+1m 16s 344ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -153,7 +153,29 @@ description in sync; never expose a model-controlled bypass.
   regular source files (excluding transient `.lock`/`*.tmp`), assign a new
   `AgentSession.Fork()` identity and leave the source unchanged. Artifact tools
   must stay confined to `<session>/artifacts/` and label returned content as
-  untrusted data; do not relax `FileTools`' workdir confinement.
+  untrusted data; do not relax `FileTools`' workdir confinement. The phase-2
+  lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,
+  `/new [name]`, `/session open|rename|list|path`) are CLI-only: parsing and help
+  live in `CliOptions`, REPL dispatch in `SessionCommandHandler`, and folder,
+  lock and registry transitions in `SessionManager`. A switch must finalize
+  `latest.json` before releasing the old `.lock` and acquiring the new one;
+  `--no-session-history` disables all lifecycle commands (bare `/session`
+  statistics still work in memory). `Program` must read
+  `SessionManager.Active!.Session` for every turn so a REPL switch is not
+  followed by a save of the old transcript.
+- **Agent runs use their own SharpCoder home:** when this coding agent (or any
+  nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
+  demos) launches the CLI, always pass `--home` with a dedicated agent-only
+  folder, e.g. `<repo>/.scratch/sharpcoder-agent-home` or a fresh temp directory.
+  Do not use the human user's default `~/.sharpcoder` or their `SHARPCODER_HOME`,
+  do not export/change that variable, and do not write into the user's home;
+  `--home` wins over both the environment variable and the default. Managed
+  sessions are folder-backed: `workspaces.json` maps the canonical workdir to a
+  single active session and `.lock` permits one live owner, so sharing a home
+  would resume or overwrite the user's session, contend for their lock, and mix
+  agent transcripts into their history. Use `--no-session-history` for runs that
+  need no session files at all. Only inspect the user's home read-only when the
+  user explicitly asks for it.
 - **CLI is a .NET tool package:** `src/SharpCoder.Cli/SharpCoder.Cli.csproj` sets
   `PackAsTool`, `ToolCommandName=sharpcoder` and `PackageId=SharpCoder.Cli`, and
   packs its `README.md` as the NuGet readme. Keep the package ID distinct from

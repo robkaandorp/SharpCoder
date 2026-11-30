@@ -31,6 +31,8 @@ public class SessionConfigurationTests
     [InlineData("session-name: experiment")]
     [InlineData("session: session.json")]
     [InlineData("save: session.json")]
+    [InlineData("new: experiment")]
+    [InlineData("open: experiment")]
     [InlineData("no-session-history: true")]
     [InlineData("api-key: secret")]
     public void ConfigFile_SessionHomeOrSecretKey_IsRejected(string yaml)

@@ -62,15 +62,21 @@ sharpcoder --model ollama-local/llama3 --env .env --config work.yaml "Review thi
 
 # read-only review: no write_file / edit_file tools
 sharpcoder --read-only "review the changes"
+
+# start a fresh named session, or resume an existing one
+sharpcoder --new=review-1 run "Fix the failing test"
+sharpcoder --open 20261130-150713 chat
 ```
 
-`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--shell`, `--confirm-tools`, `--verbose`, `--home`, `--no-session-history`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `<home>/config.yaml`; explicit command-line flags always win. The current startup folder is the working directory. The legacy `--session`/`--save` flags and `/save` command are removed.
+`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--shell`, `--confirm-tools`, `--verbose`, `--home`, `--new [name]` / `--new=<name>`, `--open <name>`, `--no-session-history`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `<home>/config.yaml`; explicit command-line flags always win. The current startup folder is the working directory. The legacy `--session`/`--save` flags and `/save` command are removed.
 
 When built from source the executable is named `SharpCoder.Cli`; the published tool's command is `sharpcoder`. Several CLI examples and the built-in help text use the source binary name — substitute `sharpcoder` after installing the tool.
 
 ## Managed sessions
 
-The latest session for the current workdir resumes automatically. The default SharpCoder home is `~/.sharpcoder`; `--home <dir>` or `SHARPCODER_HOME` selects another home. `<home>/workspaces.json` maps canonical workdirs to `<home>/sessions/<name>/`. Each session folder contains `latest.json` (current `AgentSession` JSON), `session.json` (metadata), `context/000000-initial.json`, `checkpoints.jsonl`, `events.jsonl`, `artifacts/` and a `.lock` owner file. `latest.json` is atomically replaced after each turn and on exit, so an interrupted write cannot leave a truncated transcript. Missing or unreadable state is preserved and a new session is started. Use `/session` to see the active session, or `--no-session-history`/`SHARPCODER_NO_SESSION_HISTORY=1` for an in-memory run that reads and writes no session files. `--home` and `SHARPCODER_HOME` are CLI/environment settings, never YAML keys.
+The latest session for the current workdir resumes automatically. The default SharpCoder home is `~/.sharpcoder`; `--home <dir>` or `SHARPCODER_HOME` selects another home. `<home>/workspaces.json` maps canonical workdirs to `<home>/sessions/<name>/`. Each session folder contains `latest.json` (current `AgentSession` JSON), `session.json` (metadata), `context/000000-initial.json`, `checkpoints.jsonl`, `events.jsonl`, `artifacts/` and a `.lock` owner file. `latest.json` is atomically replaced after each turn and on exit, so an interrupted write cannot leave a truncated transcript. Missing or unreadable state is preserved and a new session is started.
+
+`--new [name]` / `--new=<name>` starts a fresh session instead of resuming; `--open <name>` makes an existing session current for this workdir. Names are single tokens, not file paths. Prefer `--new run "<task>"` or `--new=<name> "<task>"` for one-shot tasks, because a single-word bare task after `--new` is read as the optional name. In the REPL use `/new [name]`, `/session open <name>`, `/session rename <name>`, `/session list [all]` and `/session path`; `/session` shows statistics. Switches finalize the current session and transfer its `.lock` to the new folder. Use `--no-session-history`/`SHARPCODER_NO_SESSION_HISTORY=1` for an in-memory run that reads and writes no session files; it disables those lifecycle flags and commands. `--home` and `SHARPCODER_HOME` are CLI/environment settings, never YAML keys. `--fork` and artifact tools are planned for later phases.
 
 Full documentation, YAML schema, tool-confirmation behaviour and security notes: <https://github.com/robkaandorp/SharpCoder#command-line-interface>.
 

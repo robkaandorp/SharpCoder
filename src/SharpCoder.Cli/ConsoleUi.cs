@@ -512,7 +512,12 @@ public sealed class ConsoleUi
     {
         var table = new Table().Border(TableBorder.Rounded).AddColumn("[dim]Command[/]").AddColumn("[dim]Description[/]");
         table.AddRow("/help", "Show this help");
+        table.AddRow("/new [[name]]", "Finalize the current session and start a new managed session");
         table.AddRow("/session", "Show the active managed session and session statistics");
+        table.AddRow("/session open [[name]]", "Switch to an existing managed session");
+        table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");
+        table.AddRow("/session list [[all]]", "List sessions for this workdir (or all workdirs)");
+        table.AddRow("/session path", "Print the active session folder");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
@@ -554,6 +559,59 @@ public sealed class ConsoleUi
         table.AddRow("Last activity", session.LastActivityAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
         SpectreWidgets.WriteWidget(RenderConsole, table);
     }
+
+    /// <summary>Renders metadata-only rows for <c>/session list</c> through a Spectre table.</summary>
+    internal void ShowSessionList(SessionListResult result, bool allWorkdirs)
+    {
+        var table = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]Session[/]")
+            .AddColumn("[dim]Active[/]")
+            .AddColumn("[dim]Workdir[/]")
+            .AddColumn("[dim]Updated[/]");
+
+        foreach (var entry in result.Sessions)
+        {
+            var name = string.Equals(entry.DisplayName, entry.Name, StringComparison.Ordinal)
+                ? Markup.Escape(entry.DisplayName)
+                : $"{Markup.Escape(entry.DisplayName)} [dim]({Markup.Escape(entry.Name)})[/]";
+            var workdir = Markup.Escape(entry.WorkDirectory.Length > 0 ? entry.WorkDirectory : "(unknown)");
+            if (allWorkdirs && entry.CurrentWorkdir)
+                workdir += " [dim](current)[/]";
+            table.AddRow(
+                name,
+                entry.Active ? $"[{Good}]active[/]" : "[dim]-[/]",
+                workdir,
+                $"[dim]{Markup.Escape(entry.UpdatedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+        }
+
+        SpectreWidgets.WriteWidget(RenderConsole, table);
+        if (result.Sessions.Count == 0)
+        {
+            Info(allWorkdirs
+                ? "No managed sessions were found under the SharpCoder home."
+                : "No managed sessions were found for this workdir; try /session list all.");
+        }
+        if (result.Warning is not null)
+            Info(result.Warning);
+    }
+
+    /// <summary>Prints the active session folder.</summary>
+    public void SessionPath(ManagedSessionInfo info)
+    {
+        if (info.Directory is null)
+        {
+            Info("The active session has no folder (session history is disabled).");
+            return;
+        }
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{Accent}]Session folder:[/] [dim]{Markup.Escape(info.Directory)}[/]");
+    }
+
+    /// <summary>Reports a successful rename through widgets.</summary>
+    public void SessionRenamed(ManagedSessionInfo info) =>
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{Good}]✓[/] Renamed session to [dim]{Markup.Escape(info.Name ?? "(in memory)")}[/] — " +
+            $"folder [dim]{Markup.Escape(info.Directory ?? "(no files)")}[/]");
 
     /// <summary>Clears the terminal.</summary>
     public void Clear() => RenderConsole.Clear();

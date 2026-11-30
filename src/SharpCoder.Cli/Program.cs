@@ -95,6 +95,7 @@ internal static class Program
             args,
             path => ConfigFile.ResolveConfigPath(path, home.Path));
         using var sessions = new SessionManager(home, options, Version);
+        var sessionCommands = new SessionCommandHandler(sessions, ui, options.ContextTokens);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         await using var factory = new AgentFactory(options, ui);
 
@@ -134,7 +135,7 @@ internal static class Program
             }
             else
             {
-                SaveLatestToDisk(ui, sessions, session);
+                SaveLatestToDisk(ui, sessions);
                 ui.RestoreCursor();
                 sessions.Dispose();
                 Environment.Exit(0);
@@ -145,13 +146,13 @@ internal static class Program
         try
         {
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(agent, session, options, ui, sessions).ConfigureAwait(false)
-                : await ChatAsync(agent, session, options, ui, configManager, sessions, active.Info)
+                ? await RunOnceAsync(agent, options, ui, sessions).ConfigureAwait(false)
+                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands)
                     .ConfigureAwait(false);
         }
         finally
         {
-            SaveLatestToDisk(ui, sessions, session);
+            SaveLatestToDisk(ui, sessions);
             ui.RestoreCursor();
         }
         return exitCode;
@@ -165,7 +166,6 @@ internal static class Program
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
     private static async Task<int> RunOnceAsync(
         CodingAgent agent,
-        AgentSession session,
         CliOptions options,
         ConsoleUi ui,
         SessionManager sessions)
@@ -174,9 +174,9 @@ internal static class Program
         int exitCode;
         try
         {
-            exitCode = await ExecuteTurnAsync(agent, session, options.Task!, ui).ConfigureAwait(false);
+            exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
-            await SaveLatestAsync(ui, sessions, session).ConfigureAwait(false);
+            await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
         }
         finally
         {
@@ -188,12 +188,11 @@ internal static class Program
     /// <summary>The interactive REPL.</summary>
     private static async Task<int> ChatAsync(
         CodingAgent agent,
-        AgentSession session,
         CliOptions options,
         ConsoleUi ui,
         ConfigManager config,
         SessionManager sessions,
-        ManagedSessionInfo activeSession)
+        SessionCommandHandler sessionCommands)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -201,8 +200,8 @@ internal static class Program
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
             {
-                await ExecuteTurnAsync(agent, session, initial, ui).ConfigureAwait(false);
-                await SaveLatestAsync(ui, sessions, session).ConfigureAwait(false);
+                await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
             }
             finally
             {
@@ -245,14 +244,16 @@ internal static class Program
 
                 if (input.StartsWith('/'))
                 {
-                    if (HandleSlashCommand(input, ui, session, options, config, activeSession))
+                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
+                            .ConfigureAwait(false))
                         break;
                     continue;
                 }
 
-                await ExecuteTurnAsync(agent, session, input, ui).ConfigureAwait(false);
+                // Session switches replace the active AgentSession; always read it fresh here.
+                await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
-                await SaveLatestAsync(ui, sessions, session).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
             }
             finally
             {
@@ -260,7 +261,7 @@ internal static class Program
             }
         }
 
-        await SaveLatestAsync(ui, sessions, session).ConfigureAwait(false);
+        await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
         return 0;
     }
 
@@ -305,13 +306,11 @@ internal static class Program
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
-    private static bool HandleSlashCommand(
+    private static async Task<bool> HandleSlashCommandAsync(
         string input,
         ConsoleUi ui,
-        AgentSession session,
-        CliOptions options,
         ConfigManager config,
-        ManagedSessionInfo activeSession)
+        SessionCommandHandler sessionCommands)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -332,12 +331,12 @@ internal static class Program
                 ui.Clear();
                 return false;
 
+            case "/new":
+                await sessionCommands.HandleNewAsync(arg).ConfigureAwait(false);
+                return false;
+
             case "/session":
-                ui.ShowSessionStats(
-                    session,
-                    options.ContextTokens,
-                    ConsoleUi.DefaultCompactionThreshold,
-                    activeSession);
+                await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
                 return false;
 
             case "/config":
@@ -447,8 +446,11 @@ internal static class Program
     /// Silently replaces the managed session's <c>latest.json</c> after a completed turn. Errors
     /// are reported through widgets but never turn a successful agent response into a crash.
     /// </summary>
-    private static async Task SaveLatestAsync(ConsoleUi ui, SessionManager sessions, AgentSession session)
+    private static async Task SaveLatestAsync(ConsoleUi ui, SessionManager sessions)
     {
+        var session = sessions.Active?.Session;
+        if (session is null)
+            return;
         try
         {
             await sessions.SaveLatestAsync(session).ConfigureAwait(false);
@@ -460,8 +462,11 @@ internal static class Program
     }
 
     /// <summary>Synchronous variant used from the Ctrl+C handler and process-exit finalizer.</summary>
-    private static void SaveLatestToDisk(ConsoleUi ui, SessionManager sessions, AgentSession session)
+    private static void SaveLatestToDisk(ConsoleUi ui, SessionManager sessions)
     {
+        var session = sessions.Active?.Session;
+        if (session is null)
+            return;
         try
         {
             sessions.SaveLatestAsync(session).GetAwaiter().GetResult();

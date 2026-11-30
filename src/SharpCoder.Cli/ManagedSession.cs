@@ -5,11 +5,15 @@ internal sealed class ManagedSession : IDisposable
 {
     public required AgentSession Session { get; init; }
 
-    public required ManagedSessionInfo Info { get; init; }
+    /// <summary>
+    /// Display details for the active folder. Settable so a rename can point the same live
+    /// session at its new name/path without replacing the <see cref="AgentSession"/>.
+    /// </summary>
+    public required ManagedSessionInfo Info { get; set; }
 
-    public SessionManifest? Manifest { get; init; }
+    public SessionManifest? Manifest { get; set; }
 
-    public SessionLock? Lock { get; init; }
+    public SessionLock? Lock { get; set; }
 
     public string? Directory => Info.Directory;
 

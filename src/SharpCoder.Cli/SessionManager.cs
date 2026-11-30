@@ -5,8 +5,9 @@ namespace SharpCoder.Cli;
 /// <summary>
 /// Foundation for automatic, managed sessions: resolves the current workdir's session from the
 /// workspace registry, creates the folder layout, owns its single-writer lock, and atomically
-/// maintains <c>latest.json</c> and the metadata manifest. Compaction checkpoints, forks and
-/// lifecycle commands build on this class in later phases.
+/// maintains <c>latest.json</c> and the metadata manifest. Lifecycle commands (new, open,
+/// rename and list) are implemented here; compaction checkpoints, forks and artifact tools
+/// build on this class in later phases.
 /// </summary>
 internal sealed class SessionManager : IDisposable
 {
@@ -54,8 +55,14 @@ internal sealed class SessionManager : IDisposable
             return _active;
         }
 
-        SessionPermissions.CreateDirectory(_home.Path, _home.Path);
-        SessionPermissions.CreateDirectory(_home.SessionsPath, _home.Path);
+        // --new deliberately skips the resume path (and --open), while --open selects a named
+        // folder instead of the registry's current pointer. Both own their own registry lock.
+        if (_options.NewSessionRequested)
+            return await NewAsync(_options.NewSessionName, ct).ConfigureAwait(false);
+        if (_options.OpenSessionName is { } openName)
+            return await OpenAsync(openName, ct).ConfigureAwait(false);
+
+        EnsureDirectories();
 
         // Serialize registry reads/creation and session creation across CLI processes. The active
         // process releases this short-lived registry lock and keeps only its session .lock.
@@ -101,7 +108,294 @@ internal sealed class SessionManager : IDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Creates a fresh managed session and points this workdir at it. A live session is finalized
+    /// by the caller first; its owner lock is released only after the new folder is complete.
+    /// </summary>
+    public async Task<ManagedSession> NewAsync(string? explicitName, CancellationToken ct = default)
+    {
+        RequireHistory();
+        EnsureDirectories();
+
+        using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+        var (registry, warning) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+        var created = await CreateSessionAsync(registry, explicitName, warning, ct).ConfigureAwait(false);
+        ReplaceActive(created);
+        return created;
+    }
+
+    /// <summary>
+    /// Opens an existing managed session by name (never a file path) and makes it current for
+    /// this workdir. Missing or unreadable sessions fail with an actionable error; their files
+    /// are never deleted or silently replaced.
+    /// </summary>
+    public async Task<ManagedSession> OpenAsync(string name, CancellationToken ct = default)
+    {
+        RequireHistory();
+        EnsureDirectories();
+        var requested = SessionNaming.ValidateExplicit(name);
+        var directory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, requested.Canonical);
+        if (!Directory.Exists(directory))
+        {
+            throw new ArgumentException(
+                $"Managed session '{requested.DisplayName}' was not found. " +
+                "Use /session list to see available sessions, or --new to start one.");
+        }
+
+        using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+        var alreadyActive = _active is not null &&
+            string.Equals(_active.Manifest?.Name, requested.Canonical, StringComparison.Ordinal);
+        ManagedSession opened;
+        if (alreadyActive)
+        {
+            // Re-opening the live session must not contend with our own owner lock.
+            opened = _active!;
+        }
+        else
+        {
+            var (loaded, _) = await TryLoadExistingAsync(requested.Canonical, null, ct).ConfigureAwait(false);
+            if (loaded is null)
+            {
+                throw new ArgumentException(
+                    $"Managed session '{requested.DisplayName}' is missing or unreadable; its files were preserved. " +
+                    "Use /session list to see available sessions, or --new to start one.");
+            }
+            opened = loaded;
+        }
+
+        try
+        {
+            var (registry, _) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+            registry.Entries[_workDirectoryKey] = new WorkspaceRegistryEntry
+            {
+                SessionName = requested.Canonical,
+                UpdatedAt = _utcNow(),
+            };
+            await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
+            if (!alreadyActive)
+                ReplaceActive(opened);
+            return opened;
+        }
+        catch
+        {
+            if (!alreadyActive)
+                opened.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Renames/moves the active session folder, updates <c>session.json</c> and every registry
+    /// entry that pointed at the old name, and leaves the immutable
+    /// <see cref="AgentSession.SessionId"/> and transcript untouched.
+    /// </summary>
+    public async Task<ManagedSessionInfo> RenameAsync(string newName, CancellationToken ct = default)
+    {
+        RequireHistory();
+        var current = _active ?? throw new InvalidOperationException("There is no active managed session to rename.");
+        if (current.Manifest is null || current.Info.Directory is null)
+            throw new InvalidOperationException("The active in-memory session has no folder to rename.");
+
+        var requested = SessionNaming.ValidateExplicit(newName);
+        var oldName = current.Manifest.Name;
+        var oldDisplayName = current.Manifest.DisplayName;
+        var oldUpdatedAt = current.Manifest.UpdatedAt;
+        var oldInfo = current.Info;
+        var oldDirectory = current.Info.Directory!;
+        var newDirectory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, requested.Canonical);
+        if (string.Equals(requested.Canonical, oldName, StringComparison.Ordinal))
+            throw new ArgumentException($"The session is already named '{oldDisplayName}'.");
+        if (Directory.Exists(newDirectory))
+        {
+            throw new ArgumentException(
+                $"Session '{requested.DisplayName}' already exists. Use /session list to choose another name.");
+        }
+
+        using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+        var (registry, _) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+        var originalEntries = registry.Entries.ToDictionary(
+            kvp => kvp.Key,
+            kvp => new WorkspaceRegistryEntry
+            {
+                SessionName = kvp.Value.SessionName,
+                UpdatedAt = kvp.Value.UpdatedAt,
+            },
+            WorkspacePaths.Comparer);
+
+        var now = _utcNow();
+        foreach (var key in originalEntries
+                     .Where(kvp => string.Equals(kvp.Value.SessionName, oldName, StringComparison.Ordinal))
+                     .Select(kvp => kvp.Key)
+                     .ToArray())
+        {
+            registry.Entries[key] = new WorkspaceRegistryEntry
+            {
+                SessionName = requested.Canonical,
+                UpdatedAt = now,
+            };
+        }
+
+        // Windows will not move a directory while its .lock file is open, so release the owner
+        // lock first and re-acquire it at the new path once the move and metadata writes succeed.
+        var oldLock = current.Lock;
+        oldLock?.Dispose();
+        current.Lock = null;
+
+        var moved = false;
+        try
+        {
+            Directory.Move(oldDirectory, newDirectory);
+            moved = true;
+            current.Manifest.Name = requested.Canonical;
+            current.Manifest.DisplayName = requested.DisplayName;
+            current.Manifest.UpdatedAt = now;
+            await AtomicFile.WriteJsonAsync(
+                Path.Combine(newDirectory, "session.json"),
+                current.Manifest,
+                SessionJson.Options,
+                ct).ConfigureAwait(false);
+            await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
+
+            var info = current.Info with { Name = requested.DisplayName, Directory = newDirectory };
+            current.Info = info;
+            current.Lock = SessionLock.Acquire(newDirectory);
+            return info;
+        }
+        catch
+        {
+            // Best-effort rollback: the live CLI keeps writing to a consistent old session.
+            try
+            {
+                if (moved && Directory.Exists(newDirectory) && !Directory.Exists(oldDirectory))
+                    Directory.Move(newDirectory, oldDirectory);
+                // A partially acquired lock at the target would otherwise move back with the
+                // folder and make the rollback re-acquire conflict with our own process token.
+                var staleLock = Path.Combine(oldDirectory, ".lock");
+                if (File.Exists(staleLock))
+                    File.Delete(staleLock);
+                current.Manifest.Name = oldName;
+                current.Manifest.DisplayName = oldDisplayName;
+                current.Manifest.UpdatedAt = oldUpdatedAt;
+                current.Info = oldInfo;
+                await AtomicFile.WriteJsonAsync(
+                    Path.Combine(oldDirectory, "session.json"),
+                    current.Manifest,
+                    SessionJson.Options,
+                    CancellationToken.None).ConfigureAwait(false);
+                await WriteRegistryAsync(
+                    new WorkspaceRegistry { Entries = originalEntries },
+                    CancellationToken.None).ConfigureAwait(false);
+                current.Lock = SessionLock.Acquire(oldDirectory);
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                // Never mask the original failure with a rollback failure.
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Lists metadata for sessions of the current workdir, or for every workdir with
+    /// <paramref name="allWorkdirs"/>. Unreadable folders are skipped with a bounded warning;
+    /// transcript contents are never read.
+    /// </summary>
+    public async Task<SessionListResult> ListAsync(bool allWorkdirs = false, CancellationToken ct = default)
+    {
+        RequireHistory();
+        if (!Directory.Exists(_home.SessionsPath))
+            return new SessionListResult(Array.Empty<SessionListEntry>(), null);
+
+        var activeName = _active?.Manifest?.Name;
+        var entries = new List<SessionListEntry>();
+        var skipped = 0;
+        foreach (var directory in Directory.EnumerateDirectories(_home.SessionsPath))
+        {
+            var name = Path.GetFileName(directory);
+            if (!SessionNaming.IsValidFolderName(name, out _))
+                continue; // hidden temp folders from an interrupted create are not sessions.
+
+            try
+            {
+                var manifestPath = Path.Combine(directory, "session.json");
+                if (!File.Exists(manifestPath))
+                {
+                    skipped++;
+                    continue;
+                }
+                var json = await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false);
+                var manifest = JsonSerializer.Deserialize<SessionManifest>(json, SessionJson.Options);
+                if (manifest is null || manifest.SchemaVersion != 1 ||
+                    !string.Equals(manifest.Name, name, StringComparison.Ordinal))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var rawKey = string.IsNullOrWhiteSpace(manifest.WorkDirectoryKey)
+                    ? manifest.WorkDirectory
+                    : manifest.WorkDirectoryKey;
+                var key = string.IsNullOrWhiteSpace(rawKey) ? string.Empty : WorkspacePaths.Canonicalize(rawKey);
+                var currentWorkdir = key.Length > 0 && WorkspacePaths.Comparer.Equals(key, _workDirectoryKey);
+                var isActive = string.Equals(name, activeName, StringComparison.Ordinal);
+                if (!allWorkdirs && !currentWorkdir && !isActive)
+                    continue;
+
+                entries.Add(new SessionListEntry(
+                    Name: manifest.Name,
+                    DisplayName: string.IsNullOrEmpty(manifest.DisplayName) ? manifest.Name : manifest.DisplayName,
+                    Directory: directory,
+                    WorkDirectory: manifest.WorkDirectory,
+                    CurrentWorkdir: currentWorkdir,
+                    UpdatedAt: manifest.UpdatedAt,
+                    SessionId: manifest.SessionId,
+                    Active: isActive));
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                skipped++;
+            }
+        }
+
+        var ordered = entries
+            .OrderByDescending(entry => entry.UpdatedAt)
+            .ThenBy(entry => entry.Name, StringComparer.Ordinal)
+            .ToArray();
+        var warning = skipped > 0
+            ? $"{skipped} session folder(s) had unreadable metadata and were omitted."
+            : null;
+        return new SessionListResult(ordered, warning);
+    }
+
     public void Dispose() => _active?.Dispose();
+
+    private void RequireHistory()
+    {
+        if (!HistoryEnabled)
+        {
+            throw new InvalidOperationException(
+                "Session history is disabled for this run (--no-session-history); " +
+                "restart without it to use managed-session commands.");
+        }
+    }
+
+    private void EnsureDirectories()
+    {
+        SessionPermissions.CreateDirectory(_home.Path, _home.Path);
+        SessionPermissions.CreateDirectory(_home.SessionsPath, _home.Path);
+    }
+
+    private void ReplaceActive(ManagedSession replacement)
+    {
+        var previous = _active;
+        _active = replacement;
+        previous?.Dispose();
+    }
+
+    private static bool IsMetadataError(Exception ex) =>
+        ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException or
+            NotSupportedException or ArgumentException or InvalidOperationException or
+            System.Security.SecurityException;
 
     private async Task<(WorkspaceRegistry Registry, string? Warning)> LoadRegistryAsync(CancellationToken ct)
     {

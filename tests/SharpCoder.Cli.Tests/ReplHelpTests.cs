@@ -14,5 +14,10 @@ public class ReplHelpTests
         Assert.Contains("/config save [file]", console.Output, StringComparison.Ordinal);
         Assert.Contains("effective config", console.Output, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("non-default settings", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("/new [name]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session open [name]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session rename [name]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session list [all]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session path", console.Output, StringComparison.Ordinal);
     }
 }
