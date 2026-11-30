@@ -26,10 +26,25 @@ public sealed class ConsoleUi
     private const string Warn = "yellow";
     private const string Bad = "red";
 
-    // ANSI 44 is the standard dark-blue background; 92 keeps the prompt glyph readable on it.
-    private const string ReplInputBackground = "\x1b[44m";
+    // Use a subdued navy instead of the bright standard-blue background (ANSI 44). True-colour
+    // terminals get a precise dark navy; 8-bit/standard terminals get the 256-colour navy palette.
+    // Bright green/white keep the prompt and typed text readable on the darker row.
+    private const string TrueColorReplInputBackground = "\x1b[48;2;10;31;58m";
+    private const string EightBitReplInputBackground = "\x1b[48;5;17m";
     private const string ReplInputPromptForeground = "\x1b[92m";
+    private const string ReplInputTextForeground = "\x1b[97m";
     private const string AnsiReset = "\x1b[0m";
+    // Erase from the cursor to the end of the row. After Enter the cursor is at column zero,
+    // so this clears the terminal's newly created line with the default background.
+    private const string EraseToEndOfLine = "\x1b[0K";
+    // One explicit CRLF after a submitted input leaves a blank, default-background row before
+    // the next prompt or agent output. Raw writes are not translated by the console host.
+    private const string ReplInputBlankLine = "\r\n";
+
+    private static string ReplInputBackground(ColorSystem colorSystem) =>
+        colorSystem == ColorSystem.TrueColor
+            ? TrueColorReplInputBackground
+            : EightBitReplInputBackground;
 
     /// <summary>
     /// Fallback when the effective threshold is not supplied by the caller. Taken from the
@@ -515,40 +530,53 @@ public sealed class ConsoleUi
     internal Action EndInteractivePromptAction => EndInteractivePrompt;
 
     /// <summary>
-    /// Writes the REPL prompt on a dark-blue input row. The background is left active while
-    /// <c>Console.ReadLine</c> echoes the user's text, then cleared by <see cref="EndReplInput"/>.
-    /// Raw/redirected, non-interactive, non-ANSI, and no-color consoles get a plain prompt.
+    /// Writes the REPL prompt on a dark-navy input row. The background and bright-white text
+    /// colour stay active while <c>Console.ReadLine</c> echoes the user's input. After Enter,
+    /// <see cref="EndReplInput"/> resets those colours, clears the newly created row with the
+    /// default background, and writes one blank line before following output. Raw/redirected,
+    /// non-interactive, non-ANSI, and no-color consoles get a plain prompt.
     /// </summary>
     internal void WriteReplPrompt()
     {
         lock (_turnOutputGate)
         {
-            ResetReplInputStyleCore();
+            ResetReplInputStyleCore(clearSubmittedLine: false);
             if (!CanStyleReplInput)
             {
                 TerminalStatusWriter.WriteRaw(RenderConsole, "❯ ");
                 return;
             }
 
+            var background = ReplInputBackground(RenderConsole.Profile.Capabilities.ColorSystem);
             // One space fewer than the console width avoids a deferred wrap at the last column;
             // the carriage return returns to column zero without adding a linefeed.
             var backgroundWidth = Math.Max(1, RenderConsole.Profile.Width - 1);
             TerminalStatusWriter.WriteRaw(RenderConsole,
-                ReplInputBackground + new string(' ', backgroundWidth) + "\r");
-            // Reset after the green prompt only clears its foreground, then re-arm the background
-            // so typed characters stay on the same dark-blue row.
+                background + new string(' ', backgroundWidth) + "\r");
+            // Reset after the green prompt clears both colours, then re-arm the dark navy and
+            // bright white so typed characters remain readable on the same row.
             TerminalStatusWriter.WriteRaw(RenderConsole,
-                ReplInputBackground + ReplInputPromptForeground + "❯ " +
-                AnsiReset + ReplInputBackground);
+                background + ReplInputPromptForeground + "❯ " +
+                AnsiReset + background + ReplInputTextForeground);
             _replInputStyled = true;
         }
     }
 
-    private void ResetReplInputStyleCore()
+    /// <summary>
+    /// Clears the live input style. A submitted line also erases the terminal's newly created row
+    /// to the default background and can add one blank separator line; shutdown restoration does
+    /// not erase a partially typed line.
+    /// </summary>
+    private void ResetReplInputStyleCore(bool clearSubmittedLine, bool addBlankLine = false)
     {
         if (!_replInputStyled)
             return;
-        TerminalStatusWriter.WriteRaw(RenderConsole, AnsiReset);
+        var payload = clearSubmittedLine
+            ? AnsiReset + EraseToEndOfLine
+            : AnsiReset;
+        if (addBlankLine)
+            payload += ReplInputBlankLine;
+        TerminalStatusWriter.WriteRaw(RenderConsole, payload);
         _replInputStyled = false;
     }
 
@@ -562,15 +590,22 @@ public sealed class ConsoleUi
     }
 
     /// <summary>
-    /// Ends one REPL input focus: resets the input background and hides the cursor through any
-    /// following slash-command or agent output. <see cref="EndCursorHiddenTurn"/> restores the
-    /// cursor once that output is complete.
+    /// Ends one REPL input focus: resets the input background, clears the row created by Enter's
+    /// echo back to the default background, optionally writes one blank separator line, and hides
+    /// the cursor through any following slash-command or agent output.
+    /// <see cref="EndCursorHiddenTurn"/> restores the cursor once that output is complete.
     /// </summary>
-    internal void EndReplInput()
+    /// <param name="lineSubmitted">
+    /// True when <c>Console.ReadLine</c> returned a line (Enter was pressed). EOF and exceptions
+    /// still restore the terminal style but do not add a blank line.
+    /// </param>
+    internal void EndReplInput(bool lineSubmitted = true)
     {
         lock (_turnOutputGate)
         {
-            ResetReplInputStyleCore();
+            ResetReplInputStyleCore(
+                clearSubmittedLine: true,
+                addBlankLine: lineSubmitted);
             if (CanControlCursor)
                 CursorVisibility.HideAfterInput(force: true);
         }
@@ -596,7 +631,7 @@ public sealed class ConsoleUi
     }
 
     /// <summary>
-    /// True when the REPL input row can use a dark-blue background. Raw/redirected output,
+    /// True when the REPL input row can use a dark-navy background. Raw/redirected output,
     /// non-interactive hosts, terminals without ANSI, and no-color profiles stay plain.
     /// </summary>
     private bool CanStyleReplInput =>
@@ -611,14 +646,15 @@ public sealed class ConsoleUi
         EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw;
 
     /// <summary>
-    /// Restores the terminal on shutdown, even if a turn ended abnormally. Also clears the
-    /// REPL input background when shutdown happened while a line was being typed.
+    /// Restores the terminal on shutdown, even if a turn ended abnormally. Also resets the
+    /// REPL input style when shutdown happened while a line was being typed, without erasing
+    /// that partially typed line.
     /// </summary>
     internal void RestoreCursor()
     {
         lock (_turnOutputGate)
         {
-            ResetReplInputStyleCore();
+            ResetReplInputStyleCore(clearSubmittedLine: false);
             if (EnableCursorVisibility && CursorVisibility.Enabled)
                 CursorVisibility.Restore();
         }

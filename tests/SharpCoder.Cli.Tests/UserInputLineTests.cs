@@ -4,23 +4,33 @@ using Spectre.Console.Testing;
 namespace SharpCoder.Cli.Tests;
 
 /// <summary>
-/// Regression tests for the dark-blue REPL input row. The raw output path must keep the
-/// background active while the terminal echoes typed text, then reset it exactly once.
-/// Raw/redirected, non-interactive, non-ANSI and no-color hosts stay plain.
+/// Regression tests for the dark-navy REPL input row. The raw output path keeps the darker
+/// background and bright-white foreground active while the terminal echoes typed text. After
+/// Enter, it resets those colours, clears the newly created row, and writes one blank line with
+/// the default background. EOF, shutdown restoration, and plain hosts stay safe.
 /// </summary>
 public class UserInputLineTests
 {
-    private const string DarkBlue = "\x1b[44m";
+    private const string TrueColorDarkNavy = "\x1b[48;2;10;31;58m";
+    private const string EightBitDarkNavy = "\x1b[48;5;17m";
+    private const string BrightBlue = "\x1b[44m";
     private const string BrightGreenPrompt = "\x1b[92m❯ ";
+    private const string BrightWhiteText = "\x1b[97m";
     private const string Reset = "\x1b[0m";
+    private const string EraseToEndOfLine = "\x1b[0K";
+    private const string ReplInputBlankLine = "\r\n";
+    private const string ClearSubmittedLine = Reset + EraseToEndOfLine;
+    private const string SubmittedLineSeparator = ClearSubmittedLine + ReplInputBlankLine;
 
-    private static TestConsole InteractiveConsole(int width = 100)
+    private static TestConsole InteractiveConsole(
+        int width = 100,
+        ColorSystem colorSystem = ColorSystem.TrueColor)
     {
         var console = TestConsoleFactory.Create(width);
         console.EmitAnsiSequences = true;
         console.Profile.Capabilities.Interactive = true;
         console.Profile.Capabilities.Ansi = true;
-        console.Colors(ColorSystem.TrueColor);
+        console.Colors(colorSystem);
         return console;
     }
 
@@ -32,42 +42,79 @@ public class UserInputLineTests
     };
 
     [Fact]
-    public void WriteReplPrompt_InteractiveAnsi_HighlightsFullRowAndLeavesBackgroundForTypedInput()
+    public void WriteReplPrompt_TrueColorConsole_UsesDarkNavyAndBrightWhiteForTypedInput()
     {
-        var console = InteractiveConsole(width: 40);
+        var console = InteractiveConsole(width: 40, colorSystem: ColorSystem.TrueColor);
         var ui = Ui(console);
 
         ui.WriteReplPrompt();
         var output = console.Output;
 
-        Assert.Contains(DarkBlue, output);
+        Assert.True(output.Contains(TrueColorDarkNavy, StringComparison.Ordinal));
+        Assert.Equal(-1, output.IndexOf(BrightBlue, StringComparison.Ordinal));
         Assert.Contains(new string(' ', 39), output); // width - 1, avoiding a deferred wrap
         Assert.Contains(BrightGreenPrompt, output);
         Assert.Contains("\r", output);
         Assert.DoesNotContain('\n', output);
-        Assert.True(output.EndsWith(Reset + DarkBlue, StringComparison.Ordinal),
-            "The background must remain active for Console.ReadLine's echoed input.");
+        Assert.EndsWith(Reset + TrueColorDarkNavy + BrightWhiteText,
+            output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(ColorSystem.EightBit)]
+    [InlineData(ColorSystem.Standard)]
+    public void WriteReplPrompt_EightBitOrStandardConsole_Uses256ColorDarkNavy(ColorSystem colorSystem)
+    {
+        var console = InteractiveConsole(width: 40, colorSystem: colorSystem);
+        var ui = Ui(console);
+
+        ui.WriteReplPrompt();
+        var output = console.Output;
+
+        Assert.True(output.Contains(EightBitDarkNavy, StringComparison.Ordinal));
+        Assert.Equal(-1, output.IndexOf(BrightBlue, StringComparison.Ordinal));
+        Assert.EndsWith(Reset + EightBitDarkNavy + BrightWhiteText,
+            output, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void EndReplInput_ResetsBackgroundExactlyOnce()
+    public void EndReplInput_SubmittedLine_ClearsEchoedRowAndAddsBlankLineExactlyOnce()
     {
         var console = InteractiveConsole();
         var ui = Ui(console);
 
         ui.WriteReplPrompt();
         var beforeEnd = console.Output.Length;
-        ui.EndReplInput();
+        ui.EndReplInput(lineSubmitted: true);
 
-        Assert.Equal(Reset, console.Output[beforeEnd..]);
+        var separator = console.Output[beforeEnd..];
+        Assert.Equal(SubmittedLineSeparator, separator);
+        Assert.EndsWith(ReplInputBlankLine, separator, StringComparison.Ordinal);
+        Assert.Equal(-1, separator.IndexOf(TrueColorDarkNavy, StringComparison.Ordinal));
+        Assert.Equal(-1, separator.IndexOf(EightBitDarkNavy, StringComparison.Ordinal));
 
         var afterFirstEnd = console.Output.Length;
-        ui.EndReplInput();
+        ui.EndReplInput(lineSubmitted: true);
         Assert.Equal(afterFirstEnd, console.Output.Length);
     }
 
     [Fact]
-    public void RestoreCursor_ResetsBackgroundAfterInterruptedInput()
+    public void EndReplInput_EndOfInput_ClearsEchoedRowWithoutAddingBlankLine()
+    {
+        var console = InteractiveConsole();
+        var ui = Ui(console);
+
+        ui.WriteReplPrompt();
+        var beforeEnd = console.Output.Length;
+        ui.EndReplInput(lineSubmitted: false);
+
+        var reset = console.Output[beforeEnd..];
+        Assert.Equal(ClearSubmittedLine, reset);
+        Assert.DoesNotContain('\n', reset);
+    }
+
+    [Fact]
+    public void RestoreCursor_ResetsBackgroundWithoutErasingPartiallyTypedLine()
     {
         var console = InteractiveConsole();
         var ui = Ui(console);
@@ -76,7 +123,49 @@ public class UserInputLineTests
         var beforeRestore = console.Output.Length;
         ui.RestoreCursor();
 
-        Assert.Equal(Reset, console.Output[beforeRestore..]);
+        var reset = console.Output[beforeRestore..];
+        Assert.Equal(Reset, reset);
+        Assert.DoesNotContain('\n', reset);
+        Assert.Equal(-1, console.Output.IndexOf(EraseToEndOfLine, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void EndReplInput_WithoutStyledPrompt_WritesNoAnsi()
+    {
+        var console = InteractiveConsole();
+        var ui = Ui(console);
+
+        ui.EndReplInput(lineSubmitted: true);
+
+        Assert.Empty(console.Output);
+    }
+
+    [Fact]
+    public void EndReplInput_RawMode_LeavesPlainPrompt()
+    {
+        var console = InteractiveConsole();
+        var ui = Ui(console, MarkdownMode.Raw);
+
+        ui.WriteReplPrompt();
+        ui.EndReplInput(lineSubmitted: true);
+
+        Assert.Equal("❯ ", console.Output);
+        Assert.DoesNotContain('\u001B', console.Output);
+        Assert.DoesNotContain('\n', console.Output);
+    }
+
+    [Fact]
+    public void EndReplInput_NonInteractiveConsole_LeavesPlainPrompt()
+    {
+        var console = TestConsoleFactory.Create(width: 100);
+        var ui = Ui(console);
+
+        ui.WriteReplPrompt();
+        ui.EndReplInput(lineSubmitted: true);
+
+        Assert.Equal("❯ ", console.Output);
+        Assert.DoesNotContain('\u001B', console.Output);
+        Assert.DoesNotContain('\n', console.Output);
     }
 
     [Fact]

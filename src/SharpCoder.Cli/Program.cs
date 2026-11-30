@@ -161,14 +161,15 @@ internal static class Program
         {
             ui.WriteReplPrompt();
             ui.BeginReplInput();
-            string? line;
+            string? line = null;
             try
             {
                 line = Console.ReadLine();
             }
             finally
             {
-                ui.EndReplInput();
+                // Only Enter creates a new echoed row; EOF should not add a blank separator.
+                ui.EndReplInput(line is not null);
             }
             if (line is null) // Ctrl+D / end of redirected input
             {

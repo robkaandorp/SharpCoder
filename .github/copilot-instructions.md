@@ -34,8 +34,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-1,808 passed, 0 failed, 0 skipped (908 core, 540 provider, 360 CLI; duration
-1m 15s 901ms). To run a targeted class:
+1,814 passed, 0 failed, 0 skipped (908 core, 540 provider, 366 CLI; duration
+1m 16s 039ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
