@@ -30,7 +30,13 @@ internal sealed class SessionTestRoot : IDisposable
         string? newSessionName = null,
         string? openSessionName = null,
         bool forkSessionRequested = false,
-        string? forkSessionName = null) => new()
+        string? forkSessionName = null,
+        bool readOnly = false,
+        bool noEnvContext = false,
+        bool noWebTools = false,
+        ToolConfirmationMode? confirmTools = null,
+        int? sessionRetentionDays = null,
+        int? sessionMaxCheckpoints = null) => new()
     {
         WorkDirectory = workDirectory ?? WorkDirectory,
         HomePath = HomePath,
@@ -41,6 +47,12 @@ internal sealed class SessionTestRoot : IDisposable
         OpenSessionName = openSessionName,
         ForkSessionRequested = forkSessionRequested,
         ForkSessionName = forkSessionName,
+        ReadOnly = readOnly,
+        NoEnvContext = noEnvContext,
+        NoWebTools = noWebTools,
+        ConfirmTools = confirmTools ?? ToolConfirmationMode.Auto,
+        SessionRetentionDays = sessionRetentionDays,
+        SessionMaxCheckpoints = sessionMaxCheckpoints,
         Model = "copilot/test",
     };
 

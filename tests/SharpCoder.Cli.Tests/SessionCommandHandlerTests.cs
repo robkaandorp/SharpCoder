@@ -177,6 +177,31 @@ public class SessionCommandHandlerTests
     }
 
     [Fact]
+    public async Task HandleSessionAsync_Artifacts_RendersBoundedArtifactTable()
+    {
+        using var harness = new Harness();
+        await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        await harness.ArtifactTools.WriteSessionArtifactAsync(
+            "plan.md", "# Review plan", TestContext.Current.CancellationToken);
+
+        await harness.Handler.HandleSessionAsync("artifacts", TestContext.Current.CancellationToken);
+
+        Assert.Contains("plan.md", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("untrusted data", harness.Console.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task HandleSessionAsync_ArtifactsWithArguments_ReportsActionableError()
+    {
+        using var harness = new Harness();
+        await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+
+        await harness.Handler.HandleSessionAsync("artifacts extra", TestContext.Current.CancellationToken);
+
+        Assert.Contains("takes no arguments", harness.Console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task HandleSessionAsync_BareCommand_ShowsStatsInEphemeralMode()
     {
         using var harness = new Harness(noSessionHistory: true);
@@ -199,9 +224,11 @@ public class SessionCommandHandlerTests
         await harness.Handler.HandleSessionAsync("rename x", TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("list", TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("path", TestContext.Current.CancellationToken);
+        await harness.Handler.HandleSessionAsync("artifacts", TestContext.Current.CancellationToken);
 
         Assert.Contains("--no-session-history", harness.Console.Output, StringComparison.Ordinal);
         Assert.Contains("/fork", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("artifacts", harness.Console.Output, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(harness.Root.HomePath));
     }
 
@@ -248,22 +275,120 @@ public class SessionCommandHandlerTests
         Assert.Contains("takes no arguments", harness.Console.Output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task HandleSessionAsync_Checkpoints_RendersBoundedMetadataTable()
+    {
+        using var harness = new Harness();
+        await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+
+        await harness.Handler.HandleSessionAsync("checkpoints", TestContext.Current.CancellationToken);
+
+        Assert.Contains("000000", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("initial", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("untrusted data", harness.Console.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task HandleSessionAsync_PruneConfirmed_AppliesConfiguredRetention()
+    {
+        using var harness = new Harness(
+            sessionMaxCheckpoints: 1,
+            readPruneKey: () => 'y',
+            canPromptInteractively: () => true);
+        var active = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        await CreateCompletedCheckpointAsync(active, 1, TestContext.Current.CancellationToken);
+        await CreateCompletedCheckpointAsync(active, 2, TestContext.Current.CancellationToken);
+        var first = Path.Combine(active.Info.Directory!, "context",
+            SessionNaming.FormatCheckpoint(1, "pre-compaction"));
+
+        await harness.Handler.HandleSessionAsync("prune", TestContext.Current.CancellationToken);
+
+        Assert.Contains("yes", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("Checkpoint files deleted", harness.Console.Output, StringComparison.Ordinal);
+        Assert.False(File.Exists(first));
+    }
+
+    [Fact]
+    public async Task HandleSessionAsync_PruneDeclined_KeepsHistory()
+    {
+        using var harness = new Harness(
+            sessionMaxCheckpoints: 1,
+            readPruneKey: () => 'n',
+            canPromptInteractively: () => true);
+        var active = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        await CreateCompletedCheckpointAsync(active, 1, TestContext.Current.CancellationToken);
+        await CreateCompletedCheckpointAsync(active, 2, TestContext.Current.CancellationToken);
+        var first = Path.Combine(active.Info.Directory!, "context",
+            SessionNaming.FormatCheckpoint(1, "pre-compaction"));
+
+        await harness.Handler.HandleSessionAsync("prune", TestContext.Current.CancellationToken);
+
+        Assert.Contains("Prune cancelled", harness.Console.Output, StringComparison.Ordinal);
+        Assert.True(File.Exists(first));
+    }
+
+    [Fact]
+    public async Task HandleSessionAsync_PruneNonInteractive_ReportsActionableError()
+    {
+        using var harness = new Harness(canPromptInteractively: () => false);
+        await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+
+        await harness.Handler.HandleSessionAsync("prune", TestContext.Current.CancellationToken);
+
+        Assert.Contains("requires an interactive terminal", harness.Console.Output, StringComparison.Ordinal);
+    }
+
+    private static async Task CreateCompletedCheckpointAsync(
+        ManagedSession active,
+        int number,
+        CancellationToken ct)
+    {
+        var fileName = SessionNaming.FormatCheckpoint(number, "pre-compaction");
+        var path = Path.Combine(active.Info.Directory!, "context", fileName);
+        await File.WriteAllTextAsync(path, "snapshot", ct);
+        await SessionEventLog.AppendAsync(active.CheckpointsPath!, new CheckpointRecord
+        {
+            Kind = "compacted",
+            TimestampUtc = DateTimeOffset.UtcNow,
+            Number = number,
+            File = $"context/{fileName}",
+        }, ct);
+    }
+
     private sealed class Harness : IDisposable
     {
         public SessionTestRoot Root { get; } = new();
         public TestConsole Console { get; } = TestConsoleFactory.Create(width: 160);
         public ConsoleUi Ui { get; }
         public SessionManager Manager { get; }
+        public SessionArtifactTools ArtifactTools { get; }
         public SessionCommandHandler Handler { get; }
 
-        public Harness(bool noSessionHistory = false)
+        public Harness(
+            bool noSessionHistory = false,
+            bool readOnly = false,
+            int? sessionRetentionDays = null,
+            int? sessionMaxCheckpoints = null,
+            Func<char?>? readPruneKey = null,
+            Func<bool>? canPromptInteractively = null)
         {
             Ui = new ConsoleUi { RenderConsole = Console };
-            Manager = new SessionManager(
-                Root.Home(),
-                Root.Options(noSessionHistory: noSessionHistory),
-                "test-version");
-            Handler = new SessionCommandHandler(Manager, Ui, contextTokens: null);
+            var options = Root.Options(
+                noSessionHistory: noSessionHistory,
+                readOnly: readOnly,
+                noEnvContext: true,
+                noWebTools: true,
+                sessionRetentionDays: sessionRetentionDays,
+                sessionMaxCheckpoints: sessionMaxCheckpoints);
+            Manager = new SessionManager(Root.Home(), options, "test-version");
+            ArtifactTools = new SessionArtifactTools(Manager, options);
+            Handler = new SessionCommandHandler(
+                Manager,
+                Ui,
+                contextTokens: null,
+                artifactTools: ArtifactTools,
+                readPruneKey: readPruneKey,
+                canPromptInteractively: canPromptInteractively);
         }
 
         public void Dispose()

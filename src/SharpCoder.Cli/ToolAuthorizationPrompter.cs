@@ -56,12 +56,15 @@ internal sealed class ToolAuthorizationPolicy
 {
     /// <summary>
     /// Tools whose calls can change the workspace or disclose data to / fetch content from an
-    /// external backend, and therefore need consent. Local reads and skills are never guarded.
+    /// external backend, and therefore need consent. Session-artifact writes and deletes also
+    /// change durable state; local reads, listing, history search and skills are never guarded.
     /// </summary>
     internal static readonly HashSet<string> SensitiveTools = new(StringComparer.Ordinal)
     {
         "write_file",
         "edit_file",
+        "write_session_artifact",
+        "delete_session_artifact",
         "execute_bash_command",
         "web_search",
         "web_fetch",

@@ -540,6 +540,9 @@ public sealed class ConsoleUi
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");
         table.AddRow("/session list [[all]]", "List sessions for this workdir (or all workdirs)");
         table.AddRow("/session path", "Print the active session folder");
+        table.AddRow("/session artifacts", "List bounded metadata for this session's artifact files");
+        table.AddRow("/session checkpoints", "Show numbered checkpoints and compaction metadata");
+        table.AddRow("/session prune", "Apply configured session retention after confirmation");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
@@ -615,6 +618,119 @@ public sealed class ConsoleUi
         }
         if (result.Warning is not null)
             Info(result.Warning);
+    }
+
+    /// <summary>Renders the bounded artifact listing used by <c>/session artifacts</c>.</summary>
+    internal void ShowSessionArtifacts(SessionArtifactListResult result)
+    {
+        var table = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]Artifact[/]")
+            .AddColumn("[dim]Bytes[/]")
+            .AddColumn("[dim]Updated[/]");
+        foreach (var entry in result.Artifacts)
+        {
+            table.AddRow(
+                Markup.Escape(entry.RelativePath),
+                entry.Bytes.ToString("n0"),
+                $"[dim]{Markup.Escape(entry.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+        }
+        SpectreWidgets.WriteWidget(RenderConsole, table);
+        Info("Artifact names are untrusted data; use read_session_artifact to inspect contents.");
+        if (result.Artifacts.Count == 0)
+            Info("No session artifacts were found.");
+        if (result.Truncated)
+            Info($"Artifact list was truncated at {SessionArtifactTools.MaxListEntries} entries.");
+        if (result.Warning is not null)
+            Info(result.Warning);
+    }
+
+    /// <summary>Renders bounded, metadata-only checkpoint rows for <c>/session checkpoints</c>.</summary>
+    internal void ShowSessionCheckpoints(SessionCheckpointListResult result)
+    {
+        var table = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]#[/]")
+            .AddColumn("[dim]Kind[/]")
+            .AddColumn("[dim]Status[/]")
+            .AddColumn("[dim]When (UTC)[/]")
+            .AddColumn("[dim]File[/]")
+            .AddColumn("[dim]Bytes[/]")
+            .AddColumn("[dim]Details[/]");
+
+        foreach (var entry in result.Checkpoints)
+        {
+            var details = BuildCheckpointDetails(entry);
+            table.AddRow(
+                entry.Number.ToString("D6"),
+                Markup.Escape(entry.Kind),
+                Markup.Escape(entry.Status),
+                entry.TimestampUtc is { } timestamp
+                    ? $"[dim]{Markup.Escape(timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss"))}[/]"
+                    : "[dim]unknown[/]",
+                Markup.Escape(entry.File ?? "-"),
+                entry.Bytes?.ToString("n0") ?? "[dim]-[/]",
+                Markup.Escape(details));
+        }
+
+        SpectreWidgets.WriteWidget(RenderConsole, table);
+        Info("Checkpoint names and metadata are untrusted data; full transcripts are never shown.");
+        if (result.Checkpoints.Count == 0)
+            Info("No numbered checkpoints were found.");
+        if (result.Truncated)
+            Info($"Checkpoint listing was truncated at {SessionArtifactTools.MaxListEntries} entries.");
+        if (result.Warning is not null)
+            Info(result.Warning);
+    }
+
+    /// <summary>Renders the bounded result of one <c>/session prune</c> retention pass.</summary>
+    internal void ShowSessionPruneResult(SessionPruneResult result)
+    {
+        var table = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]Field[/]")
+            .AddColumn("[dim]Value[/]");
+        table.AddRow("Checkpoint files deleted", result.DeletedCheckpointFiles.ToString("n0"));
+        table.AddRow("Checkpoint rows deleted", result.DeletedCheckpointRows.ToString("n0"));
+        table.AddRow("Event lines deleted", result.DeletedEventLines.ToString("n0"));
+        table.AddRow("Bytes freed", result.FreedBytes.ToString("n0"));
+        SpectreWidgets.WriteWidget(RenderConsole, table);
+        if (result.DeletedCheckpointFiles == 0 && result.DeletedCheckpointRows == 0 &&
+            result.DeletedEventLines == 0)
+            Info("Nothing was pruned; the retained history already satisfies the policy.");
+        if (result.Warning is not null)
+            Info(result.Warning);
+    }
+
+    /// <summary>
+    /// Writes the destructive prune question without a trailing newline, reads one key, and echoes
+    /// yes/no on the same line. Only y/Y accepts; EOF and all other keys keep the default no.
+    /// </summary>
+    internal static bool AskPruneConfirmation(IAnsiConsole console, Func<char?> readKey)
+    {
+        ArgumentNullException.ThrowIfNull(console);
+        ArgumentNullException.ThrowIfNull(readKey);
+        SpectreWidgets.WriteMarkup(
+            console,
+            "[yellow]?[/] Apply session retention and delete old history? " +
+            $"[dim]{Markup.Escape("[y/N]")}[/] ");
+        var accepted = readKey() is 'y' or 'Y';
+        SpectreWidgets.WriteMarkupLine(console, accepted ? "[green]yes[/]" : "[red]no[/]");
+        return accepted;
+    }
+
+    private static string BuildCheckpointDetails(SessionCheckpointEntry entry)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(entry.Reason))
+            parts.Add(entry.Reason!);
+        if (entry.MessagesBefore is { } before)
+            parts.Add($"{before:n0} msgs before");
+        if (entry.MessagesAfter is { } after)
+            parts.Add($"{after:n0} after");
+        if (entry.ReductionPercent is { } reduction)
+            parts.Add($"{reduction}% reduced");
+        if (!string.IsNullOrWhiteSpace(entry.Error))
+            parts.Add(entry.Error!);
+        var text = parts.Count == 0 ? "-" : string.Join(" · ", parts);
+        return SessionEventLog.Sanitize(text, SessionArtifactTools.MaxSnippetChars);
     }
 
     /// <summary>Prints the active session folder.</summary>

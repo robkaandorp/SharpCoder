@@ -103,4 +103,19 @@ internal static class SessionNaming
             throw new ArgumentException("Checkpoint suffixes must contain only letters, digits and hyphens.", nameof(suffix));
         return $"{number:D6}-{suffix}.json";
     }
+
+    /// <summary>Parses a canonical six-digit numbered snapshot name without trusting its suffix.</summary>
+    public static bool TryParseCheckpoint(string fileName, out int number, out string suffix)
+    {
+        number = 0;
+        suffix = string.Empty;
+        if (!fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var stem = fileName[..^".json".Length];
+        if (stem.Length < 8 || stem[6] != '-' ||
+            !int.TryParse(stem[..6], NumberStyles.None, CultureInfo.InvariantCulture, out number))
+            return false;
+        suffix = stem[7..];
+        return suffix.Length > 0 && suffix.All(ch => char.IsAsciiLetterOrDigit(ch) || ch == '-');
+    }
 }

@@ -10,6 +10,8 @@ namespace SharpCoder.Cli;
 /// </summary>
 internal static class AtomicFile
 {
+    private const int ReplaceAttempts = 6;
+
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
     public static Task WriteTextAsync(string path, string contents, CancellationToken ct = default) =>
@@ -31,12 +33,34 @@ internal static class AtomicFile
         {
             await File.WriteAllBytesAsync(tempPath, contents, ct).ConfigureAwait(false);
             SessionPermissions.SetUserOnlyFile(tempPath);
-            File.Move(tempPath, fullPath, overwrite: true);
+            await MoveWithRetryAsync(tempPath, fullPath, ct).ConfigureAwait(false);
             SessionPermissions.SetUserOnlyFile(fullPath);
         }
         finally
         {
             TryDelete(tempPath);
+        }
+    }
+
+    /// <summary>
+    /// Overwrite-replaces a managed-session file. Windows can briefly hold the destination open
+    /// (for example through indexing/antivirus), so transient sharing failures are retried a few
+    /// times before surfacing the original I/O error.
+    /// </summary>
+    private static async Task MoveWithRetryAsync(string tempPath, string fullPath, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(tempPath, fullPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < ReplaceAttempts &&
+                                       ex is UnauthorizedAccessException or IOException)
+            {
+                await Task.Delay(20 * attempt, ct).ConfigureAwait(false);
+            }
         }
     }
 

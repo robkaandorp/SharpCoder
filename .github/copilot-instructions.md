@@ -36,8 +36,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,078 passed, 0 failed, 0 skipped (920 core, 540 provider, 618 CLI; duration
-1m 16s 882ms). To run a targeted class:
+2,227 passed, 0 failed, 0 skipped (993 core, 540 provider, 694 CLI; duration
+1m 22s 514ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -138,12 +138,20 @@ description in sync; never expose a model-controlled bypass.
   fall back to `NullLogger.Instance` when `AgentOptions.Logger` is null.
 - **CLI config files are CLI-only:** schema/loading live in
   `src/SharpCoder.Cli/ConfigFile.cs`; `/config` display and saving live in
-  `ConfigManager.cs`. Workdir, tasks, session/home paths, session names,
-  session-history settings, secrets, and the config path itself are
-  intentionally excluded from YAML — the current startup folder is always the
-  workdir. Config values become CLI defaults, so explicit CLI flags (and a
-  command-line `--env`) must continue to win. Resolve `SharpCoderHome` before
-  default config loading; bare config filenames belong under the effective home.
+  `ConfigManager.cs`. Session-specific state — workdir, tasks, session/home
+  paths, session names, per-session identity, secrets — and the config path
+  itself are intentionally excluded from YAML; the current startup folder is
+  always the workdir. System-wide retention policy is the exception:
+  `session-retention-days` and `session-max-checkpoints` are valid YAML keys.
+  Precedence is explicit CLI flags > environment variables > config file >
+  built-in default (no pruning): `SHARPCODER_SESSION_RETENTION_DAYS` /
+  `SHARPCODER_SESSION_MAX_CHECKPOINTS` override the file, and the matching
+  `--session-retention` / `--session-max-checkpoints` flags override both.
+  Config values become CLI defaults; for retention they are read directly by
+  `CliOptions.Parse` rather than converted to generated CLI args, so env vars
+  can still win. A command-line `--env` must continue to win. Resolve
+  `SharpCoderHome` before default config loading; bare config filenames belong
+  under the effective home.
 - **CLI managed sessions are folder-backed:** `SharpCoderHome`, `WorkspacePaths`,
   `SessionNaming`, `SessionModels`, `SessionLock`, `AtomicFile`,
   `SessionPermissions`, `ManagedSession` and `SessionManager` own the home layout,
@@ -168,9 +176,35 @@ description in sync; never expose a model-controlled bypass.
   owner lock. `--fork` may use `--open <name>` as its source; `--new` and
   `--fork` conflict, and ephemeral mode disables `/fork`. REPL callers must
   finalize `latest.json` before `ForkAsync`; startup forks use the persisted
-  source state. Artifact tools must stay confined to
-  `<session>/artifacts/` and label returned content as untrusted data; do not
-  relax `FileTools`' workdir confinement. The phase-2
+  source state. The phase-5 artifact feature is CLI-only:
+  `SessionArtifactPaths` validates relative `.md`/`.txt`/`.json` paths, caps
+  enumeration/output and rejects traversal, absolute paths, terminal-control
+  characters and symlink/reparse-point escapes (including a replaced root).
+  `SessionArtifactTools` registers `list_session_artifacts`,
+  `read_session_artifact`, `write_session_artifact`, `delete_session_artifact`
+  (the write/delete tools are guarded by `--confirm-tools` and omitted in
+  `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`.
+  All returned content is labeled `UNTRUSTED DATA`; history search reads bounded
+  checkpoint/event metadata and snapshot filenames only, never rehydrating full
+  transcripts. Artifact writes use `AtomicFile`; deletion removes one regular
+  file only, never a directory, after the same path/reparse-point checks. Both
+  append bounded `artifact_written`/`artifact_deleted` events; all tools are
+  disabled in `--no-session-history`. `AgentFactory` composes dynamic custom
+  instructions with the active session name, artifact directory and tool names
+  but no file contents, and `Program` refreshes them before every turn so REPL
+  switches are reflected. `SessionCommandHandler`/`ConsoleUi` implement
+  `/session artifacts` as a bounded metadata table. Keep artifact paths inside
+  `<session>/artifacts/` and do not relax `FileTools`' workdir confinement. The phase-6
+  retention feature is CLI-only: `SessionManager.ListCheckpointsAsync` reads bounded
+  checkpoint/context metadata, and `SessionManager.PruneAsync` applies system-wide
+  age/count policy from `CliOptions` (config > env > CLI precedence is resolved in
+  `CliOptions.Parse`). It protects `latest.json`, `session.json`, initial/fork-source
+  snapshots and pending compactions, deletes only completed/aborted pre-compaction
+  snapshots, and rewrites `checkpoints.jsonl`/`events.jsonl` atomically through the
+  gated `SessionEventLog` helpers while recording a bounded `retention_pruned` event.
+  `SessionCommandHandler`/`ConsoleUi` implement `/session checkpoints` and
+  `/session prune`; prune uses a single-key `IAnsiConsoleInput` confirmation, never
+  `AnsiConsole.Confirm`. The phase-2
   lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,
   `/new [name]`, `/session open|rename|list|path`) are CLI-only: parsing and help
   live in `CliOptions`, REPL dispatch in `SessionCommandHandler`, and folder,

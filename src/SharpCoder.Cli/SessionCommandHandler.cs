@@ -1,18 +1,38 @@
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c> and <c>/session ...</c>).
+/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c> and <c>/session ...</c>,
+/// including checkpoint browsing and retention pruning).
 /// A switch finalizes the current transcript first, then replaces the active folder and lock;
 /// errors are reported through the injected console so a failed command never terminates the REPL.
 /// </summary>
 internal sealed class SessionCommandHandler(
     SessionManager sessions,
     ConsoleUi ui,
-    int? contextTokens)
+    int? contextTokens,
+    SessionArtifactTools artifactTools,
+    Func<char?>? readPruneKey = null,
+    Func<bool>? canPromptInteractively = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
     private readonly int? _contextTokens = contextTokens;
+    private readonly SessionArtifactTools _artifactTools = artifactTools;
+    private readonly Func<char?> _readPruneKey = readPruneKey ?? (() => ReadPruneKey(ui));
+    private readonly Func<bool> _canPromptInteractively = canPromptInteractively ??
+        (() => !Console.IsInputRedirected && !Console.IsOutputRedirected);
+
+    private static char? ReadPruneKey(ConsoleUi ui)
+    {
+        try
+        {
+            return ui.RenderConsole.Input.ReadKey(intercept: true)?.KeyChar;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+        {
+            return null; // EOF or a non-interactive console keeps the default no.
+        }
+    }
 
     /// <summary>Starts a fresh managed session, optionally with a single-token name.</summary>
     public async Task HandleNewAsync(string? name, CancellationToken ct = default)
@@ -43,7 +63,10 @@ internal sealed class SessionCommandHandler(
         }).ConfigureAwait(false);
     }
 
-    /// <summary>Dispatches <c>/session</c> and its <c>open</c>/<c>rename</c>/<c>list</c>/<c>path</c> verbs.</summary>
+    /// <summary>
+    /// Dispatches <c>/session</c> and its <c>open</c>, <c>rename</c>, <c>list</c>, <c>path</c>,
+    /// <c>artifacts</c>, <c>checkpoints</c> and <c>prune</c> verbs.
+    /// </summary>
     public async Task HandleSessionAsync(string? arg, CancellationToken ct = default)
     {
         var parts = arg?.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries) ?? [];
@@ -127,8 +150,63 @@ internal sealed class SessionCommandHandler(
                 _ui.SessionPath(_sessions.Active!.Info);
                 return;
 
+            case "artifacts":
+                if (!RequireHistory())
+                    return;
+                if (rest is not null)
+                {
+                    _ui.Error("/session artifacts takes no arguments; use the agent artifact tools for contents.");
+                    return;
+                }
+                await RunAsync(async () =>
+                {
+                    var result = await _artifactTools.ListAsync(ct).ConfigureAwait(false);
+                    _ui.ShowSessionArtifacts(result);
+                }).ConfigureAwait(false);
+                return;
+
+            case "checkpoints":
+                if (!RequireHistory())
+                    return;
+                if (rest is not null)
+                {
+                    _ui.Error("/session checkpoints takes no arguments.");
+                    return;
+                }
+                await RunAsync(async () =>
+                {
+                    var result = await _sessions.ListCheckpointsAsync(ct).ConfigureAwait(false);
+                    _ui.ShowSessionCheckpoints(result);
+                }).ConfigureAwait(false);
+                return;
+
+            case "prune":
+                if (!RequireHistory())
+                    return;
+                if (rest is not null)
+                {
+                    _ui.Error("/session prune takes no arguments; configure retention in config.yaml, environment or CLI flags.");
+                    return;
+                }
+                if (!_canPromptInteractively())
+                {
+                    _ui.Error("/session prune requires an interactive terminal for its single-key confirmation.");
+                    return;
+                }
+                if (!ConsoleUi.AskPruneConfirmation(_ui.RenderConsole, _readPruneKey))
+                {
+                    _ui.Info("Prune cancelled.");
+                    return;
+                }
+                await RunAsync(async () =>
+                {
+                    var result = await _sessions.PruneAsync(ct).ConfigureAwait(false);
+                    _ui.ShowSessionPruneResult(result);
+                }).ConfigureAwait(false);
+                return;
+
             default:
-                _ui.Error($"unknown /session command '{verb}' — use open, rename, list or path.");
+                _ui.Error($"unknown /session command '{verb}' — use open, rename, list, path, artifacts, checkpoints or prune.");
                 return;
         }
     }
@@ -139,7 +217,7 @@ internal sealed class SessionCommandHandler(
             return true;
         _ui.Error(
             "managed session commands are unavailable in --no-session-history mode; " +
-            "restart without it to use /new, /fork or /session open, rename, list and path.");
+            "restart without it to use /new, /fork or /session open, rename, list, path, artifacts, checkpoints and prune.");
         return false;
     }
 

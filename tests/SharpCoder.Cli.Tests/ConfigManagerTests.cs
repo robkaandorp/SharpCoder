@@ -402,6 +402,60 @@ public class ConfigManagerTests
         Assert.True(File.Exists(path));
     }
 
+    [Fact]
+    public void Show_ReportsSystemWideRetentionWithConfigSource()
+    {
+        using var dir = new TempDir();
+        var configPath = Path.Combine(dir.Path, "config.yaml");
+        var configFile = ConfigFile.Deserialize(
+            """
+            session-retention-days: 30
+            session-max-checkpoints: 7
+            """)!;
+        var config = new ConfigLoadResult(configPath, dir.Path, configFile);
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var options = new CliOptions
+        {
+            ConfigPath = configPath,
+            ConfigFileLoaded = true,
+            SessionRetentionDays = 30,
+            SessionMaxCheckpoints = 7,
+        };
+        var manager = new ConfigManager(options, ui, config, []);
+
+        manager.Show();
+
+        Assert.Contains("session-retention-days", console.Output, StringComparison.Ordinal);
+        Assert.Contains("session-max-checkpoints", console.Output, StringComparison.Ordinal);
+        Assert.Contains("30", console.Output, StringComparison.Ordinal);
+        Assert.Contains("7", console.Output, StringComparison.Ordinal);
+        Assert.Contains("config", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Save_PersistsSystemWideRetentionSettings()
+    {
+        using var dir = new TempDir();
+        var configPath = Path.Combine(dir.Path, "config.yaml");
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var options = new CliOptions
+        {
+            ConfigPath = configPath,
+            SessionRetentionDays = 14,
+            SessionMaxCheckpoints = 3,
+        };
+        var manager = new ConfigManager(
+            options, ui, new ConfigLoadResult(configPath, dir.Path, null), []);
+
+        manager.Save(null);
+
+        var yaml = File.ReadAllText(configPath);
+        Assert.Contains("session-retention-days: 14", yaml, StringComparison.Ordinal);
+        Assert.Contains("session-max-checkpoints: 3", yaml, StringComparison.Ordinal);
+    }
+
     private sealed class TempDir : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(

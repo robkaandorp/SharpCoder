@@ -318,6 +318,20 @@ public class CliOptionsLifecycleTests
         Assert.Contains("--fork=review-2", CliOptions.HelpText, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void HelpText_DocumentsBoundedArtifactTools()
+    {
+        Assert.Contains("list_session_artifacts", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("read_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("write_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("delete_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("search_session_history", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("/session artifacts", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("--read-only", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("--confirm-tools", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("untrusted data", CliOptions.HelpText, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static CliOptions Parse(string[] args, bool noHistoryFromEnvironment = false) =>
         CliOptions.Parse(
             args,

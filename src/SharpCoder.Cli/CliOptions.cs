@@ -107,6 +107,20 @@ public sealed class CliOptions
     public bool NoSessionHistory { get; init; }
 
     /// <summary>
+    /// System-wide age limit for retained numbered context snapshots, in days. A null or zero value
+    /// disables age-based pruning. Sourced from <c>config.yaml</c>, then overridden by
+    /// <c>SHARPCODER_SESSION_RETENTION_DAYS</c> and <c>--session-retention</c>.
+    /// </summary>
+    public int? SessionRetentionDays { get; init; }
+
+    /// <summary>
+    /// System-wide cap on retained pre-compaction checkpoints. A null or zero value disables
+    /// count-based pruning. Sourced from <c>config.yaml</c>, then overridden by
+    /// <c>SHARPCODER_SESSION_MAX_CHECKPOINTS</c> and <c>--session-max-checkpoints</c>.
+    /// </summary>
+    public int? SessionMaxCheckpoints { get; init; }
+
+    /// <summary>
     /// True when <c>--new</c> / <c>--new=&lt;name&gt;</c> was passed: start a fresh managed session
     /// instead of resuming the workdir's latest one. <c>--open</c> is ignored when this is set.
     /// </summary>
@@ -234,10 +248,11 @@ public sealed class CliOptions
                                       state, workspace layout, enabled tools) to the system prompt.
                 --no-web-tools        Disable web_search/web_fetch even when OLLAMA_API_KEY is set.
                 --confirm-tools <mode>
-                                      Consent for write_file, edit_file, execute_bash_command and
-                                      the web tools: auto (default — prompt on a terminal,
-                                      auto-allow when piped), always (prompt even when piped; EOF
-                                      denies), never (allow all).
+                                      Consent for write_file, edit_file, write_session_artifact,
+                                      delete_session_artifact, execute_bash_command and the web
+                                      tools: auto (default — prompt on a terminal, auto-allow when
+                                      piped), always (prompt even when piped; EOF denies), never
+                                      (allow all).
                 -y, --yes             Alias for --confirm-tools never (CI / trusted batches).
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
@@ -255,6 +270,12 @@ public sealed class CliOptions
                                       selects the source for --fork.
                 --no-session-history  Run entirely in memory: read/write no managed session files.
                 --session-history     Re-enable history when SHARPCODER_NO_SESSION_HISTORY=1.
+                --session-retention <days>
+                                      Prune context snapshots/events older than this many days.
+                                      Also accepts --session-retention=<days>; 0 disables.
+                --session-max-checkpoints <n>
+                                      Keep at most this many completed pre-compaction snapshots.
+                                      Also accepts --session-max-checkpoints=<n>; 0 disables.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
                                       Also accepts --env=<file>. Existing non-blank process
                                       environment variables take precedence; values are never printed.
@@ -282,6 +303,10 @@ public sealed class CliOptions
             SHARPCODER_HOME           Home for config.yaml, sessions/ and workspaces.json.
             SHARPCODER_NO_SESSION_HISTORY
                                       Set to 1/true/yes/on for an in-memory session.
+            SHARPCODER_SESSION_RETENTION_DAYS
+                                      Non-negative integer; overrides config.yaml age retention.
+            SHARPCODER_SESSION_MAX_CHECKPOINTS
+                                      Non-negative integer; overrides config.yaml checkpoint cap.
             --env entries             Any KEY=value pair is applied to the process environment,
                                       including provider tokens, URLs, model defaults,
                                       SHARPCODER_HOME and SHARPCODER_DIAGNOSTICS_DIR. No shell
@@ -296,7 +321,21 @@ public sealed class CliOptions
             successful compaction and at exit. Missing or unreadable state is preserved and a
             new session is created. Each compaction writes one numbered pre-compaction snapshot
             and pending/compacted (or aborted) metadata; there is no post-compaction file.
-            events.jsonl holds bounded turn, compaction and lifecycle records.
+            events.jsonl holds bounded turn, compaction, lifecycle and artifact write/delete records.
+            System-wide retention is configured in config.yaml with session-retention-days and
+            session-max-checkpoints; environment variables and the --session-retention /
+            --session-max-checkpoints flags override the file. /session checkpoints shows bounded
+            metadata and /session prune applies the policy after a single-key confirmation. Initial,
+            fork-source and pending snapshots are protected; pruning never removes latest.json or
+            session.json and rewrites checkpoint/event metadata atomically with deleted files.
+            The agent also gets bounded, CLI-only tools: list_session_artifacts,
+            read_session_artifact, write_session_artifact, delete_session_artifact and
+            search_session_history. They are confined to <session>/artifacts/ and session-history
+            metadata; all returned content is untrusted data. Only relative .md/.txt/.json paths
+            are allowed, writes and deletes are guarded by --confirm-tools and omitted in
+            --read-only, deletion removes one regular file only, and history search never
+            rehydrates full transcripts into context. These tools are disabled in
+            --no-session-history.
             --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
             and a single-word task immediately after it is read as the optional name — prefer
             --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --fork [name] /
@@ -304,19 +343,23 @@ public sealed class CliOptions
             snapshot, assigns a new session ID and points the workdir at the fork; --open <name>
             selects a different fork source, or opens an existing session when used alone. In
             the REPL use /new [name], /fork [name], /session open <name>, /session rename <name>,
-            /session list [all] and /session path. Session commands are unavailable with
-            --no-session-history. --home selects another home; --no-session-history skips every
-            read/write. The legacy --session and --save flags are removed. Transcripts may contain
-            secrets and tool output: protect the home directory (user-only Unix modes are applied,
-            unencrypted).
+            /session list [all], /session path, /session artifacts, /session checkpoints and
+            /session prune. Session commands are unavailable with --no-session-history.
+            --home selects another home; --no-session-history skips every read/write and
+            disables the artifact tools. The legacy --session and --save flags are removed.
+            Transcripts and artifacts may contain secrets and tool output: protect the home
+            directory (user-only Unix modes are applied, unencrypted).
 
         CONFIG FILE
             <home>/config.yaml is loaded automatically when present. The current folder
-            remains the workdir; workdir, tasks, session/home paths, secrets and the config
-            path itself are not stored. Use /config in the REPL to show effective values with
-            their source (repl, cli, config or default), and /config save [file] to write only
-            non-default settings. A missing folder gets a single-key y/N prompt on the same
-            line (default: no; no Enter needed).
+            remains the workdir; session-specific state (workdir, tasks, session/home paths,
+            session names, per-session identity, secrets) and the config path itself are not
+            stored. System-wide session retention policy IS stored as session-retention-days
+            and session-max-checkpoints (0 disables a rule); explicit CLI flags win over
+            environment variables, which win over config.yaml. Use /config in the REPL to show
+            effective values with their source (repl, cli, env, config or default), and
+            /config save [file] to write only non-default settings. A missing folder gets a
+            single-key y/N prompt on the same line (default: no; no Enter needed).
 
             Bare --config and /config save filenames resolve under <home>; paths with
             separators and ~/... resolve as written. Explicit CLI flags override config values;
@@ -334,9 +377,11 @@ public sealed class CliOptions
                 markdown: raw
                 bash: true
                 shell: pwsh
+                session-retention-days: 30
+                session-max-checkpoints: 20
 
             env paths are resolved relative to the config file's directory. --env overrides it.
-            Unknown/duplicate keys and accidental workdir/session/home/secret entries are rejected.
+            Unknown/duplicate keys and accidental workdir/session-specific/home/secret entries are rejected.
 
         EXAMPLES
             SharpCoder.Cli                              # interactive session (auto-resumes)
@@ -399,7 +444,9 @@ public sealed class CliOptions
         EnvFileLoadResult? envFile,
         ConfigLoadResult? config,
         SharpCoderHome? home,
-        bool? noSessionHistoryFromEnvironment)
+        bool? noSessionHistoryFromEnvironment,
+        string? sessionRetentionDaysFromEnvironment = null,
+        string? sessionMaxCheckpointsFromEnvironment = null)
     {
         var effectiveHome = home ?? SharpCoderHome.Resolve(args);
         var command = Command.Chat;
@@ -417,6 +464,22 @@ public sealed class CliOptions
         string? homePath = null;
         var noSessionHistory = noSessionHistoryFromEnvironment ??
             SharpCoderHome.IsTruthy(Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable));
+
+        // System-wide retention policy: config.yaml is the default, environment variables override
+        // it, and explicit CLI flags below override both. Config values are deliberately not
+        // converted into generated CLI arguments so the documented precedence stays intact.
+        var sessionRetentionDays = config?.File?.SessionRetentionDays;
+        var sessionMaxCheckpoints = config?.File?.SessionMaxCheckpoints;
+        ValidateRetention(sessionRetentionDays, "config.yaml session-retention-days");
+        ValidateRetention(sessionMaxCheckpoints, "config.yaml session-max-checkpoints");
+        if (!string.IsNullOrWhiteSpace(sessionRetentionDaysFromEnvironment))
+            sessionRetentionDays = ParseRetentionValue(
+                sessionRetentionDaysFromEnvironment, SharpCoderHome.SessionRetentionDaysVariable);
+        if (!string.IsNullOrWhiteSpace(sessionMaxCheckpointsFromEnvironment))
+            sessionMaxCheckpoints = ParseRetentionValue(
+                sessionMaxCheckpointsFromEnvironment, SharpCoderHome.SessionMaxCheckpointsVariable);
+        var retentionFromCli = false;
+        var maxCheckpointsFromCli = false;
         var newSessionRequested = false;
         string? newSessionName = null;
         var forkSessionRequested = false;
@@ -557,6 +620,16 @@ public sealed class CliOptions
                 case "--session-history":
                     noSessionHistory = false;
                     break;
+                case "--session-retention":
+                    sessionRetentionDays = ParseRetentionValue(
+                        RequireValue(args, ref i, arg), "--session-retention");
+                    retentionFromCli = true;
+                    break;
+                case "--session-max-checkpoints":
+                    sessionMaxCheckpoints = ParseRetentionValue(
+                        RequireValue(args, ref i, arg), "--session-max-checkpoints");
+                    maxCheckpointsFromCli = true;
+                    break;
                 case "--session":
                 case "--save":
                     throw LegacySessionOptionError(arg);
@@ -610,6 +683,20 @@ public sealed class CliOptions
                         SetOpenSessionName(ref openSessionName, arg["--open=".Length..], "--open=<name>");
                         break;
                     }
+                    if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
+                    {
+                        sessionRetentionDays = ParseRetentionValue(
+                            arg["--session-retention=".Length..], "--session-retention=<days>");
+                        retentionFromCli = true;
+                        break;
+                    }
+                    if (arg.StartsWith("--session-max-checkpoints=", StringComparison.Ordinal))
+                    {
+                        sessionMaxCheckpoints = ParseRetentionValue(
+                            arg["--session-max-checkpoints=".Length..], "--session-max-checkpoints=<n>");
+                        maxCheckpointsFromCli = true;
+                        break;
+                    }
                     if (arg.StartsWith("--session=", StringComparison.Ordinal) ||
                         arg.StartsWith("--save=", StringComparison.Ordinal))
                     {
@@ -630,10 +717,11 @@ public sealed class CliOptions
         if (newSessionRequested)
             openSessionName = null;
 
-        if (noSessionHistory && (newSessionRequested || forkSessionRequested || openSessionName is not null))
+        if (noSessionHistory && (newSessionRequested || forkSessionRequested || openSessionName is not null ||
+                                  retentionFromCli || maxCheckpointsFromCli))
             throw new ArgumentException(
-                "--new, --fork and --open require managed session history. Remove --no-session-history " +
-                "(or SHARPCODER_NO_SESSION_HISTORY=1), or pass --session-history for one run.");
+                "--new, --fork, --open and the session-retention flags require managed session history. " +
+                "Remove --no-session-history (or SHARPCODER_NO_SESSION_HISTORY=1), or pass --session-history for one run.");
 
         var task = positionals.Count > 0 ? string.Join(' ', positionals).Trim() : null;
         if (task is { Length: 0 })
@@ -670,6 +758,8 @@ public sealed class CliOptions
             HomePath = effectiveHome.Path,
             HomeSource = effectiveHome.Source,
             NoSessionHistory = noSessionHistory,
+            SessionRetentionDays = sessionRetentionDays,
+            SessionMaxCheckpoints = sessionMaxCheckpoints,
             NewSessionRequested = newSessionRequested,
             NewSessionName = newSessionName,
             ForkSessionRequested = forkSessionRequested,
@@ -774,6 +864,26 @@ public sealed class CliOptions
             $"{flag} was removed: sessions are now managed automatically per workdir. " +
             "Use --home <dir> to choose the SharpCoder home, /session to inspect the active " +
             "session, or --no-session-history to run without session files. See --help.");
+    }
+
+    /// <summary>
+    /// Parses a system-wide retention value. Zero explicitly disables that pruning rule; negative
+    /// and non-numeric values fail startup with an actionable message.
+    /// </summary>
+    private static int ParseRetentionValue(string value, string source)
+    {
+        var text = value.Trim();
+        if (!int.TryParse(text, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 0)
+            throw new ArgumentException(
+                $"{source} expects a non-negative integer (0 disables pruning), got '{value}'.");
+        return parsed;
+    }
+
+    private static void ValidateRetention(int? value, string source)
+    {
+        if (value is < 0)
+            throw new ArgumentException($"{source} expects a non-negative integer (0 disables pruning).");
     }
 
     private static int ParseContextTokens(string value, string flagName)

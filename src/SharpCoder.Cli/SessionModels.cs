@@ -117,6 +117,34 @@ internal sealed record SessionListEntry(
 /// <summary>Result of listing managed sessions, including a bounded warning for skipped folders.</summary>
 internal sealed record SessionListResult(IReadOnlyList<SessionListEntry> Sessions, string? Warning);
 
+/// <summary>Metadata-only row for <c>/session checkpoints</c>; never contains transcript contents.</summary>
+internal sealed record SessionCheckpointEntry(
+    int Number,
+    string Kind,
+    string Status,
+    DateTimeOffset? TimestampUtc,
+    string? File,
+    long? Bytes,
+    string? Reason,
+    int? MessagesBefore,
+    int? MessagesAfter,
+    int? ReductionPercent,
+    string? Error);
+
+/// <summary>Bounded checkpoint listing plus warnings for skipped metadata or truncated output.</summary>
+internal sealed record SessionCheckpointListResult(
+    IReadOnlyList<SessionCheckpointEntry> Checkpoints,
+    bool Truncated,
+    string? Warning);
+
+/// <summary>Bounded summary of one retention pass.</summary>
+internal sealed record SessionPruneResult(
+    int DeletedCheckpointFiles,
+    int DeletedCheckpointRows,
+    int DeletedEventLines,
+    long FreedBytes,
+    string? Warning);
+
 /// <summary>Read-only display details for the active managed session.</summary>
 public sealed record ManagedSessionInfo(
     string? Name,

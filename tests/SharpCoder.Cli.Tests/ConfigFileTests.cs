@@ -300,6 +300,54 @@ public class ConfigFileTests
         Assert.True(env >= 0 && model > env && markdown > model && bash > markdown, yaml);
     }
 
+    [Fact]
+    public void Deserialize_SystemWideRetentionKeys_AreAcceptedAndSpecified()
+    {
+        var file = ConfigFile.Deserialize(
+            """
+            session-retention-days: 30
+            session-max-checkpoints: 7
+            """)!;
+
+        Assert.Equal(30, file.SessionRetentionDays);
+        Assert.Equal(7, file.SessionMaxCheckpoints);
+        Assert.Contains("session-retention-days", file.GetSpecifiedKeys(), StringComparer.Ordinal);
+        Assert.Contains("session-max-checkpoints", file.GetSpecifiedKeys(), StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("session-retention-days: -1")]
+    [InlineData("session-max-checkpoints: -1")]
+    public void LoadFromCommandLine_NegativeRetentionValue_IsRejected(string yaml)
+    {
+        using var dir = new TempDir();
+        var path = System.IO.Path.Combine(dir.Path, "config.yaml");
+        File.WriteAllText(path, yaml + "\n");
+
+        var ex = Assert.Throws<ArgumentException>(() =>
+            ConfigFile.LoadFromCommandLine(["--config", path], _ => path));
+
+        Assert.Contains("0 or greater", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Serialize_SystemWideRetentionKeys_RoundTrip()
+    {
+        var file = new ConfigFile
+        {
+            SessionRetentionDays = 14,
+            SessionMaxCheckpoints = 3,
+        };
+
+        var yaml = ConfigFile.Serialize(file);
+        var roundTripped = ConfigFile.Deserialize(yaml)!;
+
+        Assert.Contains("session-retention-days: 14", yaml, StringComparison.Ordinal);
+        Assert.Contains("session-max-checkpoints: 3", yaml, StringComparison.Ordinal);
+        Assert.Equal(14, roundTripped.SessionRetentionDays);
+        Assert.Equal(3, roundTripped.SessionMaxCheckpoints);
+    }
+
     private static string UniqueKey() =>
         "SHARPCODER_CONFIG_FILE_" + Guid.NewGuid().ToString("N").ToUpperInvariant();
 

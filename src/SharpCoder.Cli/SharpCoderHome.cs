@@ -21,6 +21,8 @@ internal sealed record SharpCoderHome(string Path, SharpCoderHomeSource Source)
 {
     public const string HomeEnvironmentVariable = "SHARPCODER_HOME";
     public const string NoSessionHistoryVariable = "SHARPCODER_NO_SESSION_HISTORY";
+    public const string SessionRetentionDaysVariable = "SHARPCODER_SESSION_RETENTION_DAYS";
+    public const string SessionMaxCheckpointsVariable = "SHARPCODER_SESSION_MAX_CHECKPOINTS";
 
     private const string LongOption = "--home";
 

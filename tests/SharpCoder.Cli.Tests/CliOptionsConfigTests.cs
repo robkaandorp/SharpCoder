@@ -185,7 +185,7 @@ public class CliOptionsConfigTests
         Assert.Contains("/config save [file]", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("single-key y/N prompt", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("no Enter needed", CliOptions.HelpText, StringComparison.Ordinal);
-        Assert.Contains("repl, cli, config or default", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("repl, cli, env, config or default", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("Bare --config", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("k/m suffixes", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("relative to the config file's directory", CliOptions.HelpText, StringComparison.Ordinal);
@@ -194,6 +194,12 @@ public class CliOptionsConfigTests
         Assert.Contains("Unknown/duplicate keys", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("--no-bash", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("--config work.yaml chat", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("session-retention-days", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("session-max-checkpoints", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("SHARPCODER_SESSION_RETENTION_DAYS", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("SHARPCODER_SESSION_MAX_CHECKPOINTS", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("/session checkpoints", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("/session prune", CliOptions.HelpText, StringComparison.Ordinal);
     }
 
     [Fact]

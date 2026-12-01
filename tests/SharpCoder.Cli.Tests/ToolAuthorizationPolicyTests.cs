@@ -50,6 +50,9 @@ public class ToolAuthorizationPolicyTests
     [InlineData("grep")]
     [InlineData("load_skill")]
     [InlineData("list_skills")]
+    [InlineData("list_session_artifacts")]
+    [InlineData("read_session_artifact")]
+    [InlineData("search_session_history")]
     public async Task ReadOnlyTools_AreAllowedWithoutPrompting(string toolName)
     {
         var prompter = new ScriptedPrompter();
@@ -64,6 +67,8 @@ public class ToolAuthorizationPolicyTests
     [Theory]
     [InlineData("write_file")]
     [InlineData("edit_file")]
+    [InlineData("write_session_artifact")]
+    [InlineData("delete_session_artifact")]
     [InlineData("execute_bash_command")]
     [InlineData("web_search")]
     [InlineData("web_fetch")]

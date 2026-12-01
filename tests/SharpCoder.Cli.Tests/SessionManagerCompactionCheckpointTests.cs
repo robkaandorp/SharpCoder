@@ -53,7 +53,11 @@ public class SessionManagerCompactionCheckpointTests
         Assert.Equal("[CONTEXT SUMMARY]", latest.MessageHistory[0].Text);
 
         Assert.Equal(2, ReadManifest(Path.Combine(directory, "session.json")).NextCheckpoint);
-        var checkpoints = ReadCheckpoints(Path.Combine(directory, "checkpoints.jsonl"));
+        var allCheckpoints = ReadCheckpoints(Path.Combine(directory, "checkpoints.jsonl"));
+        Assert.Contains("initial", allCheckpoints.Select(record => record.Kind));
+        var checkpoints = allCheckpoints
+            .Where(record => !string.Equals(record.Kind, "initial", StringComparison.Ordinal))
+            .ToArray();
         Assert.Equal(new[] { "pending", "compacted" }, checkpoints.Select(record => record.Kind));
         Assert.Equal(1, checkpoints[0].Number);
         Assert.Equal("context/000001-pre-compaction.json", checkpoints[0].File);
@@ -96,7 +100,9 @@ public class SessionManagerCompactionCheckpointTests
 
         Assert.Equal(latestBefore, File.ReadAllText(Path.Combine(active.Info.Directory!, "latest.json")));
         Assert.True(File.Exists(Path.Combine(active.Info.Directory!, "context", "000001-pre-compaction.json")));
-        var checkpoints = ReadCheckpoints(Path.Combine(active.Info.Directory!, "checkpoints.jsonl"));
+        var checkpoints = ReadCheckpoints(Path.Combine(active.Info.Directory!, "checkpoints.jsonl"))
+            .Where(record => !string.Equals(record.Kind, "initial", StringComparison.Ordinal))
+            .ToArray();
         Assert.Equal(new[] { "pending", "aborted" }, checkpoints.Select(record => record.Kind));
         Assert.Contains("API error", checkpoints[1].Error!, StringComparison.Ordinal);
         Assert.DoesNotContain(checkpoints[1].Error!, ch => char.IsControl(ch));
@@ -134,7 +140,9 @@ public class SessionManagerCompactionCheckpointTests
         Assert.Contains("000001-pre-compaction.json", contextFiles!);
         Assert.Contains("000002-pre-compaction.json", contextFiles!);
         Assert.Equal(3, ReadManifest(Path.Combine(directory, "session.json")).NextCheckpoint);
-        var checkpoints = ReadCheckpoints(Path.Combine(directory, "checkpoints.jsonl"));
+        var checkpoints = ReadCheckpoints(Path.Combine(directory, "checkpoints.jsonl"))
+            .Where(record => !string.Equals(record.Kind, "initial", StringComparison.Ordinal))
+            .ToArray();
         Assert.Equal(new[] { "pending", "compacted", "pending", "compacted" },
             checkpoints.Select(record => record.Kind));
         Assert.Equal(new[] { 1, 1, 2, 2 }, checkpoints.Select(record => record.Number));

@@ -70,6 +70,78 @@ public class ConsoleUiWidgetTests
     }
 
     [Fact]
+    public void ShowSessionArtifacts_RendersBoundedTableAndUntrustedNoticeThroughWidget()
+    {
+        var console = TestConsoleFactory.Create(width: 160);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var result = new SessionArtifactListResult(
+        [
+            new SessionArtifactEntry("plan [draft].md", 1234, new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero)),
+        ],
+        Truncated: true,
+        Warning: "Some artifact metadata was unreadable and omitted.");
+
+        ui.ShowSessionArtifacts(result);
+
+        Assert.Contains("plan [draft].md", console.Output, StringComparison.Ordinal);
+        Assert.Contains("1,234", console.Output, StringComparison.Ordinal);
+        Assert.Contains("untrusted data", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("truncated", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Some artifact metadata", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("[dim]", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShowSessionCheckpoints_RendersBoundedMetadataAndUntrustedNotice()
+    {
+        var console = TestConsoleFactory.Create(width: 180);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var result = new SessionCheckpointListResult(
+        [
+            new SessionCheckpointEntry(
+                1,
+                "pre-compaction",
+                "compacted",
+                new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero),
+                "000001-pre [draft].json",
+                2048,
+                "Threshold",
+                10,
+                4,
+                60,
+                null),
+        ],
+        Truncated: true,
+        Warning: "Some checkpoint metadata was unreadable and omitted.");
+
+        ui.ShowSessionCheckpoints(result);
+
+        Assert.Contains("000001", console.Output, StringComparison.Ordinal);
+        Assert.Contains("000001-pre [draft].json", console.Output, StringComparison.Ordinal);
+        Assert.Contains("compacted", console.Output, StringComparison.Ordinal);
+        Assert.Contains("2,048", console.Output, StringComparison.Ordinal);
+        Assert.Contains("untrusted data", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("truncated", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Some checkpoint metadata", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("[dim]", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShowSessionPruneResult_RendersCountsAndNothingPrunedNotice()
+    {
+        var console = TestConsoleFactory.Create(width: 140);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var result = new SessionPruneResult(0, 0, 0, 0, "No retention policy is configured.");
+
+        ui.ShowSessionPruneResult(result);
+
+        Assert.Contains("Checkpoint files deleted", console.Output, StringComparison.Ordinal);
+        Assert.Contains("Nothing was pruned", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("No retention policy", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("[dim]", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Warning_WritesPlainStderrWidgetAndLeavesRenderedOutputUntouched()
     {
         using var diagnostics = new StringWriter();

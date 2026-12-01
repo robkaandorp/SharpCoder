@@ -50,7 +50,9 @@ internal static class Program
                 envFile,
                 config,
                 home,
-                noSessionHistory);
+                noSessionHistory,
+                Environment.GetEnvironmentVariable(SharpCoderHome.SessionRetentionDaysVariable),
+                Environment.GetEnvironmentVariable(SharpCoderHome.SessionMaxCheckpointsVariable));
             if (parsed is null)
             {
                 SpectreWidgets.WriteTextLine(console, CliOptions.HelpText);
@@ -98,13 +100,16 @@ internal static class Program
         {
             WarningSink = ui.Warning,
         };
-        var sessionCommands = new SessionCommandHandler(sessions, ui, options.ContextTokens);
+        var artifactTools = new SessionArtifactTools(sessions, options);
+        var sessionCommands = new SessionCommandHandler(
+            sessions, ui, options.ContextTokens, artifactTools);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         await using var factory = new AgentFactory(options, ui)
         {
             // The manager reads its active session on every notification, so REPL switches are
             // never followed by a checkpoint written into the previous session's folder.
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
+            ArtifactTools = artifactTools,
         };
 
         CodingAgent agent;
@@ -154,8 +159,8 @@ internal static class Program
         try
         {
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(agent, options, ui, sessions).ConfigureAwait(false)
-                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands)
+                ? await RunOnceAsync(agent, options, ui, sessions, factory).ConfigureAwait(false)
+                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory)
                     .ConfigureAwait(false);
         }
         finally
@@ -176,12 +181,14 @@ internal static class Program
         CodingAgent agent,
         CliOptions options,
         ConsoleUi ui,
-        SessionManager sessions)
+        SessionManager sessions,
+        AgentFactory factory)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
         try
         {
+            factory.RefreshCustomInstructions();
             exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
@@ -200,7 +207,8 @@ internal static class Program
         ConsoleUi ui,
         ConfigManager config,
         SessionManager sessions,
-        SessionCommandHandler sessionCommands)
+        SessionCommandHandler sessionCommands,
+        AgentFactory factory)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -208,6 +216,7 @@ internal static class Program
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
             {
+                factory.RefreshCustomInstructions();
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
@@ -258,7 +267,9 @@ internal static class Program
                     continue;
                 }
 
-                // Session switches replace the active AgentSession; always read it fresh here.
+                // Session switches replace the active AgentSession and artifact folder; refresh
+                // both before the next model turn.
+                factory.RefreshCustomInstructions();
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
                 await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);

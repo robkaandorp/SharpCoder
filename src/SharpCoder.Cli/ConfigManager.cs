@@ -84,6 +84,10 @@ internal sealed class ConfigManager
         AddSetting(table, "no-web-tools", _options.NoWebTools ? "on" : "[dim]off[/]", "no-web-tools");
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
+        AddRetentionSetting(table, "session-retention-days", _options.SessionRetentionDays,
+            SharpCoderHome.SessionRetentionDaysVariable);
+        AddRetentionSetting(table, "session-max-checkpoints", _options.SessionMaxCheckpoints,
+            SharpCoderHome.SessionMaxCheckpointsVariable);
         table.AddRow("session home", Markup.Escape(_options.HomePath),
             $"[dim]{HomeSourceLabel(_options.HomeSource)}[/]");
         table.AddRow("session history", _options.NoSessionHistory ? "[dim]off[/]" : "on",
@@ -178,6 +182,10 @@ internal sealed class ConfigManager
                 .Replace(Path.DirectorySeparatorChar, '/')
                 .Replace(Path.AltDirectorySeparatorChar, '/');
         }
+        if (_options.SessionRetentionDays is not null)
+            file.SessionRetentionDays = _options.SessionRetentionDays;
+        if (_options.SessionMaxCheckpoints is not null)
+            file.SessionMaxCheckpoints = _options.SessionMaxCheckpoints;
 
         return file;
     }
@@ -192,6 +200,25 @@ internal sealed class ConfigManager
                     ? "config"
                     : "default";
         table.AddRow(Markup.Escape(key), value, $"[dim]{source}[/]");
+    }
+
+    /// <summary>
+    /// Renders a system-wide retention value. Explicit CLI flags win over the environment, which
+    /// wins over the YAML config, which wins over the built-in "off" default.
+    /// </summary>
+    private void AddRetentionSetting(Table table, string key, int? value, string environmentVariable)
+    {
+        var source = _cliKeys.Contains(key)
+            ? "cli"
+            : !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(environmentVariable))
+                ? "env"
+                : _configKeys.Contains(key)
+                    ? "config"
+                    : "default";
+        var display = value is { } number
+            ? (number == 0 ? "[dim]off (0)[/]" : number.ToString(CultureInfo.InvariantCulture))
+            : "[dim]off[/]";
+        table.AddRow(Markup.Escape(key), display, $"[dim]{source}[/]");
     }
 
     private static string HomeSourceLabel(SharpCoderHomeSource source) => source switch
@@ -298,6 +325,16 @@ internal sealed class ConfigManager
             }
             if (ConfigFile.TryGetAssignedPath(arg, out _))
                 continue;
+            if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
+            {
+                keys.Add("session-retention-days");
+                continue;
+            }
+            if (arg.StartsWith("--session-max-checkpoints=", StringComparison.Ordinal))
+            {
+                keys.Add("session-max-checkpoints");
+                continue;
+            }
         }
         return keys;
     }
@@ -334,6 +371,12 @@ internal sealed class ConfigManager
                 return true;
             case "--confirm-tools":
                 key = "confirm-tools";
+                return true;
+            case "--session-retention":
+                key = "session-retention-days";
+                return true;
+            case "--session-max-checkpoints":
+                key = "session-max-checkpoints";
                 return true;
             case "-e":
             case "--env":

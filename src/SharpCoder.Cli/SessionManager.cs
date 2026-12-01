@@ -7,7 +7,7 @@ namespace SharpCoder.Cli;
 /// workspace registry, creates the folder layout, owns its single-writer lock, and atomically
 /// maintains <c>latest.json</c>, compaction checkpoints, bounded event records and the metadata
 /// manifest. Lifecycle commands (new, fork, open, rename and list) are implemented here;
-/// artifact tools build on this class in a later phase.
+/// artifact tools resolve their private <c>artifacts/</c> root through this class.
 /// </summary>
 internal sealed class SessionManager : IDisposable
 {
@@ -53,6 +53,27 @@ internal sealed class SessionManager : IDisposable
 
     /// <summary>The session loaded or created by <see cref="LoadOrCreateAsync"/>.</summary>
     public ManagedSession? Active => _active;
+
+    /// <summary>Resolved SharpCoder home, used as the private root for new session directories.</summary>
+    public string HomePath => _home.Path;
+
+    /// <summary>Name of the active managed session, or null in ephemeral mode.</summary>
+    public string? ActiveSessionName => _active?.Info.Name;
+
+    /// <summary>Folder of the active managed session, or null in ephemeral mode.</summary>
+    public string? ActiveSessionDirectory => _active?.Directory;
+
+    /// <summary>Private artifact root exposed to the CLI-only session tools.</summary>
+    public string? ActiveArtifactsDirectory => _active?.ArtifactsDirectory;
+
+    /// <summary>Numbered checkpoint/snapshot folder used by bounded history search.</summary>
+    public string? ActiveContextDirectory => _active?.ContextDirectory;
+
+    /// <summary>Checkpoint metadata JSONL path used by bounded history search.</summary>
+    public string? ActiveCheckpointsPath => _active?.CheckpointsPath;
+
+    /// <summary>Event metadata JSONL path used by bounded history search.</summary>
+    public string? ActiveEventsPath => _active?.EventsPath;
 
     /// <summary>Resumes the workdir's latest session, or creates one while preserving old files.</summary>
     public async Task<ManagedSession> LoadOrCreateAsync(CancellationToken ct = default)
@@ -100,6 +121,7 @@ internal sealed class SessionManager : IDisposable
                 _active = resumed;
                 _lastRecordedMessageCount = resumed.Session.MessageHistory.Count;
                 await RecordLifecycleEventAsync("session_restored", resumed, null, ct).ConfigureAwait(false);
+                await MaybePruneAsync(ct).ConfigureAwait(false);
                 return resumed;
             }
             warning = resumeWarning;
@@ -110,6 +132,7 @@ internal sealed class SessionManager : IDisposable
         _active = created;
         _lastRecordedMessageCount = created.Session.MessageHistory.Count;
         await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
+        await MaybePruneAsync(ct).ConfigureAwait(false);
         return created;
     }
 
@@ -127,6 +150,75 @@ internal sealed class SessionManager : IDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>Resolves a model-supplied relative artifact path inside the active session folder.</summary>
+    public string ResolveArtifactPath(string? relativePath) =>
+        SessionArtifactPaths.Resolve(RequireArtifactsRoot(), relativePath);
+
+    /// <summary>
+    /// Creates the private parent directories for an already-resolved artifact path and rechecks
+    /// that no symlink/reparse point was introduced before the atomic write.
+    /// </summary>
+    public void EnsureArtifactParentDirectory(string artifactPath)
+    {
+        var root = EnsureArtifactsDirectory();
+        var fullPath = Path.GetFullPath(artifactPath);
+        if (!WorkspacePaths.IsAtOrUnder(fullPath, root))
+            throw new ArgumentException("The artifact path escapes the session artifacts directory.");
+        var parent = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(parent))
+            SessionPermissions.CreateDirectory(parent, _home.Path);
+        if (!SessionArtifactPaths.HasNoReparsePoints(root, fullPath))
+            throw new ArgumentException("The artifact path contains a symlink or reparse point.");
+    }
+
+    /// <summary>Appends a bounded, non-fatal artifact-write record to the active session's event log.</summary>
+    public Task RecordArtifactWriteAsync(string relativePath, long bytes, CancellationToken ct = default)
+    {
+        _ = ct;
+        if (!CanWriteMetadata())
+            return Task.CompletedTask;
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "artifact_written",
+            TimestampUtc = _utcNow(),
+            SessionId = _active!.Session.SessionId,
+            Name = _active.Manifest?.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{relativePath} ({bytes} bytes)", SessionEventLog.MaxDetailChars),
+        });
+    }
+
+    /// <summary>Appends a bounded, non-fatal artifact-deletion record to the active session's event log.</summary>
+    public Task RecordArtifactDeletedAsync(string relativePath, long bytes, CancellationToken ct = default)
+    {
+        _ = ct;
+        if (!CanWriteMetadata())
+            return Task.CompletedTask;
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "artifact_deleted",
+            TimestampUtc = _utcNow(),
+            SessionId = _active!.Session.SessionId,
+            Name = _active.Manifest?.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{relativePath} ({bytes} bytes)", SessionEventLog.MaxDetailChars),
+        });
+    }
+
+    private string RequireArtifactsRoot()
+    {
+        if (!HistoryEnabled || _active?.ArtifactsDirectory is not { } root)
+            throw new InvalidOperationException("Session artifact tools are disabled for this run.");
+        return Path.GetFullPath(root);
+    }
+
+    private string EnsureArtifactsDirectory()
+    {
+        var root = RequireArtifactsRoot();
+        SessionPermissions.CreateDirectory(root, _home.Path);
+        return root;
+    }
+
     /// <summary>
     /// Creates a fresh managed session and points this workdir at it. A live session is finalized
     /// by the caller first; its owner lock is released only after the new folder is complete.
@@ -142,6 +234,7 @@ internal sealed class SessionManager : IDisposable
         ReplaceActive(created);
         _lastRecordedMessageCount = 0;
         await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
+        await MaybePruneAsync(ct).ConfigureAwait(false);
         return created;
     }
 
@@ -305,6 +398,11 @@ internal sealed class SessionManager : IDisposable
             manifest.CliVersion = _cliVersion;
             manifest.Latest = "latest.json";
             manifest.NextCheckpoint = checkpointNumber + 1;
+            manifest.Retention = new SessionRetentionSnapshot
+            {
+                RetentionDays = _options.SessionRetentionDays,
+                MaxCheckpoints = _options.SessionMaxCheckpoints,
+            };
             manifest.Lineage = new SessionLineage
             {
                 ForkedFromName = sourceName,
@@ -523,6 +621,7 @@ internal sealed class SessionManager : IDisposable
                 _lastRecordedMessageCount = opened.Session.MessageHistory.Count;
             }
             await RecordLifecycleEventAsync("session_opened", opened, null, ct).ConfigureAwait(false);
+            await MaybePruneAsync(ct).ConfigureAwait(false);
             return opened;
         }
         catch
@@ -716,6 +815,320 @@ internal sealed class SessionManager : IDisposable
             ? $"{skipped} session folder(s) had unreadable metadata and were omitted."
             : null;
         return new SessionListResult(ordered, warning);
+    }
+
+    /// <summary>
+    /// Lists bounded, metadata-only rows for the active session's numbered context snapshots and
+    /// compaction index. Transcript contents are never read or included.
+    /// </summary>
+    public async Task<SessionCheckpointListResult> ListCheckpointsAsync(CancellationToken ct = default)
+    {
+        RequireHistory();
+        var active = _active ?? throw new InvalidOperationException("There is no active managed session.");
+        if (active.Info.Directory is null || active.CheckpointsPath is null)
+            return new SessionCheckpointListResult(Array.Empty<SessionCheckpointEntry>(), false, null);
+
+        var contextDirectory = Path.Combine(active.Info.Directory, "context");
+        if (!Directory.Exists(contextDirectory))
+            return new SessionCheckpointListResult(Array.Empty<SessionCheckpointEntry>(), false, null);
+
+        var lines = await SessionEventLog.ReadAllLinesAsync(active.CheckpointsPath, ct).ConfigureAwait(false);
+        var latestByNumber = new Dictionary<int, CheckpointRecord>();
+        var malformed = 0;
+        foreach (var line in lines.Take(SessionArtifactTools.MaxHistoryLines))
+        {
+            if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                    malformed++;
+                continue;
+            }
+            latestByNumber[record.Number] = record;
+        }
+
+        var warning = malformed > 0
+            ? $"{malformed} checkpoint metadata row(s) were unreadable and omitted."
+            : null;
+        if (lines.Count > SessionArtifactTools.MaxHistoryLines)
+            warning = AppendWarning(warning,
+                $"checkpoint metadata was bounded to {SessionArtifactTools.MaxHistoryLines} rows.");
+
+        var entries = new List<SessionCheckpointEntry>();
+        foreach (var path in Directory.EnumerateFiles(contextDirectory, "*.json"))
+        {
+            var fileName = Path.GetFileName(path);
+            if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind))
+                continue;
+            if (kind is not ("initial" or "fork-source" or "pre-compaction"))
+                continue;
+            latestByNumber.TryGetValue(number, out var record);
+            var info = new FileInfo(path);
+            var timestamp = record is { TimestampUtc: var recorded } && recorded != default
+                ? recorded
+                : new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+            entries.Add(new SessionCheckpointEntry(
+                number,
+                kind,
+                record?.Kind ?? "unknown",
+                timestamp,
+                fileName,
+                info.Length,
+                record?.Reason,
+                record?.MessagesBefore,
+                record?.MessagesAfter,
+                record?.ReductionPercent,
+                record?.Error));
+        }
+
+        var ordered = entries.OrderByDescending(entry => entry.Number).ToArray();
+        var truncated = ordered.Length > SessionArtifactTools.MaxListEntries;
+        if (truncated)
+            ordered = ordered.Take(SessionArtifactTools.MaxListEntries).ToArray();
+        if (truncated)
+            warning = AppendWarning(warning,
+                $"checkpoint listing was truncated at {SessionArtifactTools.MaxListEntries} entries.");
+        return new SessionCheckpointListResult(ordered, truncated, warning);
+    }
+
+    /// <summary>
+    /// Applies the effective system-wide retention policy to the active session. Age pruning removes
+    /// completed/aborted pre-compaction snapshots and old event records; count pruning keeps only the
+    /// newest N completed pre-compaction snapshots. Initial, fork-source and pending snapshots are
+    /// protected, and metadata rows are rewritten atomically alongside their deleted files.
+    /// </summary>
+    public async Task<SessionPruneResult> PruneAsync(CancellationToken ct = default)
+    {
+        RequireHistory();
+        var active = _active ?? throw new InvalidOperationException("There is no active managed session.");
+        if (active.Info.Directory is null || active.CheckpointsPath is null || active.EventsPath is null)
+            return new SessionPruneResult(0, 0, 0, 0, "There is no managed session folder to prune.");
+
+        var retentionDays = _options.SessionRetentionDays ?? 0;
+        var maxCheckpoints = _options.SessionMaxCheckpoints ?? 0;
+        if (retentionDays <= 0 && maxCheckpoints <= 0)
+            return new SessionPruneResult(0, 0, 0, 0,
+                "No retention policy is configured; set session-retention-days or session-max-checkpoints.");
+
+        await _checkpointGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var contextDirectory = Path.Combine(active.Info.Directory, "context");
+            if (!Directory.Exists(contextDirectory))
+                return new SessionPruneResult(0, 0, 0, 0, null);
+
+            var checkpointLines = await SessionEventLog
+                .ReadAllLinesAsync(active.CheckpointsPath, ct).ConfigureAwait(false);
+            var rows = new List<CheckpointRecord>();
+            var malformed = 0;
+            foreach (var line in checkpointLines.Take(SessionArtifactTools.MaxHistoryLines))
+            {
+                if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                        malformed++;
+                    continue;
+                }
+                rows.Add(record);
+            }
+
+            var recordsByFile = rows
+                .Where(record => !string.IsNullOrWhiteSpace(record.File))
+                .GroupBy(record => Path.GetFileName(record.File!), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.ToArray(),
+                    StringComparer.OrdinalIgnoreCase);
+
+            var candidates = new List<RetentionCandidate>();
+            foreach (var path in Directory.EnumerateFiles(contextDirectory, "*.json"))
+            {
+                var fileName = Path.GetFileName(path);
+                if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind) ||
+                    !string.Equals(kind, "pre-compaction", StringComparison.Ordinal))
+                    continue;
+                if (!recordsByFile.TryGetValue(fileName, out var fileRows))
+                    continue; // Orphan snapshots are preserved rather than guessed at.
+                var latest = fileRows[^1];
+                if (string.Equals(latest.Kind, "pending", StringComparison.Ordinal) ||
+                    latest.Kind is not ("compacted" or "aborted"))
+                    continue; // In-flight and unknown states are never pruned.
+
+                var info = new FileInfo(path);
+                var timestamp = latest.TimestampUtc != default
+                    ? latest.TimestampUtc
+                    : new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+                candidates.Add(new RetentionCandidate(path, fileName, number, info.Length, timestamp));
+            }
+
+            var deletedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var cutoff = retentionDays > 0
+                ? _utcNow().AddDays(-retentionDays)
+                : (DateTimeOffset?)null;
+            if (cutoff is { } ageCutoff)
+            {
+                foreach (var candidate in candidates.Where(c => c.TimestampUtc < ageCutoff))
+                    deletedNames.Add(candidate.Name);
+            }
+            if (maxCheckpoints > 0 && candidates.Count > maxCheckpoints)
+            {
+                foreach (var candidate in candidates
+                             .OrderBy(c => c.Number)
+                             .Take(candidates.Count - maxCheckpoints))
+                    deletedNames.Add(candidate.Name);
+            }
+
+            long freedBytes = 0;
+            foreach (var name in deletedNames)
+            {
+                var path = Path.Combine(contextDirectory, name);
+                if (!File.Exists(path))
+                    continue;
+                freedBytes += new FileInfo(path).Length;
+                File.Delete(path);
+            }
+
+            var deletedRows = await SessionEventLog.TransformAsync(
+                active.CheckpointsPath,
+                lines =>
+                {
+                    var kept = new List<string>(lines.Count);
+                    foreach (var line in lines)
+                    {
+                        if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                        {
+                            kept.Add(line);
+                            continue;
+                        }
+                        if (record.File is { } file && deletedNames.Contains(Path.GetFileName(file)))
+                            continue;
+                        if (cutoff is { } rowCutoff &&
+                            record.TimestampUtc != default &&
+                            record.TimestampUtc < rowCutoff &&
+                            string.IsNullOrWhiteSpace(record.File) &&
+                            !string.Equals(record.Kind, "pending", StringComparison.Ordinal))
+                            continue;
+                        kept.Add(line);
+                    }
+                    return kept;
+                },
+                ct).ConfigureAwait(false);
+
+            var maxEventLines = maxCheckpoints > 0
+                ? Math.Max(SessionArtifactTools.MaxHistoryLines, maxCheckpoints * 50)
+                : SessionArtifactTools.MaxHistoryLines;
+            var deletedEventLines = await SessionEventLog.TransformAsync(
+                active.EventsPath,
+                lines =>
+                {
+                    var kept = new List<string>(lines.Count);
+                    foreach (var line in lines)
+                    {
+                        if (cutoff is { } eventCutoff &&
+                            TryGetEventTimestamp(line, out var timestamp) &&
+                            timestamp < eventCutoff)
+                            continue;
+                        kept.Add(line);
+                    }
+                    if (kept.Count > maxEventLines)
+                        kept = kept.Skip(kept.Count - maxEventLines).ToList();
+                    return kept;
+                },
+                ct).ConfigureAwait(false);
+
+            if (active.Manifest is not null)
+            {
+                active.Manifest.Retention = new SessionRetentionSnapshot
+                {
+                    RetentionDays = _options.SessionRetentionDays,
+                    MaxCheckpoints = _options.SessionMaxCheckpoints,
+                };
+                active.Manifest.UpdatedAt = _utcNow();
+                await AtomicFile.WriteJsonAsync(
+                    active.ManifestPath!, active.Manifest, SessionJson.Options, ct).ConfigureAwait(false);
+            }
+
+            if (deletedNames.Count > 0 || deletedRows > 0 || deletedEventLines > 0)
+            {
+                await TryAppendEventAsync(new SessionEventRecord
+                {
+                    Kind = "retention_pruned",
+                    TimestampUtc = _utcNow(),
+                    SessionId = active.Session.SessionId,
+                    Name = active.Manifest?.DisplayName,
+                    Detail = SessionEventLog.Sanitize(
+                        $"files={deletedNames.Count} rows={deletedRows} events={deletedEventLines} bytes={freedBytes}",
+                        SessionEventLog.MaxDetailChars),
+                }, active.EventsPath).ConfigureAwait(false);
+            }
+
+            var warning = malformed > 0
+                ? $"{malformed} checkpoint metadata row(s) were unreadable and left untouched."
+                : null;
+            return new SessionPruneResult(
+                deletedNames.Count, deletedRows, deletedEventLines, freedBytes, warning);
+        }
+        finally
+        {
+            _checkpointGate.Release();
+        }
+    }
+
+    private sealed record RetentionCandidate(
+        string Path,
+        string Name,
+        int Number,
+        long Bytes,
+        DateTimeOffset TimestampUtc);
+
+    private static bool TryDeserializeCheckpoint(string line, out CheckpointRecord? record)
+    {
+        record = null;
+        if (string.IsNullOrWhiteSpace(line))
+            return false;
+        try
+        {
+            record = JsonSerializer.Deserialize<CheckpointRecord>(line, SessionJson.Options);
+            return record is not null;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetEventTimestamp(string line, out DateTimeOffset timestamp)
+    {
+        timestamp = default;
+        if (string.IsNullOrWhiteSpace(line))
+            return false;
+        try
+        {
+            var record = JsonSerializer.Deserialize<SessionEventRecord>(line, SessionJson.Options);
+            if (record is null || record.TimestampUtc == default)
+                return false;
+            timestamp = record.TimestampUtc;
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private async Task MaybePruneAsync(CancellationToken ct)
+    {
+        if (!HistoryEnabled || _active?.Info.Directory is null)
+            return;
+        if ((_options.SessionRetentionDays ?? 0) <= 0 && (_options.SessionMaxCheckpoints ?? 0) <= 0)
+            return;
+        try
+        {
+            await PruneAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            TryWarn($"session retention prune failed: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -1261,7 +1674,11 @@ internal sealed class SessionManager : IDisposable
                 CliVersion = _cliVersion,
                 Latest = "latest.json",
                 NextCheckpoint = 1,
-                Retention = new SessionRetentionSnapshot(),
+                Retention = new SessionRetentionSnapshot
+                {
+                    RetentionDays = _options.SessionRetentionDays,
+                    MaxCheckpoints = _options.SessionMaxCheckpoints,
+                },
             };
 
             await SessionFileWriter.SaveAtomicAsync(session, latestPath, ct).ConfigureAwait(false);
@@ -1274,9 +1691,21 @@ internal sealed class SessionManager : IDisposable
                 manifest,
                 SessionJson.Options,
                 ct).ConfigureAwait(false);
-            await AtomicFile.WriteTextAsync(
+            await SessionEventLog.AppendAsync(
                 Path.Combine(tempDirectory, "checkpoints.jsonl"),
-                string.Empty,
+                new CheckpointRecord
+                {
+                    Kind = "initial",
+                    TimestampUtc = now,
+                    Number = 0,
+                    File = $"context/{SessionNaming.InitialSnapshotName}",
+                    Reason = "SessionCreated",
+                    Model = manifest.Model ?? _options.Model,
+                    WorkDirectoryKey = manifest.WorkDirectoryKey,
+                    SessionId = session.SessionId,
+                    MessagesBefore = session.MessageHistory.Count,
+                    TokensBefore = session.EstimatedContextTokens,
+                },
                 ct).ConfigureAwait(false);
             await AtomicFile.WriteTextAsync(
                 Path.Combine(tempDirectory, "events.jsonl"),

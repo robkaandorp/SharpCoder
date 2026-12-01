@@ -26,6 +26,8 @@ public sealed class AgentFactory : IAsyncDisposable
     private AgentOptions? _agentOptions;
     private OllamaWebToolBundle? _webTools;
     private string? _webBackend;
+    private string? _baseCustomInstructions;
+    private string? _resolvedShell;
 
     /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
@@ -33,6 +35,25 @@ public sealed class AgentFactory : IAsyncDisposable
     /// checkpoints are written under the active session's lock.
     /// </summary>
     public Func<CompactionCheckpoint, CancellationToken, ValueTask>? CompactionCheckpointHook { get; set; }
+
+    /// <summary>
+    /// Optional CLI-only managed-session artifact/history tools. Program sets this before
+    /// <see cref="CreateAsync(AgentSession?)"/>; the tools read the active session dynamically so
+    /// REPL switches remain reflected in their paths.
+    /// </summary>
+    internal SessionArtifactTools? ArtifactTools { get; set; }
+
+    /// <summary>
+    /// Recomputes the system-prompt artifact block before a turn. Program calls this after any
+    /// REPL session switch so the model sees the current session name and artifact directory.
+    /// </summary>
+    internal void RefreshCustomInstructions()
+    {
+        if (_agentOptions is null || ArtifactTools is null)
+            return;
+        _agentOptions.CustomInstructions = ReplaceShellPlaceholder(
+            ComposeCustomInstructions(_baseCustomInstructions));
+    }
 
     public AgentFactory(CliOptions options, ConsoleUi ui)
         : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
@@ -82,9 +103,10 @@ public sealed class AgentFactory : IAsyncDisposable
         // before construction, with a placeholder token for the shell; the token is substituted
         // from CodingAgent.ResolvedBashShell afterwards. BuildSystemPrompt reads these options live
         // on every turn, so the enriched value is what the model sees.
-        var customInstructions = _options.NoEnvContext
+        _baseCustomInstructions = _options.NoEnvContext
             ? null
             : _environmentDigest.Build(_options, EnvironmentDigest.ShellPlaceholder);
+        var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
         // hang a scripted run. --confirm-tools always overrides this by choosing Always directly.
@@ -133,20 +155,40 @@ public sealed class AgentFactory : IAsyncDisposable
                 agentOptions.CustomTools.Add(tool);
         }
 
+        // Session artifacts are CLI-only and never relax the workdir confinement of FileTools.
+        if (ArtifactTools is not null)
+        {
+            foreach (var tool in ArtifactTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
 
-        if (customInstructions is not null)
-        {
-            // Substitute the shell the agent actually resolved, so the model knows which command
-            // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
-            var resolved = _agent.ResolvedBashShell ?? _options.Shell.ToString();
-            agentOptions.CustomInstructions = customInstructions.Replace(
-                EnvironmentDigest.ShellPlaceholder, resolved, StringComparison.Ordinal);
-        }
+        // Substitute the shell the agent actually resolved, so the model knows which command
+        // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
+        // RefreshCustomInstructions uses the same resolved value after REPL session switches.
+        _resolvedShell = _agent.ResolvedBashShell ?? _options.Shell.ToString();
+        agentOptions.CustomInstructions = ReplaceShellPlaceholder(customInstructions);
 
         return (_agent, session);
     }
+
+    private string? ComposeCustomInstructions(string? baseInstructions)
+    {
+        var artifactInstructions = ArtifactTools?.CustomInstructions;
+        if (string.IsNullOrWhiteSpace(artifactInstructions))
+            return baseInstructions;
+        return string.IsNullOrWhiteSpace(baseInstructions)
+            ? artifactInstructions
+            : baseInstructions + Environment.NewLine + Environment.NewLine + artifactInstructions;
+    }
+
+    private string? ReplaceShellPlaceholder(string? instructions) =>
+        instructions is null || _resolvedShell is null
+            ? instructions
+            : instructions.Replace(
+                EnvironmentDigest.ShellPlaceholder, _resolvedShell, StringComparison.Ordinal);
 
     /// <summary>
     /// Resolves the host-selected web backend. A malformed override fails startup with an

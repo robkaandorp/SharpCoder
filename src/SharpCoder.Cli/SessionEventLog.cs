@@ -6,7 +6,7 @@ namespace SharpCoder.Cli;
 /// <summary>Metadata-only row appended to <c>checkpoints.jsonl</c>.</summary>
 internal sealed class CheckpointRecord
 {
-    /// <summary><c>pending</c>, <c>compacted</c>, <c>aborted</c> or <c>fork-source</c>.</summary>
+    /// <summary><c>initial</c>, <c>pending</c>, <c>compacted</c>, <c>aborted</c> or <c>fork-source</c>.</summary>
     public string Kind { get; set; } = string.Empty;
 
     public DateTimeOffset TimestampUtc { get; set; }
@@ -129,6 +129,55 @@ internal static class SessionEventLog
             var newline = existing.Length == 0 || existing.EndsWith('\n') ? string.Empty : "\n";
             await AtomicFile.WriteTextAsync(path, existing + newline + line + "\n", ct)
                 .ConfigureAwait(false);
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    /// <summary>Reads complete JSONL lines under the same process-wide gate as appends.</summary>
+    public static async Task<IReadOnlyList<string>> ReadAllLinesAsync(
+        string path,
+        CancellationToken ct = default)
+    {
+        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return File.Exists(path)
+                ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false)
+                : Array.Empty<string>();
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Atomically rewrites a JSONL file after applying a line transform. The gate is held across
+    /// the read and the replace so a concurrent append cannot be lost. Returns the number of lines
+    /// removed; a no-op transform leaves the file untouched.
+    /// </summary>
+    public static async Task<int> TransformAsync(
+        string path,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>> transform,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var existing = File.Exists(path)
+                ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false)
+                : Array.Empty<string>();
+            var kept = transform(existing);
+            if (kept.Count == existing.Length)
+                return 0;
+
+            var text = kept.Count == 0 ? string.Empty : string.Join("\n", kept) + "\n";
+            await AtomicFile.WriteTextAsync(path, text, ct).ConfigureAwait(false);
+            return existing.Length - kept.Count;
         }
         finally
         {

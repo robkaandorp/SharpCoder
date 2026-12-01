@@ -21,5 +21,8 @@ public class ReplHelpTests
         Assert.Contains("/session rename [name]", console.Output, StringComparison.Ordinal);
         Assert.Contains("/session list [all]", console.Output, StringComparison.Ordinal);
         Assert.Contains("/session path", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session artifacts", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session checkpoints", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/session prune", console.Output, StringComparison.Ordinal);
     }
 }

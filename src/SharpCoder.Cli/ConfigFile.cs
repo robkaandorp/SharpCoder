@@ -10,8 +10,10 @@ internal sealed record ConfigLoadResult(string Path, string Directory, ConfigFil
 
 /// <summary>
 /// YAML representation of the CLI settings a user would otherwise repeat on the command line.
-/// Work directory, one-shot tasks, session/home paths, credentials, and the config path itself
-/// are intentionally not represented. Nullable fields are omitted when the file is written.
+/// Session-specific state (work directory, one-shot tasks, session/home paths, session names,
+/// per-session identity and secrets) and the config path itself are intentionally not represented.
+/// System-wide session retention policy is represented because it applies to every session.
+/// Nullable fields are omitted when the file is written.
 /// </summary>
 internal sealed class ConfigFile
 {
@@ -50,6 +52,14 @@ internal sealed class ConfigFile
 
     [YamlMember(Alias = "show-cursor", Order = 11)]
     public bool? ShowCursor { get; set; }
+
+    /// <summary>System-wide age limit for retained session history, in days; 0 disables age pruning.</summary>
+    [YamlMember(Alias = "session-retention-days", Order = 12)]
+    public int? SessionRetentionDays { get; set; }
+
+    /// <summary>System-wide cap on retained pre-compaction checkpoints; 0 disables count pruning.</summary>
+    [YamlMember(Alias = "session-max-checkpoints", Order = 13)]
+    public int? SessionMaxCheckpoints { get; set; }
 
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
@@ -278,11 +288,20 @@ internal sealed class ConfigFile
         if (NoWebTools is not null) keys.Add("no-web-tools");
         if (!string.IsNullOrWhiteSpace(ConfirmTools)) keys.Add("confirm-tools");
         if (ShowCursor is not null) keys.Add("show-cursor");
+        if (SessionRetentionDays is not null) keys.Add("session-retention-days");
+        if (SessionMaxCheckpoints is not null) keys.Add("session-max-checkpoints");
         return keys;
     }
 
     private void Validate(string path)
     {
+        if (SessionRetentionDays is < 0)
+            throw new ArgumentException("Invalid --config file: session-retention-days must be 0 or greater.");
+        if (SessionMaxCheckpoints is < 0)
+            throw new ArgumentException("Invalid --config file: session-max-checkpoints must be 0 or greater.");
+
+        // Retention keys are intentionally excluded from ToCliArgs(): CliOptions.Parse reads them
+        // directly from this ConfigLoadResult so environment variables can still override the file.
         var args = ToCliArgs().Concat(["chat"]).ToArray();
         try
         {
