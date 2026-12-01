@@ -55,6 +55,30 @@ public sealed class CliOptions
     public bool EnableBash { get; init; }
 
     /// <summary>
+    /// Execution sandbox mode for bash commands: <see cref="SandboxMode.Off"/> (default),
+    /// <see cref="SandboxMode.Container"/> (Docker or Podman), <see cref="SandboxMode.Docker"/>,
+    /// or <see cref="SandboxMode.Podman"/>. Any non-off mode fails closed if the requested runtime
+    /// is unavailable or unhealthy.
+    /// </summary>
+    public SandboxMode Sandbox { get; init; } = SandboxMode.Off;
+
+    /// <summary>
+    /// Explicit container image for sandbox mode (from <c>--sandbox-image</c> or YAML
+    /// <c>sandbox-image</c>). CLI values override workspace <c>devcontainer.json</c>; YAML config
+    /// values act as fallback when no workspace <c>devcontainer.json</c> is present.
+    /// </summary>
+    public string? SandboxImage { get; init; }
+
+    /// <summary>True when <see cref="SandboxImage"/> was supplied explicitly on the command line.</summary>
+    internal bool SandboxImageFromCli { get; init; }
+
+    /// <summary>Optional container memory ceiling (e.g. <c>4g</c>, <c>2g</c>, <c>512m</c>); null uses 4g.</summary>
+    public string? SandboxMemory { get; init; }
+
+    /// <summary>When true, ignore workspace <c>.devcontainer/devcontainer.json</c> even in sandbox mode.</summary>
+    public bool NoDevContainer { get; init; }
+
+    /// <summary>
     /// When <see langword="true"/>, the agent can only read and search files: <c>write_file</c> and
     /// <c>edit_file</c> are not registered. Set by <c>--read-only</c> / <c>--no-writes</c>.
     /// Defaults to <see langword="false"/> (file writes are enabled without confirmation).
@@ -235,6 +259,15 @@ public sealed class CliOptions
                                       markdown (default: auto — live on a terminal, raw when piped).
                 --verbose             Show tool calls as full panels (default: compact one-liners).
                 --bash                Enable the bash tool (off by default; see README security notes).
+                --sandbox <mode>      off | container | docker | podman. Run bash commands inside a
+                                      hardened Linux container with only --workdir mounted (default: off).
+                                      'container' uses Docker or Podman; non-off modes fail fast if no
+                                      healthy container runtime is available.
+                --sandbox-image <img> Container image for --sandbox (e.g. mcr.microsoft.com/dotnet/sdk:11.0).
+                                      Overrides workspace .devcontainer/devcontainer.json and config.yaml.
+                --sandbox-memory <sz> Container memory ceiling (default: 4g; e.g. 2g, 8g, 512m).
+                --no-devcontainer     Ignore workspace .devcontainer/devcontainer.json in sandbox mode.
+                --devcontainer        Override a config file's no-devcontainer: true.
                 --read-only, --no-writes
                                       Disable write_file/edit_file; the agent can only read and
                                       search files. Off by default — file writes are enabled
@@ -455,6 +488,13 @@ public sealed class CliOptions
         var workDirectory = Directory.GetCurrentDirectory();
         var maxSteps = 25;
         var enableBash = false;
+        var sandbox = SandboxMode.Off;
+        string? sandboxImage = config?.File?.SandboxImage;
+        if (!string.IsNullOrWhiteSpace(sandboxImage))
+            sandboxImage = DevContainerConfig.ValidateImageReference(sandboxImage, "config.yaml sandbox-image");
+        var sandboxImageFromCli = false;
+        string? sandboxMemory = null;
+        var noDevContainer = false;
         var readOnly = false;
         var shell = SharpCoder.ShellPreference.Auto;
         ReasoningEffortLevel? reasoning = null;
@@ -550,6 +590,22 @@ public sealed class CliOptions
                     break;
                 case "--no-bash":
                     enableBash = false;
+                    break;
+                case "--sandbox":
+                    sandbox = ParseSandboxMode(RequireValue(args, ref i, arg));
+                    break;
+                case "--sandbox-image":
+                    sandboxImage = DevContainerConfig.ValidateImageReference(RequireValue(args, ref i, arg), "--sandbox-image");
+                    sandboxImageFromCli = true;
+                    break;
+                case "--sandbox-memory":
+                    sandboxMemory = DevContainerConfig.ValidateMemoryLimit(RequireValue(args, ref i, arg));
+                    break;
+                case "--no-devcontainer":
+                    noDevContainer = true;
+                    break;
+                case "--devcontainer":
+                    noDevContainer = false;
                     break;
                 case "--read-only":
                 case "--no-writes":
@@ -683,6 +739,22 @@ public sealed class CliOptions
                         SetOpenSessionName(ref openSessionName, arg["--open=".Length..], "--open=<name>");
                         break;
                     }
+                    if (arg.StartsWith("--sandbox=", StringComparison.Ordinal))
+                    {
+                        sandbox = ParseSandboxMode(arg["--sandbox=".Length..]);
+                        break;
+                    }
+                    if (arg.StartsWith("--sandbox-image=", StringComparison.Ordinal))
+                    {
+                        sandboxImage = DevContainerConfig.ValidateImageReference(arg["--sandbox-image=".Length..], "--sandbox-image");
+                        sandboxImageFromCli = true;
+                        break;
+                    }
+                    if (arg.StartsWith("--sandbox-memory=", StringComparison.Ordinal))
+                    {
+                        sandboxMemory = DevContainerConfig.ValidateMemoryLimit(arg["--sandbox-memory=".Length..]);
+                        break;
+                    }
                     if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
                     {
                         sessionRetentionDays = ParseRetentionValue(
@@ -742,6 +814,11 @@ public sealed class CliOptions
             WorkDirectory = workDirectory,
             MaxSteps = maxSteps,
             EnableBash = enableBash,
+            Sandbox = sandbox,
+            SandboxImage = sandboxImage,
+            SandboxImageFromCli = sandboxImageFromCli,
+            SandboxMemory = sandboxMemory,
+            NoDevContainer = noDevContainer,
             ReadOnly = readOnly,
             Shell = shell,
             ReasoningEffort = reasoning,
@@ -901,6 +978,16 @@ public sealed class CliOptions
             throw new ArgumentException($"{flagName} expects a positive token count (e.g. 200000, 200k, or 1m), got '{value}'.");
         return (int)(parsed * multiplier);
     }
+
+    private static SandboxMode ParseSandboxMode(string value) =>
+        value.Trim().ToLowerInvariant() switch
+        {
+            "off" or "none" or "host" => SandboxMode.Off,
+            "container" or "auto" => SandboxMode.Container,
+            "docker" => SandboxMode.Docker,
+            "podman" => SandboxMode.Podman,
+            _ => throw new ArgumentException($"Unknown --sandbox mode '{value}'. Use off, container, docker or podman."),
+        };
 
     private static SharpCoder.ShellPreference ParseShell(string value)
     {

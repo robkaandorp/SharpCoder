@@ -14,20 +14,35 @@ namespace SharpCoder.Tools;
 public sealed class FileTools
 {
     private readonly string _workingDirectory;
+    private readonly string? _virtualWorkDirectory;
     private readonly ILogger _logger;
 
     /// <summary>Creates file tools rooted at the specified working directory.</summary>
     /// <param name="workingDirectory">Root directory that bounds file operations.</param>
     /// <param name="logger">Optional logger for file-operation diagnostics.</param>
     public FileTools(string workingDirectory, ILogger? logger = null)
+        : this(workingDirectory, virtualWorkDirectory: null, logger)
+    {
+    }
+
+    /// <summary>
+    /// Creates file tools rooted at <paramref name="workingDirectory"/> with an optional POSIX
+    /// <paramref name="virtualWorkDirectory"/> (such as <c>/workspace</c> inside a container sandbox)
+    /// that is transparently mapped back into <paramref name="workingDirectory"/>.
+    /// </summary>
+    /// <param name="workingDirectory">Root directory that bounds file operations.</param>
+    /// <param name="virtualWorkDirectory">Optional virtual POSIX workdir mapped to <paramref name="workingDirectory"/>.</param>
+    /// <param name="logger">Optional logger for file-operation diagnostics.</param>
+    public FileTools(string workingDirectory, string? virtualWorkDirectory, ILogger? logger = null)
     {
         _workingDirectory = workingDirectory;
+        _virtualWorkDirectory = virtualWorkDirectory;
         _logger = logger ?? NullLogger.Instance;
     }
 
     private string GetFullPath(string path)
     {
-        return PathSafety.ResolveWithinRoot(_workingDirectory, path)
+        return PathSafety.ResolveWithinRoot(_workingDirectory, path, _virtualWorkDirectory)
             ?? throw new UnauthorizedAccessException($"Path '{path}' escapes the work directory.");
     }
 
@@ -225,6 +240,21 @@ public sealed class FileTools
     {
         try
         {
+            if (!string.IsNullOrWhiteSpace(_virtualWorkDirectory))
+            {
+                var mapped = PathSafety.TryMapVirtualPath(_workingDirectory, pattern, _virtualWorkDirectory);
+                if (mapped is null)
+                {
+                    return $"Error: Pattern '{pattern}' resolves outside the work directory.";
+                }
+                if (!ReferenceEquals(mapped, pattern))
+                {
+                    pattern = Path.GetRelativePath(_workingDirectory, mapped);
+                    if (pattern == ".")
+                        pattern = "*";
+                }
+            }
+
             var normalized = pattern.Replace('/', Path.DirectorySeparatorChar)
                                     .Replace('\\', Path.DirectorySeparatorChar);
 
@@ -267,18 +297,20 @@ public sealed class FileTools
                 }
             }
 
-            // Security: ensure search root is within working directory (boundary-safe, platform-correct)
-            if (PathSafety.ResolveWithinRoot(_workingDirectory, searchRoot) is null)
+            // Security: ensure search root is within working directory (boundary-safe, symlink-safe)
+            var resolvedSearchRoot = PathSafety.ResolveWithinRoot(_workingDirectory, searchRoot, _virtualWorkDirectory);
+            if (resolvedSearchRoot is null)
             {
                 return $"Error: Pattern '{pattern}' resolves outside the work directory.";
             }
+            searchRoot = resolvedSearchRoot;
 
             if (!Directory.Exists(searchRoot))
             {
                 return $"Error: Search directory does not exist: {Path.GetRelativePath(_workingDirectory, searchRoot)}";
             }
 
-            var files = Directory.GetFiles(searchRoot, filePattern, searchOption);
+            var files = EnumerateSafeFiles(searchRoot, filePattern, searchOption);
 
             if (files.Length == 0) return "No files found matching the pattern.";
 
@@ -329,7 +361,7 @@ public sealed class FileTools
 
             // Fallback simplistic grep for cross-platform (not as robust as ripgrep but works natively)
             var searchPattern = string.IsNullOrEmpty(include) || include.Contains("{") ? "*.*" : include;
-            var files = Directory.GetFiles(_workingDirectory, searchPattern, SearchOption.AllDirectories);
+            var files = EnumerateSafeFiles(_workingDirectory, searchPattern, SearchOption.AllDirectories);
             
             // Filter out common binaries/obj/bin
             files = files.Where(f => !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar) &&
@@ -398,6 +430,58 @@ public sealed class FileTools
         {
             return $"Error performing grep: {ex.Message}";
         }
+    }
+
+    // ---------- Safe directory enumeration ----------
+
+    private string[] EnumerateSafeFiles(string root, string searchPattern, SearchOption searchOption)
+    {
+        var results = new System.Collections.Generic.List<string>();
+        var pending = new System.Collections.Generic.Stack<string>();
+        pending.Push(root);
+
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            string[] dirFiles;
+            try
+            {
+                dirFiles = Directory.GetFiles(dir, searchPattern, SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var file in dirFiles)
+            {
+                if (!PathSafety.IsEscapingReparsePoint(_workingDirectory, file))
+                    results.Add(file);
+            }
+
+            if (searchOption != SearchOption.AllDirectories)
+                continue;
+
+            string[] subDirs;
+            try
+            {
+                subDirs = Directory.GetDirectories(dir, "*", SearchOption.TopDirectoryOnly);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            // Push in reverse so stack pop order matches alphabetical order.
+            Array.Sort(subDirs, StringComparer.Ordinal);
+            for (var i = subDirs.Length - 1; i >= 0; i--)
+            {
+                if (!PathSafety.IsEscapingReparsePoint(_workingDirectory, subDirs[i]))
+                    pending.Push(subDirs[i]);
+            }
+        }
+
+        return results.ToArray();
     }
 
     // ---------- Line-ending / encoding helpers ----------

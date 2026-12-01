@@ -45,6 +45,15 @@ internal static class StartupErrorHints
         if (Contains(message, "WorkDirectory"))
             return "Check --workdir points to an existing directory.";
 
+        if (Contains(message, "podman"))
+            return "Ensure Podman is installed and its machine/service is running (e.g. 'podman machine start'), or try --sandbox docker.";
+
+        if (Contains(message, "docker") || Contains(message, "container runtime"))
+            return "Ensure Docker (or Podman) is installed and running, or pass --sandbox off to run on the host.";
+
+        if (Contains(message, "devcontainer.json") || Contains(message, "--sandbox-image"))
+            return "Pass --sandbox-image <image>, configure 'sandbox-image' in config.yaml, or fix .devcontainer/devcontainer.json.";
+
         return null;
     }
 

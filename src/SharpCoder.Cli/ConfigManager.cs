@@ -75,6 +75,16 @@ internal sealed class ConfigManager
         AddSetting(table, "markdown", _ui.MarkdownMode.ToString().ToLowerInvariant(), "markdown");
         AddSetting(table, "verbose", _ui.VerboseToolResults ? "on" : "[dim]off[/]", "verbose");
         AddSetting(table, "bash", _options.EnableBash ? "on" : "[dim]off[/]", "bash");
+        AddSetting(table, "sandbox", _options.Sandbox == SandboxMode.Off
+            ? "[dim]off[/]"
+            : _options.Sandbox.ToString().ToLowerInvariant(), "sandbox");
+        AddSetting(table, "sandbox-image", _options.SandboxImage is { } sandboxImg
+            ? Markup.Escape(sandboxImg)
+            : "[dim]none (uses devcontainer.json when present)[/]", "sandbox-image");
+        AddSetting(table, "sandbox-memory", _options.SandboxMemory is { } sandboxMem
+            ? Markup.Escape(sandboxMem)
+            : $"[dim]{ContainerSandbox.DefaultMemoryLimit} (default)[/]", "sandbox-memory");
+        AddSetting(table, "no-devcontainer", _options.NoDevContainer ? "on" : "[dim]off[/]", "no-devcontainer");
         AddSetting(table, "read-only", _options.ReadOnly ? "on" : "[dim]off[/]", "read-only");
         AddSetting(table, "shell", _options.Shell.ToString().ToLowerInvariant(), "shell");
         AddSetting(table, "bash-timeout", _options.BashTimeoutMs is { } timeout
@@ -161,6 +171,15 @@ internal sealed class ConfigManager
             file.Verbose = true;
         if (_options.EnableBash)
             file.Bash = true;
+        if (_options.Sandbox != SandboxMode.Off)
+            file.Sandbox = _options.Sandbox.ToString().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(_options.SandboxImage))
+            file.SandboxImage = _options.SandboxImage;
+        if (!string.IsNullOrWhiteSpace(_options.SandboxMemory) &&
+            !string.Equals(_options.SandboxMemory, ContainerSandbox.DefaultMemoryLimit, StringComparison.OrdinalIgnoreCase))
+            file.SandboxMemory = _options.SandboxMemory;
+        if (_options.NoDevContainer)
+            file.NoDevContainer = true;
         if (_options.ReadOnly)
             file.ReadOnly = true;
         if (_options.Shell != SharpCoder.ShellPreference.Auto)
@@ -325,6 +344,21 @@ internal sealed class ConfigManager
             }
             if (ConfigFile.TryGetAssignedPath(arg, out _))
                 continue;
+            if (arg.StartsWith("--sandbox=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox");
+                continue;
+            }
+            if (arg.StartsWith("--sandbox-image=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox-image");
+                continue;
+            }
+            if (arg.StartsWith("--sandbox-memory=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox-memory");
+                continue;
+            }
             if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
             {
                 keys.Add("session-retention-days");
@@ -369,6 +403,15 @@ internal sealed class ConfigManager
             case "--bash-timeout":
                 key = "bash-timeout";
                 return true;
+            case "--sandbox":
+                key = "sandbox";
+                return true;
+            case "--sandbox-image":
+                key = "sandbox-image";
+                return true;
+            case "--sandbox-memory":
+                key = "sandbox-memory";
+                return true;
             case "--confirm-tools":
                 key = "confirm-tools";
                 return true;
@@ -400,6 +443,7 @@ internal sealed class ConfigManager
         {
             "--verbose" or "--no-verbose" or "--compact" => "verbose",
             "--bash" or "--no-bash" => "bash",
+            "--no-devcontainer" or "--devcontainer" => "no-devcontainer",
             "--read-only" or "--no-writes" or "--writes" => "read-only",
             "--no-env-context" or "--env-context" => "no-env-context",
             "--no-web-tools" or "--web-tools" => "no-web-tools",

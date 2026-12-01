@@ -111,6 +111,7 @@ internal static class Program
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
             ArtifactTools = artifactTools,
         };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
         CodingAgent agent;
         AgentSession session;
@@ -150,6 +151,7 @@ internal static class Program
             {
                 SaveLatestToDisk(ui, sessions);
                 ui.RestoreCursor();
+                factory.DisposeSandboxSyncBestEffort();
                 sessions.Dispose();
                 Environment.Exit(0);
             }

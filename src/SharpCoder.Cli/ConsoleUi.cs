@@ -220,7 +220,8 @@ public sealed class ConsoleUi
         string? configPath = null,
         bool configFileLoaded = false,
         ManagedSessionInfo? managedSession = null,
-        bool bashHomeGuard = true)
+        bool bashHomeGuard = true,
+        ContainerSandboxInfo? sandbox = null)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -236,8 +237,13 @@ public sealed class ConsoleUi
         table.AddRow("Max steps", maxSteps.ToString());
         table.AddRow("Context window", $"{contextValue} [dim](compacts at ~{compactAt:n0})[/]");
         table.AddRow("Bash tool", enableBash
-            ? $"[{Warn}]enabled[/] [dim](the agent can run arbitrary shell commands)[/]"
+            ? sandbox is not null
+                ? $"[green]enabled (sandboxed)[/] [dim](commands run inside {Markup.Escape(sandbox.RuntimeName)} container)[/]"
+                : $"[{Warn}]enabled[/] [dim](the agent can run arbitrary shell commands)[/]"
             : "[dim]disabled[/]");
+        table.AddRow("Sandbox", sandbox is not null
+            ? $"[green]{Markup.Escape(sandbox.RuntimeName)}[/] [dim]({Markup.Escape(sandbox.Image)} → {Markup.Escape(sandbox.WorkspaceFolder)}{(sandbox.ReadOnlyWorkspace ? ", ro" : string.Empty)}, mem {Markup.Escape(sandbox.MemoryLimit)})[/]"
+            : "[dim]off (host execution)[/]");
         var effectiveTimeout = bashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs;
         table.AddRow("Bash timeout",
             $"[dim]{Markup.Escape(ToolDisplayFormatters.Timeout(effectiveTimeout))}" +

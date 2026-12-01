@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.IO;
 using SharpCoder.SubAgents;
+using SharpCoder.Tools;
 
 namespace SharpCoder;
 
@@ -124,7 +125,24 @@ public sealed class AgentOptions
     /// </summary>
     public bool BashHomeGuard { get; set; } = true;
 
-    /// <summary>Registers tools for reading files and searching paths and contents. File paths are checked for lexical containment within <see cref="WorkDirectory"/>, but symlinks and reparse points are not resolved, so a workspace link can allow a read or search to reach a file outside the workspace. Defaults to <see langword="true"/>.</summary>
+    /// <summary>
+    /// Optional external command executor for <c>execute_bash_command</c> (for example a Docker or
+    /// Podman container sandbox). When set, <see cref="BashTools"/> delegates command execution to
+    /// this instance instead of spawning a local host shell, while preserving pre-flight guards,
+    /// timeout validation, output capping, and structured metrics. Sub-agents automatically inherit
+    /// this executor.
+    /// </summary>
+    public ICommandExecutor? BashCommandExecutor { get; set; }
+
+    /// <summary>
+    /// Optional POSIX working directory path inside a sandbox (for example <c>/workspace</c>) that
+    /// corresponds to <see cref="WorkDirectory"/> on the host. When set, <see cref="FileTools"/>
+    /// transparently maps paths under this virtual root into <see cref="WorkDirectory"/> while still
+    /// enforcing strict containment. Sub-agents automatically inherit this value.
+    /// </summary>
+    public string? VirtualWorkDirectory { get; set; }
+
+    /// <summary>Registers tools for reading files and searching paths and contents. File paths are checked for containment within <see cref="WorkDirectory"/>, including rejecting symlinks and reparse points whose targets escape the workspace. Defaults to <see langword="true"/>.</summary>
     public bool EnableFileOps { get; set; } = true;
     /// <summary>Registers <c>write_file</c> and <c>edit_file</c> in addition to the read/search tools when <see cref="EnableFileOps"/> is enabled. Defaults to <see langword="true"/>.</summary>
     public bool EnableFileWrites { get; set; } = true;

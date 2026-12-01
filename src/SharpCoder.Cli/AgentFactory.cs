@@ -28,6 +28,8 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _webBackend;
     private string? _baseCustomInstructions;
     private string? _resolvedShell;
+    private ContainerSandbox? _sandbox;
+    private readonly IContainerProcessRunner? _containerProcessRunner;
 
     /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
@@ -60,6 +62,9 @@ public sealed class AgentFactory : IAsyncDisposable
     {
     }
 
+    /// <summary>Best-effort synchronous cleanup hook for <c>AppDomain.ProcessExit</c>.</summary>
+    internal void DisposeSandboxSyncBestEffort() => _sandbox?.DisposeSyncBestEffort();
+
     /// <summary>Test seam: allows injecting a deterministic digest builder and chat client factory.</summary>
     internal AgentFactory(
         CliOptions options,
@@ -69,7 +74,8 @@ public sealed class AgentFactory : IAsyncDisposable
         IToolConfirmationPrompter? confirmationPrompter = null,
         Func<string?>? webCredentialAccessor = null,
         HttpMessageHandler? webHandler = null,
-        string? webBaseUrl = null)
+        string? webBaseUrl = null,
+        IContainerProcessRunner? containerProcessRunner = null)
     {
         _options = options;
         _ui = ui;
@@ -84,6 +90,7 @@ public sealed class AgentFactory : IAsyncDisposable
             ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
         _webHandler = webHandler;
         _webBaseUrl = webBaseUrl;
+        _containerProcessRunner = containerProcessRunner;
     }
 
     /// <summary>Creates the chat client and agent with a fresh, in-memory session.</summary>
@@ -97,6 +104,24 @@ public sealed class AgentFactory : IAsyncDisposable
     {
         session ??= AgentSession.Create();
 
+        // Start container sandbox before provider construction so missing/unhealthy Docker/Podman
+        // fails fast before any network or model calls are attempted.
+        if (_options.Sandbox != SandboxMode.Off)
+        {
+            if (!_options.EnableBash)
+            {
+                _ui.Warning($"--sandbox {_options.Sandbox.ToString().ToLowerInvariant()} was specified, but --bash is disabled; no container was started.");
+            }
+            else
+            {
+                _sandbox = await ContainerSandbox.StartAsync(
+                    _options,
+                    onStatus: _ui.Info,
+                    onWarning: _ui.Warning,
+                    runner: _containerProcessRunner).ConfigureAwait(false);
+            }
+        }
+
         _client = _clientFactory(_options.Model);
 
         // The digest is appended under CodingAgent's "Custom Instructions" heading. It is built
@@ -105,7 +130,11 @@ public sealed class AgentFactory : IAsyncDisposable
         // on every turn, so the enriched value is what the model sees.
         _baseCustomInstructions = _options.NoEnvContext
             ? null
-            : _environmentDigest.Build(_options, EnvironmentDigest.ShellPlaceholder);
+            : _environmentDigest.Build(
+                _options,
+                EnvironmentDigest.ShellPlaceholder,
+                _sandbox?.Info,
+                containerProbe: _sandbox is null ? null : (cmd, ct) => _sandbox.RunProbeSync(cmd, 5_000, ct));
         var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
@@ -119,10 +148,12 @@ public sealed class AgentFactory : IAsyncDisposable
         var agentOptions = new AgentOptions
         {
             WorkDirectory = _options.WorkDirectory,
+            VirtualWorkDirectory = _sandbox?.WorkspaceFolder,
             MaxSteps = _options.MaxSteps,
             EnableBash = _options.EnableBash,
             EnableFileWrites = !_options.ReadOnly,
             BashShell = _options.Shell,
+            BashCommandExecutor = _sandbox,
             // The CLI has no opt-out flag: $HOME assignment and destructive home paths are always
             // refused, even with --confirm-tools never / -y or an "always" confirmation answer.
             BashHomeGuard = true,
@@ -257,12 +288,15 @@ public sealed class AgentFactory : IAsyncDisposable
             envFileAppliedVariables: _options.EnvFileAppliedVariables,
             envFileSkippedVariables: _options.EnvFileSkippedVariables,
             configPath: _options.ConfigPath,
-            configFileLoaded: _options.ConfigFileLoaded);
+            configFileLoaded: _options.ConfigFileLoaded,
+            sandbox: _sandbox?.Info);
 
     public async ValueTask DisposeAsync()
     {
         if (_agent is not null)
             await _agent.DisposeAsync().ConfigureAwait(false);
+        if (_sandbox is not null)
+            await _sandbox.DisposeAsync().ConfigureAwait(false);
         if (_client is IDisposable disposable)
             disposable.Dispose();
         _webTools?.Dispose();

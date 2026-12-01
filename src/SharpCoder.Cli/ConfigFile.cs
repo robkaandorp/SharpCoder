@@ -61,6 +61,22 @@ internal sealed class ConfigFile
     [YamlMember(Alias = "session-max-checkpoints", Order = 13)]
     public int? SessionMaxCheckpoints { get; set; }
 
+    /// <summary>Container sandbox mode (off | container | docker | podman).</summary>
+    [YamlMember(Alias = "sandbox", Order = 14)]
+    public string? Sandbox { get; set; }
+
+    /// <summary>Default container image when sandbox mode is enabled and no workspace devcontainer.json is used.</summary>
+    [YamlMember(Alias = "sandbox-image", Order = 15)]
+    public string? SandboxImage { get; set; }
+
+    /// <summary>Container memory ceiling (e.g. 4g, 2g, 512m).</summary>
+    [YamlMember(Alias = "sandbox-memory", Order = 16)]
+    public string? SandboxMemory { get; set; }
+
+    /// <summary>When true, ignore workspace devcontainer.json in sandbox mode.</summary>
+    [YamlMember(Alias = "no-devcontainer", Order = 17)]
+    public bool? NoDevContainer { get; set; }
+
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
 
@@ -262,6 +278,9 @@ internal sealed class ConfigFile
         if (NoWebTools == true) args.Add("--no-web-tools");
         if (!string.IsNullOrWhiteSpace(ConfirmTools)) Add("--confirm-tools", ConfirmTools);
         if (ShowCursor == true) args.Add("--show-cursor");
+        if (!string.IsNullOrWhiteSpace(Sandbox)) Add("--sandbox", Sandbox);
+        if (!string.IsNullOrWhiteSpace(SandboxMemory)) Add("--sandbox-memory", SandboxMemory);
+        if (NoDevContainer == true) args.Add("--no-devcontainer");
         return args;
     }
 
@@ -290,6 +309,10 @@ internal sealed class ConfigFile
         if (ShowCursor is not null) keys.Add("show-cursor");
         if (SessionRetentionDays is not null) keys.Add("session-retention-days");
         if (SessionMaxCheckpoints is not null) keys.Add("session-max-checkpoints");
+        if (!string.IsNullOrWhiteSpace(Sandbox)) keys.Add("sandbox");
+        if (!string.IsNullOrWhiteSpace(SandboxImage)) keys.Add("sandbox-image");
+        if (!string.IsNullOrWhiteSpace(SandboxMemory)) keys.Add("sandbox-memory");
+        if (NoDevContainer is not null) keys.Add("no-devcontainer");
         return keys;
     }
 
@@ -299,6 +322,8 @@ internal sealed class ConfigFile
             throw new ArgumentException("Invalid --config file: session-retention-days must be 0 or greater.");
         if (SessionMaxCheckpoints is < 0)
             throw new ArgumentException("Invalid --config file: session-max-checkpoints must be 0 or greater.");
+        if (!string.IsNullOrWhiteSpace(SandboxImage))
+            DevContainerConfig.ValidateImageReference(SandboxImage, "config.yaml sandbox-image");
 
         // Retention keys are intentionally excluded from ToCliArgs(): CliOptions.Parse reads them
         // directly from this ConfigLoadResult so environment variables can still override the file.

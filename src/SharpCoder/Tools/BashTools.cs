@@ -47,6 +47,7 @@ public sealed class BashTools
     private readonly Func<string, string>? _shellArgsFormat;
     private readonly ShellPreference _shellPreference;
     private readonly bool _protectHomeDirectory;
+    private readonly ICommandExecutor? _commandExecutor;
 
     /// <summary>
     /// Preamble prepended to every PowerShell invocation. Sets UTF-8 on the console so redirected
@@ -119,17 +120,19 @@ public sealed class BashTools
     }
 
     /// <summary>
-    /// Resolved once in the constructor. The tool can never be in an unresolved state: either the
-    /// requested shell was located, or the constructor threw.
+    /// Resolved once in the constructor when running locally, or <see langword="null"/> when an
+    /// external <see cref="ICommandExecutor"/> is configured.
     /// </summary>
-    private readonly ResolvedShell _resolvedShell;
+    private readonly ResolvedShell? _resolvedShell;
 
     /// <summary>
     /// Description of the shell this instance will actually launch (e.g. <c>pwsh (auto)</c>,
-    /// <c>cmd.exe</c>, <c>/bin/bash</c>, or <c>C:\tools\bash.exe (override)</c>). Used by
-    /// diagnostics; never reports the unresolved preference when the preference was "auto".
+    /// <c>cmd.exe</c>, <c>/bin/bash</c>, <c>C:\tools\bash.exe (override)</c>, or the configured
+    /// <see cref="ICommandExecutor.ShellDescription"/>). Used by diagnostics; never reports the
+    /// unresolved preference when the preference was "auto".
     /// </summary>
-    internal string ResolvedShellDescription => _resolvedShell.Description;
+    internal string ResolvedShellDescription =>
+        _commandExecutor?.ShellDescription ?? _resolvedShell!.Description;
 
     /// <summary>
     /// Resolves the shell once, at construction. Throws <see cref="InvalidOperationException"/>
@@ -204,38 +207,39 @@ public sealed class BashTools
     /// <summary>Builds the command-specific launch from the shell resolved at construction.</summary>
     private ShellLaunch BuildLaunch(string command)
     {
-        switch (_resolvedShell.Kind)
+        var resolvedShell = _resolvedShell!;
+        switch (resolvedShell.Kind)
         {
             case ResolvedShell.LaunchKind.Override:
                 var shell = _shellPathOverride!;
                 if (_shellArgsFormat is not null)
                     // The formatter returns the argument string for the override shell. It is split
                     // on whitespace honoring single/double quotes; there is no escape processing.
-                    return new ShellLaunch(shell, SplitArguments(_shellArgsFormat(command)), null, _resolvedShell.Description);
-                return new ShellLaunch(shell, new[] { "-c", command }, null, _resolvedShell.Description);
+                    return new ShellLaunch(shell, SplitArguments(_shellArgsFormat(command)), null, resolvedShell.Description);
+                return new ShellLaunch(shell, new[] { "-c", command }, null, resolvedShell.Description);
 
             case ResolvedShell.LaunchKind.PowerShell:
             {
                 // Encode as UTF-16LE base64: no quoting rules to get wrong, no code page involved.
                 var script = PowerShellPreamble + command;
                 var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-                return new ShellLaunch(_resolvedShell.FileName,
+                return new ShellLaunch(resolvedShell.FileName,
                     new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded },
                     null,
-                    _resolvedShell.Description);
+                    resolvedShell.Description);
             }
 
             case ResolvedShell.LaunchKind.Cmd:
                 // cmd.exe does not understand .NET's argument quoting (it sees backslashes
                 // literally), so the command is passed as a verbatim tail after /d /s /c.
-                return new ShellLaunch("cmd.exe", null, "/d /s /c " + command, _resolvedShell.Description);
+                return new ShellLaunch("cmd.exe", null, "/d /s /c " + command, resolvedShell.Description);
 
             case ResolvedShell.LaunchKind.PosixShell:
             default:
-                return new ShellLaunch(_resolvedShell.FileName,
+                return new ShellLaunch(resolvedShell.FileName,
                     new[] { "-c", command },
                     null,
-                    _resolvedShell.Description);
+                    resolvedShell.Description);
         }
     }
 
@@ -314,6 +318,28 @@ public sealed class BashTools
         Func<string, string>? shellArgsFormat,
         ShellPreference shell = ShellPreference.Auto,
         bool protectHomeDirectory = true)
+        : this(workingDirectory, timeoutMs, logger, shellPathOverride, shellArgsFormat, shell, protectHomeDirectory, commandExecutor: null)
+    {
+    }
+
+    /// <summary>Creates shell tools backed by an optional external <see cref="ICommandExecutor"/>.</summary>
+    /// <param name="workingDirectory">Working directory for local command processes (ignored by custom executors that manage their own working directory).</param>
+    /// <param name="timeoutMs">Default whole-capture timeout in milliseconds. Values less than or equal to zero use 120000.</param>
+    /// <param name="logger">Optional logger for command and cleanup diagnostics.</param>
+    /// <param name="shellPathOverride">Optional shell executable path; ignored when <paramref name="commandExecutor"/> is set.</param>
+    /// <param name="shellArgsFormat">Optional formatter for <paramref name="shellPathOverride"/>; ignored when <paramref name="commandExecutor"/> is set.</param>
+    /// <param name="shell">Which local shell to launch; ignored when <paramref name="commandExecutor"/> or <paramref name="shellPathOverride"/> is set.</param>
+    /// <param name="protectHomeDirectory">When <see langword="true"/> (the default), <see cref="ShellCommandGuard"/> inspects commands before execution.</param>
+    /// <param name="commandExecutor">Optional external command executor (for example a container sandbox).</param>
+    public BashTools(
+        string workingDirectory,
+        int timeoutMs,
+        ILogger? logger,
+        string? shellPathOverride,
+        Func<string, string>? shellArgsFormat,
+        ShellPreference shell,
+        bool protectHomeDirectory,
+        ICommandExecutor? commandExecutor)
     {
         _workingDirectory = workingDirectory;
         _timeoutMs = timeoutMs > 0 ? timeoutMs : 120000;
@@ -322,7 +348,8 @@ public sealed class BashTools
         _shellArgsFormat = shellArgsFormat;
         _shellPreference = shell;
         _protectHomeDirectory = protectHomeDirectory;
-        _resolvedShell = ResolveShell();
+        _commandExecutor = commandExecutor;
+        _resolvedShell = commandExecutor is null ? ResolveShell() : null;
     }
 
     /// <summary>Whether the home-directory pre-flight guard is active on this instance (test seam).</summary>
@@ -446,6 +473,16 @@ public sealed class BashTools
                 Refused = true,
             });
             return BuildHomeGuardRefusal(violation);
+        }
+
+        if (_commandExecutor is not null)
+        {
+            return await ExecuteViaExternalExecutorAsync(
+                _commandExecutor,
+                command,
+                effectiveTimeoutMs,
+                timeoutIsDefault: !timeout_ms.HasValue,
+                ct).ConfigureAwait(false);
         }
 
         Process? process = null;
@@ -646,6 +683,108 @@ public sealed class BashTools
                 try { process.Dispose(); } catch (Exception) { }
             }
         }
+    }
+
+    private async Task<string> ExecuteViaExternalExecutorAsync(
+        ICommandExecutor executor,
+        string command,
+        int effectiveTimeoutMs,
+        bool timeoutIsDefault,
+        CancellationToken ct)
+    {
+        try
+        {
+            var executionResult = await executor.ExecuteAsync(
+                new CommandExecutionRequest
+                {
+                    Command = command,
+                    TimeoutMs = effectiveTimeoutMs,
+                },
+                ct).ConfigureAwait(false);
+
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ct);
+
+            ToolCallMetrics.Publish(new ToolCallFacts
+            {
+                TimeoutMs = effectiveTimeoutMs,
+                TimeoutIsDefault = timeoutIsDefault,
+                ExitCode = executionResult.TimedOut ? null : executionResult.ExitCode,
+                TimedOut = executionResult.TimedOut,
+            });
+
+            return BuildExternalExecutionTranscript(executionResult, effectiveTimeoutMs);
+        }
+        catch (OperationCanceledException)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ct);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException(ct);
+
+            _logger.LogWarning("Error executing command via {Shell}: {Message}", executor.ShellDescription, ex.Message);
+            ToolCallMetrics.Publish(new ToolCallFacts
+            {
+                TimeoutMs = effectiveTimeoutMs,
+                TimeoutIsDefault = timeoutIsDefault,
+            });
+            return $"Error executing command: {ex.Message}\n";
+        }
+    }
+
+    private static string BuildExternalExecutionTranscript(CommandExecutionResult result, int effectiveTimeoutMs)
+    {
+        var output = CapStreamOutput(result.StandardOutput ?? string.Empty);
+        var error = CapStreamOutput(result.StandardError ?? string.Empty);
+
+        var sb = new StringBuilder();
+        if (result.TimedOut)
+        {
+            sb.AppendLine($"Command timed out after {effectiveTimeoutMs}ms.");
+            if (!string.IsNullOrEmpty(output))
+            {
+                sb.AppendLine("--- STDOUT ---");
+                sb.AppendLine(output);
+            }
+            if (!string.IsNullOrEmpty(error))
+            {
+                sb.AppendLine("--- STDERR ---");
+                sb.AppendLine(error);
+            }
+            if (!string.IsNullOrWhiteSpace(result.DiagnosticNote))
+            {
+                sb.AppendLine("--- CLEANUP DIAGNOSTICS ---");
+                sb.AppendLine(result.DiagnosticNote);
+            }
+            return sb.ToString();
+        }
+
+        if (!string.IsNullOrEmpty(output))
+        {
+            sb.AppendLine("--- STDOUT ---");
+            sb.AppendLine(output);
+        }
+        if (!string.IsNullOrEmpty(error))
+        {
+            sb.AppendLine("--- STDERR ---");
+            sb.AppendLine(error);
+        }
+
+        sb.AppendLine(result.ExitCode is null
+            ? "--- EXIT CODE: not observed ---"
+            : $"--- EXIT CODE: {result.ExitCode.Value} ---");
+
+        if (!string.IsNullOrWhiteSpace(result.DiagnosticNote))
+        {
+            sb.AppendLine("--- CLEANUP DIAGNOSTICS ---");
+            sb.AppendLine(result.DiagnosticNote);
+        }
+
+        return sb.ToString();
     }
 
     // ------------------------------------------------------------------

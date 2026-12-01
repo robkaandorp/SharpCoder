@@ -64,7 +64,20 @@ internal sealed class EnvironmentDigest
     /// </param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>A multi-line markdown block. Never null or empty.</returns>
-    public string Build(CliOptions options, string shellDescription, CancellationToken ct = default)
+    public string Build(CliOptions options, string shellDescription, CancellationToken ct = default) =>
+        Build(options, shellDescription, sandbox: null, ct);
+
+    /// <summary>
+    /// Builds the environment block for a CLI run, routing toolchain and git probes into
+    /// <paramref name="sandbox"/> when a container sandbox is active so the model sees the container's
+    /// OS, POSIX shell, workspace path, and installed SDKs rather than the host's.
+    /// </summary>
+    internal string Build(
+        CliOptions options,
+        string shellDescription,
+        ContainerSandboxInfo? sandbox,
+        CancellationToken ct = default,
+        Func<string, CancellationToken, string?>? containerProbe = null)
     {
         var workDirectory = options.WorkDirectory;
         var sb = new StringBuilder();
@@ -73,23 +86,40 @@ internal sealed class EnvironmentDigest
         sb.AppendLine("Snapshot taken at startup. Re-check with a tool if state may have changed.");
         sb.AppendLine();
 
-        // Runtime / OS — no external process needed. A live clock is deliberately excluded: this
-        // block is part of the system prompt, so even a second-level timestamp would invalidate
-        // the provider's prefix cache after every restart of a saved session.
-        sb.AppendLine($"OS: {DescribeOs()}");
-        sb.AppendLine($".NET runtime: {Environment.Version}");
-        sb.AppendLine($"Work directory: {workDirectory}");
+        string? ProbeCommand(string fileName, string arguments)
+        {
+            if (sandbox is not null && containerProbe is not null)
+                return containerProbe($"{fileName} {arguments}", ct);
+            return _probe(fileName, arguments, workDirectory, ct);
+        }
+
+        if (sandbox is not null)
+        {
+            sb.AppendLine($"Sandbox: {sandbox.RuntimeName} ({sandbox.Image}; workspace mounted at {sandbox.WorkspaceFolder}{(sandbox.ReadOnlyWorkspace ? ", read-only" : string.Empty)})");
+            var containerOs = containerProbe?.Invoke("uname -srm", ct)?.Trim();
+            sb.AppendLine($"OS: {(string.IsNullOrWhiteSpace(containerOs) ? "Linux container" : containerOs)} (container; host is {DescribeOs()})");
+            sb.AppendLine($"Work directory: {sandbox.WorkspaceFolder} (container mount; use POSIX paths for bash, relative or {sandbox.WorkspaceFolder}/... paths for file tools)");
+        }
+        else
+        {
+            // Runtime / OS — no external process needed. A live clock is deliberately excluded: this
+            // block is part of the system prompt, so even a second-level timestamp would invalidate
+            // the provider's prefix cache after every restart of a saved session.
+            sb.AppendLine($"OS: {DescribeOs()}");
+            sb.AppendLine($".NET runtime: {Environment.Version}");
+            sb.AppendLine($"Work directory: {workDirectory}");
+        }
 
         // Toolchain — one short probe.
-        sb.AppendLine($"dotnet SDK: {ValueOrUnavailable(_probe("dotnet", "--version", workDirectory, ct))}");
+        sb.AppendLine($"dotnet SDK: {ValueOrUnavailable(ProbeCommand("dotnet", "--version"))}");
 
         // Git state — three short probes; all degrade gracefully outside a repository.
-        var branch = _probe("git", "rev-parse --abbrev-ref HEAD", workDirectory, ct);
+        var branch = ProbeCommand("git", "rev-parse --abbrev-ref HEAD");
         sb.AppendLine($"Git branch: {ValueOrUnavailable(branch)}");
         if (!string.IsNullOrWhiteSpace(branch))
         {
-            AppendGitStatus(sb, _probe("git", "status --short", workDirectory, ct));
-            sb.AppendLine($"Last commit: {ValueOrUnavailable(_probe("git", "log -1 --oneline", workDirectory, ct))}");
+            AppendGitStatus(sb, ProbeCommand("git", "status --short"));
+            sb.AppendLine($"Last commit: {ValueOrUnavailable(ProbeCommand("git", "log -1 --oneline"))}");
         }
 
         // Workspace shape — bounded, no recursion.
@@ -100,10 +130,12 @@ internal sealed class EnvironmentDigest
         sb.AppendLine();
         sb.AppendLine("Configured capabilities:");
         sb.AppendLine($"  Bash tool: {(options.EnableBash ? $"enabled (shell: {shellDescription})" : "disabled")}");
+        if (sandbox is not null)
+            sb.AppendLine($"  Container sandbox: {sandbox.RuntimeName} (isolated Linux container; host home and secrets are not mounted)");
         // The CLI never turns AgentOptions.BashHomeGuard off, so this is unconditional when bash is on.
         if (options.EnableBash)
             sb.AppendLine("  Home guard: on ($HOME assignment and destructive home paths are refused before the shell starts)");
-        sb.AppendLine($"  File tools: read_file, glob, grep{(options.ReadOnly ? string.Empty : ", write_file, edit_file")} ({(options.ReadOnly ? "read-only" : "writes enabled")})");
+        sb.AppendLine($"  File tools: read_file, glob, grep{(options.ReadOnly ? string.Empty : ", write_file, edit_file")} ({(options.ReadOnly ? "read-only" : "writes enabled")}{(sandbox is not null ? $"; {sandbox.WorkspaceFolder} paths mapped automatically" : string.Empty)})");
         sb.AppendLine("  Skills: enabled (list_skills, load_skill)");
         sb.AppendLine($"  Web tools: {WebToolsDescription(options)}");
         sb.AppendLine($"  Max steps: {options.MaxSteps}");

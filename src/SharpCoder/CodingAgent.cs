@@ -222,7 +222,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 shellPathOverride: options.BashShellPath,
                 shellArgsFormat: options.BashShellArgsFormat,
                 shell: options.BashShell,
-                protectHomeDirectory: options.BashHomeGuard);
+                protectHomeDirectory: options.BashHomeGuard,
+                commandExecutor: options.BashCommandExecutor);
             _resolvedBashShell = _bashTools.ResolvedShellDescription;
         }
     }
@@ -1006,7 +1007,7 @@ public sealed class CodingAgent : IAsyncDisposable
 
         if (_options.EnableFileOps)
         {
-            var fileTools = new FileTools(_options.WorkDirectory, _logger);
+            var fileTools = new FileTools(_options.WorkDirectory, _options.VirtualWorkDirectory, _logger);
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.read_file)));
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.glob)));
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.grep)));
