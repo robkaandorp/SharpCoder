@@ -26,7 +26,11 @@ internal static class SessionFileWriter
         try
         {
             await session.SaveAsync(tempPath, ct).ConfigureAwait(false);
+            // Managed transcripts can contain secrets/tool output; restrict the temp and final
+            // file to the current user on Unix before exposing the new state through the move.
+            SessionPermissions.SetUserOnlyFile(tempPath);
             File.Move(tempPath, fullPath, overwrite: true);
+            SessionPermissions.SetUserOnlyFile(fullPath);
         }
         finally
         {

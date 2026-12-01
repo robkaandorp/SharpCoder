@@ -10,6 +10,7 @@ public class StartupErrorHintsTests
     [InlineData("ShellPreference.Auto could not find a usable shell: no 'bash' on PATH", "--shell auto")]
     [InlineData("Unknown LLM provider: 'nope'", "LLM_PROVIDER")]
     [InlineData("WorkDirectory does not exist: /no/such/dir", "--workdir")]
+    [InlineData("Invalid --config file '/x/config.yaml': Unknown --markdown mode", "--config")]
     public void For_KnownFailure_ReturnsActionableHint(string message, string expectedFragment)
     {
         var hint = StartupErrorHints.For(message);
@@ -34,5 +35,25 @@ public class StartupErrorHintsTests
     {
         Assert.Contains("--shell auto", StartupErrorHints.For("PWSh was not found")!);
         Assert.Contains("OLLAMA_API_KEY", StartupErrorHints.For("ollama_api_key is missing")!);
+    }
+
+    [Theory]
+    [InlineData("OLLAMA_API_KEY is required for ollama-cloud provider")]
+    [InlineData("GH_TOKEN or GITHUB_TOKEN is required for github provider")]
+    [InlineData("Unknown LLM provider: 'nope'")]
+    public void For_MissingConfiguration_MentionsEnvFile(string message)
+    {
+        Assert.Contains("--env", StartupErrorHints.For(message)!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void For_ConfigFailure_MentionsYamlHelpAndSaveCommand()
+    {
+        var hint = StartupErrorHints.For("Could not read --config file '/x/config.yaml': duplicate key")!;
+
+        Assert.Contains("--config", hint, StringComparison.Ordinal);
+        Assert.Contains("YAML", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("--help", hint, StringComparison.Ordinal);
+        Assert.Contains("/config save", hint, StringComparison.Ordinal);
     }
 }

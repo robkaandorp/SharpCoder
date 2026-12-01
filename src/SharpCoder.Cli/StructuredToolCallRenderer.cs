@@ -19,24 +19,27 @@ internal sealed class StructuredToolCallRenderer
     private readonly ToolDisplayMode _mode;
     private readonly bool _raw;
     private readonly int _width;
+    private readonly int _defaultBashTimeoutMs;
 
     /// <summary>Number of completed tool calls rendered this turn.</summary>
     public int CompletedCount { get; private set; }
 
     public StructuredToolCallRenderer(IAnsiConsole console, ToolDisplayMode mode, bool raw,
-        TurnStatusIndicator? status = null)
+        TurnStatusIndicator? status = null, int? defaultBashTimeoutMs = null)
     {
         _console = console;
         _status = status;
         _mode = mode;
         _raw = raw;
         _width = Math.Max(40, console.Profile.Width);
+        _defaultBashTimeoutMs = defaultBashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs;
     }
 
     /// <summary>
-    /// Shows the current tool call immediately in every display mode. Compact/raw output uses a
-    /// transient one-line status so stdout's permanent content stays unchanged; verbose output
-    /// keeps its in-flight panel shell.
+    /// Shows the current tool call immediately in every display mode. Compact Bash calls use a
+    /// transient two-line preview of their final result; other compact calls use a styled
+    /// one-line preview shaped like their finished result. Verbose output keeps its in-flight
+    /// panel shell.
     /// </summary>
     public void Started(ToolCallUpdate detail)
     {
@@ -50,7 +53,7 @@ internal sealed class StructuredToolCallRenderer
 
         if (_mode == ToolDisplayMode.Verbose)
         {
-            _console.MarkupLine($"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
             return;
         }
 
@@ -60,10 +63,28 @@ internal sealed class StructuredToolCallRenderer
             "glob" or "grep" => ToolDisplayFormatters.Argument(detail.Arguments, "pattern"),
             "load_skill" => ToolDisplayFormatters.Argument(detail.Arguments, "name"),
             "execute_bash_command" => ToolDisplayFormatters.Argument(detail.Arguments, "command"),
+            "web_search" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
+            "web_fetch" => ToolDisplayFormatters.Argument(detail.Arguments, "url"),
             _ => null,
         };
+        // Keep the status label as plain text: TurnStatusIndicator writes transient frames raw
+        // (and ConsoleUi escapes recorded notices), so Spectre markup here would be shown verbatim.
+        // Compact finished lines escape dynamic subjects separately through CompactSubject.
         var label = string.IsNullOrWhiteSpace(subject) ? detail.Name : $"{detail.Name}: {subject}";
-        _status?.BeginToolCall(label);
+        if (detail.Name == "execute_bash_command")
+        {
+            var command = ToolDisplayFormatters.Argument(detail.Arguments, "command") ?? string.Empty;
+            var explicitTimeout = ParseTimeoutMs(ToolDisplayFormatters.Argument(detail.Arguments, "timeout_ms"));
+            var bash = new BashToolStart(
+                command,
+                explicitTimeout ?? _defaultBashTimeoutMs,
+                explicitTimeout is null);
+            _status?.BeginToolCall(label, bash);
+        }
+        else
+        {
+            _status?.BeginToolCall(label, CompactStart(detail));
+        }
     }
 
     public void Finished(ToolCallUpdate detail)
@@ -87,14 +108,16 @@ internal sealed class StructuredToolCallRenderer
     {
         if (_raw || _mode == ToolDisplayMode.Compact)
             return;
-        _console.MarkupLine($"[dim]  … round {progress.Round + 1}, {progress.ToolCallsSoFar}/{progress.MaxSteps} steps[/]");
+        SpectreWidgets.WriteMarkupLine(_console, $"[dim]  … round {progress.Round + 1}, {progress.ToolCallsSoFar}/{progress.MaxSteps} steps[/]");
     }
 
     // ---------------------------------------------------------------- compact
 
     private void RenderCompact(ToolCallUpdate detail)
     {
-        var status = detail.IsError ? "[red]✗[/]" : "[green]✓[/]";
+        // A hard guard refusal is not an exception, but it is not a successful call either: show
+        // the failure glyph so a human never reads a refused destructive command as "done".
+        var status = detail.IsError || WasRefused(detail) ? "[red]✗[/]" : "[green]✓[/]";
         var label = Label(detail.Name);
         var facts = detail.Facts;
         var args = detail.Arguments;
@@ -119,6 +142,8 @@ internal sealed class StructuredToolCallRenderer
             "list_skills" => SkillsParts(facts),
             "glob" => GlobParts(args, facts),
             "grep" => GrepParts(args, facts),
+            "web_search" => WebSearchParts(args),
+            "web_fetch" => WebFetchParts(args),
             _ => GenericParts(detail),
         };
 
@@ -159,7 +184,7 @@ internal sealed class StructuredToolCallRenderer
             ? rightMarkup
             : Markup.Escape(rightText);
         var prefix = $"  🔧 {status} [cyan]{label}[/]  ";
-        _console.MarkupLine(prefix + clipped.Markup + new string(' ', gap) + renderedRight);
+        SpectreWidgets.WriteMarkupLine(_console, prefix + clipped.Markup + new string(' ', gap) + renderedRight);
     }
 
     /// <summary>
@@ -189,27 +214,21 @@ internal sealed class StructuredToolCallRenderer
     private void RenderBash(string status, string label,
         ToolCallFacts? facts, IReadOnlyDictionary<string, object?> args, string elapsed)
     {
-        var timeout = facts?.TimeoutMs is { } ms
-            ? ToolDisplayFormatters.Timeout(ms) + (facts.TimeoutIsDefault == true ? " (default)" : string.Empty)
-            : "unknown";
-        var exit = facts?.TimedOut == true
-            ? "[red]timed out[/]"
-            : facts?.ExitCode is { } code
-                ? (code == 0 ? "[green]exit 0[/]" : $"[red]exit {code}[/]")
-                : "[dim]exit ?[/]";
-        var exitPlain = facts?.TimedOut == true
-            ? "timed out"
-            : facts?.ExitCode is { } exitCode ? $"exit {exitCode}" : "exit ?";
-        var command = ToolDisplayFormatters.Argument(args, "command");
-        var commandWidth = Math.Max(20, _width - 14);
-
-        // Same two columns as the other tools: the effective timeout on the left, the
-        // elapsed time and colour-coded exit status flush right.
-        RenderColumns(status, label, CompactSubject.Plain($"⏱ {timeout} timeout"),
-            $"{elapsed} · {exitPlain}", $"{Markup.Escape(elapsed)} · {exit}");
-        if (!string.IsNullOrWhiteSpace(command))
-            _console.MarkupLine($"     [dim]{ToolDisplayFormatters.Clip(command, commandWidth)}[/]");
+        var lines = BashToolLineFormatter.Completed(status, label, facts, args, elapsed, _width);
+        SpectreWidgets.WriteMarkupLine(_console, lines.SummaryMarkup);
+        if (lines.CommandPlain.Length > 0)
+            SpectreWidgets.WriteMarkupLine(_console, lines.CommandMarkup);
     }
+
+    /// <summary>
+    /// Parses the optional display-only timeout argument. Execution validation remains in
+    /// <c>BashTools</c>; an unusable value simply falls back to the resolved default for the preview.
+    /// </summary>
+    private static long? ParseTimeoutMs(string? value) =>
+        long.TryParse(value, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var ms) && ms > 0
+            ? ms
+            : null;
 
     /// <summary>File read/edit/write share the same subject: an emphasised, compact file path.</summary>
     private (CompactSubject, string) ReadFileParts(IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
@@ -264,6 +283,14 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Bold(subject), $"{count}{files}");
     }
 
+    // CompactSubject escapes and clips both forms, so a query/URL containing Spectre brackets
+    // stays literal in the finished compact line.
+    private static (CompactSubject, string) WebSearchParts(IReadOnlyDictionary<string, object?> args) =>
+        (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"), string.Empty);
+
+    private static (CompactSubject, string) WebFetchParts(IReadOnlyDictionary<string, object?> args) =>
+        (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"), string.Empty);
+
     private static (CompactSubject, string) GenericParts(ToolCallUpdate detail)
     {
         var parts = detail.Arguments.Take(3)
@@ -271,24 +298,50 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Plain(string.Join(", ", parts)), string.Empty);
     }
 
-    private static string Label(string name) => name switch
+    /// <summary>
+    /// Builds the start-time data for a compact non-Bash preview. It reuses the finished
+    /// line's friendly label and styled subject, so the in-flight row looks like the result.
+    /// </summary>
+    private static CompactToolStart CompactStart(ToolCallUpdate detail) =>
+        new(ToolDisplayLabels.Plain(detail.Name), StartSubject(detail));
+
+    private static CompactSubject StartSubject(ToolCallUpdate detail)
     {
-        "read_file" => "Read",
-        "edit_file" => "Edit",
-        "write_file" => "Write",
-        "load_skill" => "Skill",
-        "list_skills" => "Skills",
-        "glob" => "Glob",
-        "grep" => "Grep",
-        "execute_bash_command" => "Bash",
-        _ => Markup.Escape(name),
-    };
+        var args = detail.Arguments;
+        return detail.Name switch
+        {
+            "read_file" or "edit_file" or "write_file" =>
+                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")),
+            "glob" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "pattern") ?? "?"),
+            "grep" => CompactSubject.Bold(GrepStartSubject(args)),
+            "load_skill" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "name") ?? "?"),
+            "list_skills" => CompactSubject.Plain(string.Empty),
+            "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
+            "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
+            _ => CompactSubject.Plain(string.Join(", ", args.Take(3)
+                .Select(a => $"{a.Key}={a.Value?.ToString()}"))),
+        };
+    }
+
+    private static string GrepStartSubject(IReadOnlyDictionary<string, object?> args)
+    {
+        var pattern = ToolDisplayFormatters.Argument(args, "pattern") ?? "?";
+        var include = ToolDisplayFormatters.Argument(args, "include");
+        return string.IsNullOrEmpty(include) ? pattern : $"{pattern}  {include}";
+    }
+
+    private static string Label(string name) => ToolDisplayLabels.Markup(name);
+
+    /// <summary>True when a built-in tool refused the call before producing any side effect.</summary>
+    private static bool WasRefused(ToolCallUpdate detail) => detail.Facts?.Refused == true;
 
     // ---------------------------------------------------------------- verbose
 
     private void RenderPanel(ToolCallUpdate detail)
     {
-        var status = detail.IsError ? "[red]✗ error[/]" : "[green]✓ ok[/]";
+        var status = detail.IsError ? "[red]✗ error[/]"
+            : WasRefused(detail) ? "[yellow]✗ refused[/]"
+            : "[green]✓ ok[/]";
         var elapsed = ToolDisplayFormatters.Duration(detail.Elapsed);
         var grid = new Grid().AddColumn();
 
@@ -322,6 +375,7 @@ internal sealed class StructuredToolCallRenderer
             if (facts.SkillCount is { } sc) metrics.Add($"{sc:n0} skills");
             if (facts.TimeoutMs is { } t) metrics.Add($"timeout {ToolDisplayFormatters.Timeout(t)}{(facts.TimeoutIsDefault == true ? " (default)" : string.Empty)}");
             if (facts.ExitCode is { } ec) metrics.Add($"exit {ec}");
+            if (facts.Refused == true) metrics.Add("refused");
             if (metrics.Count > 0)
                 grid.AddRow(new Markup($"  [dim]{Markup.Escape(string.Join(" · ", metrics))}[/]"));
         }
@@ -338,9 +392,9 @@ internal sealed class StructuredToolCallRenderer
         {
             Header = new PanelHeader($" 🔧 {Label(detail.Name)}  {status}  {Markup.Escape(elapsed)} "),
             Border = BoxBorder.Rounded,
-            BorderStyle = new Style(detail.IsError ? Color.Red : Color.Cyan1),
+            BorderStyle = new Style(detail.IsError || WasRefused(detail) ? Color.Red : Color.Cyan1),
             Expand = true,
         };
-        _console.Write(panel);
+        SpectreWidgets.WriteWidget(_console, panel);
     }
 }

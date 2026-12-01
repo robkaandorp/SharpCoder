@@ -194,7 +194,14 @@ public sealed class CodingAgent : IAsyncDisposable
         _sanitizingClient = new ToolCallNameSanitizingChatClient(client);
         _options = options;
         _logger = options.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
-        _compactor = new ContextCompactor(options.CompactionClient ?? client, _logger);
+        // When no dedicated compaction client is configured, the compactor shares the main client
+        // and ALWAYS uses cache-friendly auto-compaction (replay the session verbatim as the
+        // provider's cached prefix). The flag is captured at construction, so later mutations of
+        // options.CompactionClient cannot change the compaction strategy.
+        _compactor = new ContextCompactor(
+            options.CompactionClient ?? client,
+            _logger,
+            sharesClientWithAgent: options.CompactionClient is null);
 
         // Capture the authorization pair ONCE. Both members are read here (in
         // ToolAuthorizationCapture.Capture) and never again, so enabling, disabling, replacing or
@@ -214,7 +221,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 logger: _logger,
                 shellPathOverride: options.BashShellPath,
                 shellArgsFormat: options.BashShellArgsFormat,
-                shell: options.BashShell);
+                shell: options.BashShell,
+                protectHomeDirectory: options.BashHomeGuard);
             _resolvedBashShell = _bashTools.ResolvedShellDescription;
         }
     }
@@ -354,14 +362,19 @@ public sealed class CodingAgent : IAsyncDisposable
         // execution can never mix with a concurrent execution on the same agent.
         var recorder = new UsageRecorder(_options, session, _logger);
 
+        // Build the request options first: the cache-friendly compaction path reproduces them
+        // (system instructions and tool definitions) so the replayed prefix can be served from the
+        // provider's prompt cache.
+        var chatOptions = BuildChatOptions(recorder, ct);
+
         // Auto-compact before building messages if session is large. The compaction's summary
         // call is recorded into this execution's summary (UsageSource.Compaction).
         if (session != null)
         {
-            await _compactor.CompactIfNeededAsync(session, _options, recorder, ct);
+            await _compactor.CompactIfNeededAsync(
+                session, _options, recorder, chatOptions, BuildSystemPrompt(), ct);
         }
 
-        var chatOptions = BuildChatOptions(recorder, ct);
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
         var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder);
@@ -392,7 +405,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 {
                     overflowRetried = true;
                     _logger.LogWarning(overflow, "Context overflow — compacting and retrying");
-                    if (!await _compactor.ForceCompactAsync(session, _options, recorder, ct))
+                    if (!await _compactor.ForceCompactAsync(
+                            session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
                         throw;
                     messages = BuildMessages(session, userMessage, images);
                     diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
@@ -509,22 +523,28 @@ public sealed class CodingAgent : IAsyncDisposable
         // execution can never mix with a concurrent execution on the same agent.
         var recorder = new UsageRecorder(_options, session, _logger);
 
+        // One ChatOptions instance for the WHOLE execution. The cache-friendly compaction path
+        // reproduces it (system instructions and tool definitions), so it must be the exact object
+        // used by every model request of this execution — including the streaming tool loop.
+        var chatOptions = BuildChatOptions(recorder, ct);
+
         if (session != null)
         {
             // Compaction usage is recorded into this execution's summary (UsageSource.Compaction).
-            await _compactor.CompactIfNeededAsync(session, _options, recorder, ct);
+            await _compactor.CompactIfNeededAsync(
+                session, _options, recorder, chatOptions, BuildSystemPrompt(), ct);
         }
 
         // When ShowToolCallsInStream is enabled, handle the tool loop manually
         // so we can inject markdown-formatted tool call text at the right position.
         if (_options.ShowToolCallsInStream)
         {
-            await foreach (var update in StreamWithToolCallsAsync(session, userMessage, images, recorder, ct))
+            await foreach (var update in StreamWithToolCallsAsync(
+                session, userMessage, images, recorder, chatOptions, ct))
                 yield return update;
             yield break;
         }
 
-        var chatOptions = BuildChatOptions(recorder, ct);
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
         var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder);
@@ -636,12 +656,13 @@ public sealed class CodingAgent : IAsyncDisposable
         string userMessage,
         IReadOnlyList<ImageAttachment>? images,
         UsageRecorder recorder,
+        ChatOptions chatOptions,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var chatOptions = BuildChatOptions(recorder, ct);
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
         var messages = BuildMessages(session, userMessage, images);
+        var activeUserMessage = messages[messages.Count - 1];
         var diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
 
         // One recording wrapper for the whole execution: it records every round (all of them are
@@ -694,9 +715,11 @@ public sealed class CodingAgent : IAsyncDisposable
                 if (ContextCompactor.IsContextOverflowError(streamError))
                 {
                     _logger.LogWarning(streamError, "Context overflow — compacting and retrying");
-                    if (session != null && await _compactor.ForceCompactAsync(session, _options, recorder, ct))
+                    if (session != null && await _compactor.ForceCompactAsync(
+                            session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
                     {
                         messages = BuildMessages(session, userMessage, images); // rebuild from compacted session
+                        activeUserMessage = messages[messages.Count - 1];
                         continue; // retry the round
                     }
                 }
@@ -849,7 +872,11 @@ public sealed class CodingAgent : IAsyncDisposable
             // Mid-loop compaction: check before next API call. Its summary calls are recorded
             // into this execution's summary (UsageSource.Compaction); with a null session the
             // recorder reports them to OnUsage only.
-            await _compactor.CompactIfNeededAsync(session, messages, _options, recorder, ct);
+            // The active user message must survive mid-loop summarization: the next provider
+            // round is still fulfilling this task, and a prompt containing only a summary and
+            // tool messages may cause the provider to return no continuation.
+            await _compactor.CompactIfNeededAsync(
+                session, messages, _options, recorder, activeUserMessage, chatOptions, ct);
         }
 
         // Update session from the authoritative messages list.
@@ -1161,6 +1188,18 @@ public sealed class CodingAgent : IAsyncDisposable
             }
         }
 
+        if (_options.EnableBash)
+        {
+            // Defense in depth: the hard refusal lives in BashTools/ShellCommandGuard, but the model
+            // should never generate the command in the first place. A host that replaces SystemPrompt
+            // still gets these rules, and the bash tool description carries a short version too.
+            sb.AppendLine();
+            sb.AppendLine("# Shell safety");
+            sb.AppendLine(SharpCoder.Tools.ShellCommandGuard.SystemPromptGuidance);
+            if (_options.BashHomeGuard)
+                sb.AppendLine(SharpCoder.Tools.ShellCommandGuard.EnforcementNote);
+        }
+
         if (SubAgentsEffectivelyEnabled)
         {
             sb.AppendLine();
@@ -1191,6 +1230,7 @@ public sealed class CodingAgent : IAsyncDisposable
             WorkDirectory = _options.WorkDirectory,
             EnableBash = _options.EnableBash,
             BashShell = _resolvedBashShell ?? _options.BashShell.ToString(),
+            BashHomeGuard = _options.BashHomeGuard,
             EnableFileWrites = _options.EnableFileWrites,
             AutoLoadedWorkspaceInstructions = _options.AutoLoadWorkspaceInstructions,
             SkillsEnabled = _options.EnableSkills,

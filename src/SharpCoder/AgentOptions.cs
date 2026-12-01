@@ -41,8 +41,10 @@ public sealed class AgentOptions
     /// Enables the bash/shell execution tool. Defaults to <c>false</c> for security.
     /// <para>
     /// <b>WARNING:</b> When enabled, the LLM can execute arbitrary shell commands on the
-    /// host system with the same privileges as the running process. There is no sandboxing,
-    /// command filtering, or directory confinement — the agent has full shell access.
+    /// host system with the same privileges as the running process. Apart from the best-effort
+    /// <see cref="BashHomeGuard"/> (which blocks <c>$HOME</c> assignment and destructive home paths),
+    /// there is no sandboxing, command filtering, or directory confinement — the agent has full
+    /// shell access.
     /// Only enable this in trusted or sandboxed environments (e.g. containers, CI runners).
     /// </para>
     /// </summary>
@@ -98,6 +100,29 @@ public sealed class AgentOptions
     /// <see cref="ToolCallFacts.TimeoutMs"/> / <see cref="ToolCallFacts.TimeoutIsDefault"/>.
     /// </summary>
     public int BashTimeoutMs { get; set; } = 120000;
+
+    /// <summary>
+    /// When <see langword="true"/> (the default), <c>execute_bash_command</c> refuses commands
+    /// before launching a shell if they try to assign <c>$HOME</c> / <c>$home</c>,
+    /// <c>$env:USERPROFILE</c> or another home-directory variable, or if they combine a destructive
+    /// verb with a home-directory reference (<c>$HOME</c>, <c>~</c>, <c>%USERPROFILE%</c>, the
+    /// literal profile path, or its parent). The refusal is returned to the model as a tool result so
+    /// it can rewrite the command with an explicit path inside <see cref="WorkDirectory"/>.
+    /// <para>
+    /// This exists because PowerShell's <c>$HOME</c> is a read-only, AllScope automatic variable:
+    /// <c>$HOME = 'C:\Temp\scratch'</c> fails with a <em>non-terminating</em> error while <c>$HOME</c>
+    /// still resolves to the real user profile, so a following <c>Remove-Item -Recurse -Force
+    /// $HOME</c> can delete the entire profile (SSH/PGP keys, credentials, documents). The check is
+    /// text-level and best-effort, not a sandbox; the same rules are also injected into the system
+    /// prompt and the bash tool description.
+    /// </para>
+    /// <para>
+    /// Set this to <see langword="false"/> only in a disposable sandbox where the model legitimately
+    /// manages the machine's home directory. <c>SharpCoder.Cli</c> never disables it, so the guard
+    /// still applies with <c>--confirm-tools never</c> / <c>-y</c> or an "allow always" answer.
+    /// </para>
+    /// </summary>
+    public bool BashHomeGuard { get; set; } = true;
 
     /// <summary>Registers tools for reading files and searching paths and contents. File paths are checked for lexical containment within <see cref="WorkDirectory"/>, but symlinks and reparse points are not resolved, so a workspace link can allow a read or search to reach a file outside the workspace. Defaults to <see langword="true"/>.</summary>
     public bool EnableFileOps { get; set; } = true;
@@ -171,6 +196,26 @@ public sealed class AgentOptions
     /// and the estimated token count after compaction.
     /// </summary>
     public Action<CompactionResult>? OnCompacted { get; set; }
+
+    /// <summary>
+    /// Optional additive async hook fired by <see cref="ContextCompactor"/> for every compaction
+    /// attempt on all paths (threshold, live-list mid-loop, context-overflow recovery, host-triggered
+    /// and elision-only compaction). It receives a <see cref="CompactionCheckpointPhase.Before"/>
+    /// snapshot with a deep copy of the authoritative, system-prompt-free history plus a detached
+    /// <see cref="AgentSession"/>, and a matching <see cref="CompactionCheckpointPhase.After"/>
+    /// snapshot carrying the compacted history and a <see cref="CompactionResult"/>. A failed or
+    /// cancelled compaction produces an <c>After</c> snapshot with a null result and a bounded
+    /// <see cref="CompactionCheckpoint.Error"/>.
+    /// <para>
+    /// Unlike the synchronous <see cref="OnCompacting"/>/<see cref="OnCompacted"/> UI callbacks,
+    /// this hook carries the exact live history — including tool-loop messages not yet written back
+    /// to <see cref="AgentSession.MessageHistory"/> — so a host can persist a complete
+    /// pre-compaction checkpoint. Exceptions thrown by the hook are caught and logged; they never
+    /// fail the agent turn. Handlers must be safe to call from a streaming loop, potentially several
+    /// times in one turn.
+    /// </para>
+    /// </summary>
+    public Func<CompactionCheckpoint, CancellationToken, ValueTask>? OnCompactionCheckpointAsync { get; set; }
 
     /// <summary>Logger used for agent, tool, and compaction diagnostics; defaults to <see cref="NullLogger.Instance"/>.</summary>
     public ILogger Logger { get; set; } = NullLogger.Instance;
@@ -318,9 +363,26 @@ public sealed class AgentOptions
 
     /// <summary>
     /// Optional <see cref="IChatClient"/> to use for context compaction summaries.
-    /// When <c>null</c>, the main agent client is used (default behavior).
-    /// Set this to a cheaper/faster model to avoid consuming the main model's
-    /// rate limit or context window during compaction.
+    /// <para>
+    /// When <c>null</c> (the default), compaction uses the main agent client and reuses the
+    /// provider's prompt cache: automatic compaction replays the whole session verbatim as the
+    /// cached prefix, appends only a summary instruction, and stores the model's reply as the new
+    /// history (an assistant summary followed by the original first user request). No flattened
+    /// summary prompt, retained tail, chunking or tool-result elision is used, and the conversation
+    /// plus the summary must fit in <see cref="MaxContextTokens"/> — normally the case because
+    /// auto-compaction triggers at <see cref="CompactionThreshold"/>. This is cheaper and faster on
+    /// providers with automatic prompt caching.
+    /// </para>
+    /// <para>
+    /// Set this to a dedicated model to get the bounded, flattened summarization path instead
+    /// (a dedicated model has no cached prefix to reuse). That path retains recent messages and
+    /// supports chunking via <see cref="CompactionMaxTokens"/>.
+    /// </para>
+    /// <para>
+    /// Regardless of this setting, explicit <c>ForceCompactAsync</c> calls and context-overflow
+    /// recovery use the bounded path: an overflow proves the full context does not fit, so
+    /// replaying it verbatim cannot help.
+    /// </para>
     /// </summary>
     public IChatClient? CompactionClient { get; set; }
 

@@ -50,7 +50,7 @@ internal sealed class StreamingMarkdownWriter
 
         if (_mode == MarkdownMode.Raw)
         {
-            _console.Write(text);
+            SpectreWidgets.WriteText(_console, text);
             return;
         }
 
@@ -159,8 +159,7 @@ internal sealed class StreamingMarkdownWriter
                 continue;
             _beforeOutput?.Invoke();
             Gap();
-            _console.Write(renderable);
-            _console.WriteLine();
+            SpectreWidgets.WriteWidgetLine(_console, renderable);
             _wroteAnything = true;
         }
     }
@@ -173,11 +172,11 @@ internal sealed class StreamingMarkdownWriter
         _beforeOutput?.Invoke();
         Gap();
         if (text.Length >= 2 && text[0] == '`' && text[^1] == '`')
-            _console.MarkupLine($"[grey]  {Markup.Escape(text[1..^1])}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[grey]  {Markup.Escape(text[1..^1])}[/]");
         else if (text.StartsWith("> ", StringComparison.Ordinal))
-            _console.MarkupLine($"[grey]  › {Markup.Escape(text[2..])}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[grey]  › {Markup.Escape(text[2..])}[/]");
         else
-            _console.MarkupLine($"[grey]  {Markup.Escape(text)}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[grey]  {Markup.Escape(text)}[/]");
         _wroteAnything = true;
     }
 
@@ -185,7 +184,7 @@ internal sealed class StreamingMarkdownWriter
     private void Gap()
     {
         if (_wroteAnything)
-            _console.WriteLine();
+            SpectreWidgets.WriteBlankLine(_console);
     }
 
     private static bool IsToolCallLine(string line)

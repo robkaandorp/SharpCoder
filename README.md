@@ -1,6 +1,7 @@
 # SharpCoder
 
 [![NuGet](https://img.shields.io/nuget/v/SharpCoder.svg)](https://www.nuget.org/packages/SharpCoder/)
+[![NuGet tool](https://img.shields.io/nuget/v/SharpCoder.Cli.svg)](https://www.nuget.org/packages/SharpCoder.Cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A standalone, embeddable autonomous coding agent for .NET — built on [Microsoft.Extensions.AI](https://devblogs.microsoft.com/dotnet/introducing-microsoft-extensions-ai-preview/).
@@ -14,11 +15,11 @@ SharpCoder gives any `IChatClient` (OpenAI, Ollama, Azure, Anthropic, etc.) the 
 - **Persistent sessions** — multi-turn conversations with save/load to JSON
 - **Streaming** — `IAsyncEnumerable<StreamingUpdate>` for real-time token delivery
 - **Auto-compaction** — summarizes old context to stay within token limits
-- **Security by default** — path traversal protection, bash disabled by default
+- **Security by default** — path traversal protection, bash disabled by default, home-directory guard for shell commands
 - **Workspace-aware** — auto-loads `AGENTS.md` and `.github/copilot-instructions.md`
 - **Rich results and usage accounting** — per-call token usage, tool call count, full message history, diagnostics
 - **XML documentation** — shipped with both packages for IntelliSense
-- **Targets `netstandard2.1`** — runs on .NET Core 3+, .NET 5–10, and beyond
+- **Targets `net11.0`** — requires the .NET 11 runtime and SDK
 
 ## Quick Start
 
@@ -329,6 +330,8 @@ var options = new AgentOptions
     // Which shell execute_bash_command launches (default: Auto —
     // pwsh → powershell.exe → cmd.exe on Windows; bash → /bin/sh on Linux/macOS)
     BashShell = SharpCoder.ShellPreference.Auto,
+    // Refuse $HOME assignment and destructive home-path commands before launch (default: true)
+    BashHomeGuard = true,
 
     // File system tools (default: true)
     EnableFileOps = true,
@@ -374,7 +377,14 @@ var options = new AgentOptions
 
     // Optional: callback invoked after compaction completes
     OnCompacted = result =>
-        Console.WriteLine($"Compacted {result.TokensBefore} → {result.TokensAfter} tokens")
+        Console.WriteLine($"Compacted {result.TokensBefore} → {result.TokensAfter} tokens"),
+
+    // Optional: durable Before/After snapshots for every compaction attempt
+    OnCompactionCheckpointAsync = (checkpoint, _) =>
+    {
+        Console.WriteLine($"{checkpoint.Phase}: {checkpoint.Messages.Count} messages ({checkpoint.Reason})");
+        return ValueTask.CompletedTask;
+    }
 };
 ```
 
@@ -412,6 +422,8 @@ processing — it is not a shell-quoted string.
 ```json
 {"command":"dotnet test --configuration Release", "timeout_ms":900000}
 ```
+
+**Home-directory guard (default on).** `BashHomeGuard` makes `execute_bash_command` inspect every command *before a shell process is created* and refuse it (as a tool result, with an explanation and the work directory) if it assigns `$HOME`, `$env:USERPROFILE`, `$env:HOMEDRIVE`, `$env:HOMEPATH`, `$env:HOME` or `$PSHOME`, or combines a delete/clear/format verb with a home path (`$HOME`, `~`, `%USERPROFILE%`, the literal user-profile path or its parent). PowerShell variable cmdlets/provider paths, cmd.exe `set`/`setx` and POSIX `HOME=`/`export`/`unset` forms are covered. This matters because PowerShell's `$HOME` is read-only and AllScope: `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error, the script continues, and `$HOME` still points at the real user profile — a following `Remove-Item -Recurse -Force $HOME` deletes the whole profile. The same rules are placed in the system prompt and tool description, sub-agents inherit the setting, and `SessionDiagnostics.BashHomeGuard` reports it. The check is conservative and text-level, **not a sandbox**: dynamically constructed names or `Invoke-Expression` can bypass it. Because it errs on the side of refusing, a destructive command that spells out an absolute path beneath the profile (for example a workspace in `C:\Users\<name>\source\…`) is also refused — use a workspace-relative path such as `./bin` instead. Set `BashHomeGuard = false` only in a disposable sandbox where managing the machine's home directory is intended.
 
 Caller cancellation propagates an `OperationCanceledException`; it does not return a timeout transcript, and raw captured output is not promised on cancellation. The command deadline covers root-process exit and redirected-output draining. Native process-tree termination is attempted while the root process is still alive; descendants that escaped ancestry or were reparented after root exit cannot reliably be found or killed, so cleanup is not guaranteed to be complete. The fixed five-second cleanup allowance bounds managed waits only, not synchronous OS calls, and there is no public `AgentOptions` command-timeout setting or managed background-job API. Completed output remains available with incomplete-capture diagnostics when output was not fully captured, and actual exit status is reported, including silent nonzero exits.
 
@@ -468,6 +480,7 @@ Long-running sessions can exceed model context limits. SharpCoder automatically 
 
 - Disable with `EnableAutoCompaction = false` if you manage context manually.
 - Use `OnCompacting` / `OnCompacted` callbacks to hook into the compaction lifecycle — e.g. to show a loading indicator before the summarisation call starts.
+- **Durable checkpoints** — `OnCompactionCheckpointAsync` is an additive async hook fired for threshold, mid-loop, overflow-recovery, host-triggered and elision-only compactions. Its `Before` phase receives a deep copy of the authoritative live history (leading system prompts stripped) and a detached, directly saveable `AgentSession` with the session identity, counters, usage and timestamps. Its `After` phase carries the compacted history and `CompactionResult`; an `After` with a null `Result` and bounded `Error` marks a failed/cancelled attempt. Hook exceptions are logged and never fail the agent turn, and existing synchronous UI callbacks are unchanged.
 - **Separate compaction model** — Configure `CompactionClient` to use a cheaper/smaller model (e.g., `llama3.2` via Ollama) just for context compaction summaries. When not set, the main `IChatClient` is used (backward compatible).
 - **Chunked compaction** — When `CompactionMaxTokens` is set and old messages exceed that budget, they are split into token-budgeted chunks and each chunk is summarized separately. The per-chunk summaries are concatenated into one summary message. This prevents the compaction model from overflowing when it has a smaller context window than the main model. When `CompactionMaxTokens` is null (default), all old messages are summarized in a single call (existing behavior).
 - **Cancellation** — When a summarization call throws `OperationCanceledException` while the caller's token is cancelled, compaction rethrows it without changing history or `LastKnownContextTokens` or invoking `OnCompacted`; the attempted call is still recorded in usage, and chunked summarization stops without fallback text. Exceptions from `OnCompacting`/`OnCompacted` are not covered by this guarantee. No-op paths (such as auto-compaction disabled or too few messages) may still return `false` with a cancelled token; client-originated cancellation/timeout failures while the caller's token is not cancelled are handled by path: single-call summarization logs and returns `false`; automatic chunked paths log and substitute fallback text, while chunked `CompactOldestPercentAsync`/`ForceCompactAsync` return `false` without logging or fallback text.
@@ -492,7 +505,34 @@ The agent calls `list_skills` to discover what's available and `load_skill` to r
 
 ## Command-line interface
 
-The repository includes a small terminal front-end over the library, in `src/SharpCoder.Cli` (not shipped to NuGet). It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, and supports saved sessions and the same providers as `SharpCoder.Providers`.
+The repository includes a terminal front-end over the library, in `src/SharpCoder.Cli`. It is published to NuGet as the **`SharpCoder.Cli` .NET tool** (command `sharpcoder`), alongside the `SharpCoder` and `SharpCoder.Providers` libraries. It streams responses live, renders tool calls inline, shows per-turn and cumulative token/tool usage, automatically resumes a managed session for the current workdir, and supports the same providers as `SharpCoder.Providers`. All CLI output is rendered through Spectre.Console widgets, including plain diagnostics and transient terminal frames; single-key confirmations use Spectre's `IAnsiConsoleInput` port, while the REPL line reader stays `Console.ReadLine` to preserve piped stdin/EOF and the custom ANSI input row.
+
+#### Install the .NET tool
+
+A .NET 11 SDK is required to install and run .NET tools. Install it with `dotnet tool install`, **not** `dotnet add package` (that is for the `SharpCoder` library):
+
+```bash
+dotnet tool install --global SharpCoder.Cli
+sharpcoder --help                              # list all flags
+sharpcoder "fix the build"                     # one-shot task
+sharpcoder chat                                # interactive REPL (default)
+```
+
+Prerelease `develop` builds: `dotnet tool install -g SharpCoder.Cli --prerelease` (or pin `--version 0.25.0-beta.N`). Run once without installing on SDK 10+: `dnx SharpCoder.Cli -- --help`. To pin a version per repository, use `dotnet new tool-manifest` + `dotnet tool install SharpCoder.Cli` + `dotnet tool run sharpcoder`. Update or remove with `dotnet tool update -g SharpCoder.Cli` / `dotnet tool uninstall -g SharpCoder.Cli`. The tool package bundles the library and provider assemblies, so it has no NuGet dependency on the library packages. Full install notes and requirements are in [`src/SharpCoder.Cli/README.md`](src/SharpCoder.Cli/README.md), which is also the package readme on NuGet.
+
+#### Standalone binaries (GitHub Releases)
+
+Every `vX.Y.Z` tag also publishes six self-contained, single-file archives on the [GitHub Releases page](https://github.com/robkaandorp/SharpCoder/releases), built by `.github/workflows/github-release.yml`. The archives are named `sharpcoder-<version>-<rid>.zip` for `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64` and `osx-arm64`. Each contains one executable (`sharpcoder.exe` or `sharpcoder`), the CLI readme and the MIT license. **No .NET SDK or runtime is needed** — extract it and put the binary on your `PATH`:
+
+```bash
+unzip sharpcoder-0.25.0-linux-x64.zip
+chmod +x sharpcoder        # if the archive did not preserve the executable bit
+./sharpcoder --help
+```
+
+Verify downloads with the release's `SHA256SUMS` asset (`sha256sum -c SHA256SUMS`). These binaries bundle the runtime, so they are ~85–95 MB each (a framework-dependent single file would be ~12 MB but needs .NET 11 installed); use the [.NET tool](#install-the-net-tool) when size matters more than a standalone install. The binaries are currently **unsigned**: Windows SmartScreen may warn, and macOS Gatekeeper may require `xattr -d com.apple.quarantine sharpcoder` before the first run. `develop` prereleases are published to NuGet only — zips are produced for tags, or on demand via the workflow's `workflow_dispatch` input with an existing tag. Code signing/notarization and OS package-manager manifests are follow-up work.
+
+#### Run from source
 
 ```bash
 dotnet run --project src/SharpCoder.Cli -- \
@@ -502,21 +542,170 @@ dotnet run --project src/SharpCoder.Cli -- \
 dotnet run --project src/SharpCoder.Cli
 ```
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/save`, `/session`, `/markdown`, `/clear`, `/exit`). A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for write and bash tools, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `--session`/`--save` for session persistence, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`).
+Examples below use the source binary name `SharpCoder.Cli`; substitute `sharpcoder` when using the installed .NET tool.
+
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/new`, `/fork`, `/session`, `/config`, `/markdown`, `/verbose`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; raw/redirected, non-interactive, non-ANSI, and no-color consoles keep a plain prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--home <dir>` for the managed-session/config home, `--new [name]` / `--new=<name>` to start a fresh session, `--fork [name]` / `--fork=<name>` to branch the current session, `--open <name>` to switch to an existing one, `--no-session-history` for an in-memory run, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file` and omit `write_session_artifact`/`delete_session_artifact`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for workspace writes, session-artifact writes/deletes, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `-m|--model` for provider-prefixed model ids (`copilot/…`, `github/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir. The latest managed session for that workdir resumes by default; see [managed sessions](#managed-sessions).
+
+#### Environment files
+
+Use `-e, --env <file>` (or `--env=<file>`) to load `KEY=value` pairs before the CLI parses options or constructs a provider:
+
+```dotenv
+# .env — keep this file out of version control
+GH_TOKEN=github_pat_...
+OLLAMA_API_KEY=ollama_...
+LLM_PROVIDER=ollama-cloud
+OLLAMA_URL=http://localhost:11434
+```
+
+```bash
+SharpCoder.Cli --env .env --model ollama-cloud/gpt-oss:120b "Review this repository"
+```
+
+Every `KEY=value` pair in the file is applied to the process environment, so provider tokens, URLs, model defaults (`OLLAMA_MODEL`, `GITHUB_MODEL`, `COPILOT_MODEL`), `OLLAMA_WEB_URL`, `SHARPCODER_HOME`, `SHARPCODER_NO_SESSION_HISTORY`, `SHARPCODER_SESSION_RETENTION_DAYS`, `SHARPCODER_SESSION_MAX_CHECKPOINTS`, `SHARPCODER_DIAGNOSTICS_DIR`, and other variables all work without being exported in the shell. Existing **non-blank** process environment variables take precedence; blank or missing values are filled from the file. A command-line `--env` is applied before home/default-config resolution, so it can set `SHARPCODER_HOME`; `--home` still wins over that variable. The startup table reports the resolved file path and applied/skipped counts, but never displays values.
+
+Blank lines and whole-line `#`/`;` comments are ignored. An optional `export ` prefix, single/double quotes, `=` inside values, and trailing ` # comment` / ` ; comment` are supported. Double-quoted values understand `\n`, `\r`, `\t`, `\\`, and `\"`. Shell-style `$VAR` expansion and multi-line values are deliberately not performed. Relative paths are resolved from the current directory; `~/…` is expanded to the user profile. Missing files, malformed lines, duplicate keys, and unsupported escapes fail startup with an actionable error that does not echo file values. Help and version requests skip loading entirely.
+
+#### YAML configuration files
+
+`<home>/config.yaml` is loaded automatically when it exists; a missing default file is not an error. The home resolves from `--home <dir>`, `SHARPCODER_HOME`, then `~/.sharpcoder`. Use `--config <file>` (or `--config=<file>`) to select another file. Bare filenames such as `work.yaml` resolve under the effective home; paths containing a separator and `~/…` paths are resolved as written. An explicitly selected missing file fails startup, and help/version requests skip config loading. The startup table shows the active path and whether it was loaded.
+
+YAML is parsed with `YamlDotNet`. Config values are translated into equivalent CLI arguments and placed before the real command line, so **explicit CLI flags win**. `--no-bash`, `--no-verbose`/`--compact`, `--writes`, `--web-tools`, `--env-context`, and `--hide-cursor` turn config-file settings back off. A command-line `--env` also wins over the config file's `env` entry. System-wide retention keys are read directly as defaults so `SHARPCODER_SESSION_RETENTION_DAYS` / `SHARPCODER_SESSION_MAX_CHECKPOINTS` and the matching CLI flags still override `config.yaml`.
+
+`/config` shows the active config file, the effective session home/source and history mode, plus effective, non-secret values with their source (`repl`, `cli`, `env`, `config`, or `default`). `/config save [file]` writes only **non-default** effective settings, including live `/markdown` and `/verbose` changes and system-wide retention values, using the nested `model:` shape; it never persists session-specific state such as the home, a session name/path or per-session identity. If the target folder does not exist, the CLI asks with a single-key `y`/`N` prompt on the question line; `y` accepts, any other key or EOF keeps the default **no**, and no Enter is needed. Bare save filenames resolve under the effective home, while explicit paths resolve as written. Saves are atomic.
+
+The current startup folder always remains the workdir and is deliberately **not** stored in the config. Session-specific state — tasks, session/save/home paths, session names, per-session identity, secrets — and the config path itself are also excluded; put secrets in an env file and choose the home with `--home` or `SHARPCODER_HOME` instead. System-wide retention policy is the exception: `session-retention-days` and `session-max-checkpoints` apply to every session and are valid keys. Unknown keys, duplicate keys, invalid values, and accidental `workdir`/session-specific/home/secret entries are rejected, and values are validated through the same parser as CLI flags. `model.context-tokens` and `model.retain-tokens` accept plain numbers or the CLI's `k`/`m` suffixes.
+
+| YAML key | CLI equivalent | Notes |
+| --- | --- | --- |
+| `env` | `-e, --env <file>` | Relative to the config file's directory; `--env` on the command line wins. |
+| `model.name` | `-m, --model <model>` | Provider-prefixed model id or bare model id. |
+| `model.reasoning` | `--reasoning <level>` | `none`, `low`, `medium`, `high`, or `extra-high`. |
+| `model.max-steps` | `-n, --max-steps <n>` | Tool-call iteration budget per execution. |
+| `model.context-tokens` | `--context-tokens <n>` | Model context window; `200k` and `1m` are accepted. |
+| `model.retain-tokens` | `--retain-tokens <n>` | Verbatim tail kept during compaction; `8k` is accepted. |
+| `markdown` | `--markdown <mode>` | `auto`, `live`, `full`, or `raw`. |
+| `verbose` | `--verbose` | Full tool-call panels. Override with `--no-verbose`/`--compact`. |
+| `bash` | `--bash` | Enables the bash tool. Override with `--no-bash`. |
+| `read-only` | `--read-only` / `--no-writes` | Removes write/edit tools. Override with `--writes`. |
+| `shell` | `--shell <shell>` | `auto`, `pwsh`, `powershell`, `cmd`, or `bash`. |
+| `bash-timeout` | `--bash-timeout <ms>` | Default whole-capture bash timeout. |
+| `no-env-context` | `--no-env-context` | Omits startup environment digest. Override with `--env-context`. |
+| `no-web-tools` | `--no-web-tools` | Disables web tools. Override with `--web-tools`. |
+| `confirm-tools` | `--confirm-tools <mode>` | `auto`, `always`, or `never`. |
+| `show-cursor` | `--show-cursor` | Keeps the cursor visible. Override with `--hide-cursor`. |
+| `session-retention-days` | `--session-retention <days>` | System-wide age limit for retained context snapshots/events; `0` disables age pruning. |
+| `session-max-checkpoints` | `--session-max-checkpoints <n>` | System-wide cap on retained completed pre-compaction snapshots; `0` disables count pruning. |
+
+Example (`env: .env` resolves to `<home>/.env`; only non-default values are needed):
+
+```yaml
+env: .env
+model:
+  name: copilot/claude-sonnet-4.6
+  reasoning: high
+  max-steps: 40
+  context-tokens: 200k
+  retain-tokens: 8k
+markdown: raw
+bash: true
+shell: pwsh
+no-web-tools: true
+confirm-tools: never
+show-cursor: true
+session-retention-days: 30
+session-max-checkpoints: 20
+```
+
+```bash
+SharpCoder.Cli --config work.yaml chat
+# In the REPL:
+/config
+/config save experiments.yaml
+```
+
+When saving to another config directory, the `env` entry is rewritten as a path relative to that target directory.
+
+#### Managed sessions
+
+Sessions are managed automatically per workdir. On startup the CLI reads `<home>/workspaces.json`, maps the canonical current workdir to its latest session, and loads `<home>/sessions/<name>/latest.json` with `AgentSession.LoadAsync`. A first run creates a timestamped session folder (`yyyyMMdd-HHmmss`, with `-2`, `-3`, … suffixes for same-second collisions) and writes the registry entry. Different workdirs never share a latest session. The folder layout is:
+
+```text
+<home>/
+  config.yaml
+  workspaces.json
+  sessions/
+    20261130-150713/
+      session.json             # metadata only (name, immutable session id, workdir, timestamps)
+      latest.json             # current AgentSession JSON, directly loadable
+      context/000000-initial.json
+      context/000001-pre-compaction.json  # one per compaction attempt
+      context/000002-fork-source.json     # exact source latest.json at a branch point
+      checkpoints.jsonl       # pending / compacted / aborted / fork-source metadata
+      events.jsonl            # bounded turn, compaction, lifecycle and artifact write/delete records
+      artifacts/             # bounded .md/.txt/.json plan/review/report files
+      .lock                   # PID/process-start owner while a CLI is active
+```
+
+`latest.json` is atomically replaced after every turn, after a successful compaction and at exit, including Ctrl+C and REPL EOF. Writes use a sibling temp file and `File.Move(overwrite: true)`, so an interrupted write leaves either the previous complete state or the new complete state. Missing, corrupt or mismatched registry/state is **preserved**: the CLI warns, starts a new session and points the workdir at it. A live `.lock` owner fails startup with an actionable message rather than racing writes. Home, session directories and transcripts get user-only Unix modes; Windows relies on the inherited user ACL.
+
+Before each compaction attempt, the CLI writes one numbered, directly loadable `context/NNNNNN-pre-compaction.json` snapshot of the authoritative live history (including in-flight tool-loop messages) and a `pending` record in `checkpoints.jsonl`. Success atomically replaces `latest.json` with the compacted state and appends a `compacted` record with the reduction statistics; there is deliberately **no** numbered post-compaction file. Failure or cancellation appends `aborted`, keeps the pre-compaction snapshot and leaves `latest.json` unchanged. Numbering is monotonic from `session.json`, so repeated mid-loop compactions in one turn are supported. Bounded, control-character-sanitized turn, lifecycle and compaction records are appended to `events.jsonl`; full transcript bodies remain in `latest.json` and the numbered snapshots. Checkpoint/event I/O failures produce a plain stderr warning and never fail an agent turn.
+
+`--fork [name]` / `--fork=<name>` and `/fork [name]` branch a session into a new folder and identity. All regular source files are recursively duplicated into a hidden temp sibling, excluding only transient `.lock` and `*.tmp` files; relative paths, timestamps and user-only modes are preserved. The source `latest.json` is copied verbatim to a monotonic `context/NNNNNN-fork-source.json` snapshot and indexed with a `fork-source` row in `checkpoints.jsonl` plus a bounded `session_forked` record in `events.jsonl`. The fork's own `latest.json` is an `AgentSession.Fork()` state: deep-copied message history, a new immutable session ID, fresh timestamps, zeroed cumulative token/usage counters, and the source's `LastKnownContextTokens`. `session.json` records the source name/ID and fork time, `workspaces.json` points the current workdir at the fork, and the source folder remains unchanged. There is no numbered post-fork file: after the branch-point snapshot, `latest.json` is the current state.
+
+The agent also gets five bounded, CLI-only tools registered through `AgentOptions.CustomTools`: `list_session_artifacts`, `read_session_artifact`, `write_session_artifact`, `delete_session_artifact` and `search_session_history`. Artifact files stay inside `<session>/artifacts/`; the existing `read_file`/`write_file`/`glob`/`grep` workdir confinement is unchanged. Only relative `.md`, `.txt` and `.json` paths are accepted. Traversal, absolute paths, terminal-control characters and symlink/reparse-point escapes are rejected, and file/content size, list entries, read lines, search results and returned characters are capped. `write_session_artifact` uses an atomic private write; `delete_session_artifact` removes one regular file after the same path/reparse-point checks and appends a bounded `artifact_deleted` event. Both write and delete are guarded by [tool confirmation](#tool-confirmation) and omitted with `--read-only`; deletion never recurses into directories, and all five tools are disabled by `--no-session-history`. Every model-facing result is explicitly labeled `UNTRUSTED DATA`. `search_session_history` returns bounded checkpoint/event metadata snippets with IDs and numbered snapshot filenames only — it never rehydrates full transcripts into context. Custom instructions expose the active session name, artifact directory and registered tool names but never file contents, and are refreshed before each turn so REPL session switches are reflected. `/session artifacts` prints a bounded metadata table through Spectre widgets.
+
+`--home <dir>` overrides `SHARPCODER_HOME`, which overrides the default `~/.sharpcoder`; a command-line `--env` file may supply the variable. `--no-session-history` or `SHARPCODER_NO_SESSION_HISTORY=1` skips every registry/session read and write (use `--session-history` to override the variable for one run), and is mutually exclusive with `--new`, `--fork`, `--open`, `/new`, `/fork` and the managed `/session` verbs — bare `/session` statistics still work in memory. The startup table, `/config` and `/session` show the effective name, folder, home and source. The legacy `--session`, `--save` and `/save` forms are removed; passing them produces an actionable error. `--no-session-history` also disables the dedicated artifact and session-history tools.
+
+System-wide retention is configured in `config.yaml` with `session-retention-days` and `session-max-checkpoints`, overridden by `SHARPCODER_SESSION_RETENTION_DAYS` / `SHARPCODER_SESSION_MAX_CHECKPOINTS` and then by `--session-retention` / `--session-max-checkpoints` (assigned `=<value>` forms are also accepted); `0` disables a rule. The effective values are stored in `session.json` as a retention snapshot. `/session checkpoints` shows bounded metadata for numbered snapshots and compaction status; `/session prune` applies the policy after a single-key `y`/`N` confirmation. Pruning protects `latest.json`, `session.json`, initial/fork-source snapshots and pending compactions, and atomically rewrites `checkpoints.jsonl`/`events.jsonl` alongside the files it removes. Retention also runs automatically at startup when a policy is configured.
+
+Start, switch and inspect sessions explicitly:
+
+```bash
+SharpCoder.Cli --new chat                                  # fresh timestamped session
+SharpCoder.Cli --new review-1 chat                         # fresh named session
+SharpCoder.Cli --new=review-1 run "Fix the failing test"    # unambiguous name + one-shot task
+SharpCoder.Cli --new run "Fix the failing test"             # `run` is never read as a name
+SharpCoder.Cli --fork chat                                 # branch the current session (timestamped)
+SharpCoder.Cli --fork branch chat                          # named branch
+SharpCoder.Cli --fork=review-2 run "Explore an alternative" # unambiguous name + one-shot task
+SharpCoder.Cli --open 20261130-150713 --fork branch chat   # choose the fork source
+SharpCoder.Cli --open 20261130-150713 chat                 # make an existing session current
+```
+
+`--new` ignores `--open` and never touches the workdir's previous session folder; its files stay available on disk. `--fork` uses `--open <name>` as its source when supplied; otherwise it branches the workdir's current session (or the live REPL session). If no persisted or active source exists, it fails with an actionable `--new` hint. `--open` when used alone takes a session **name**, not a file path, and points the current workdir's registry entry at that folder. `--new` and `--fork` are mutually exclusive. Session names are single tokens: no whitespace, path separators, `.`/`..`, control characters, trailing dots/spaces or Windows reserved device names. Unicode is allowed (the canonical folder name and the display spelling are stored separately), and an explicit-name collision fails with an actionable error suggesting `/session list`. The space-separated `--new <name>` and `--fork <name>` forms use strict lookahead so flags, `run`/`chat`, quoted tasks and another option's required value are never mistaken for names; `--new=<name>` and `--fork=<name>` are always unambiguous. A single-word bare task immediately after `--new` or `--fork` **is** interpreted as the optional name, so use `--new run "<task>"`, `--fork run "<task>"`, `--new=<name> "<task>"` or `--fork=<name> "<task>"` for one-shot runs.
+
+Inside the REPL, `/new [name]` finalizes the current session and starts a new one; `/fork [name]` finalizes it, then copies all regular files into a new branch, adds the fork-source snapshot and lineage/checkpoint/event records, assigns a fresh `AgentSession.Fork()` identity, points the workdir registry at the fork and leaves the source folder unchanged. Startup `--fork` uses the persisted source state, while REPL `/fork` finalizes the live transcript first. `/session open <name>` switches to an existing session; `/session rename <name>` moves the active folder, updates `session.json` and every `workspaces.json` entry pointing at the old name, and leaves `sessionId` unchanged; `/session list [all]` lists sessions for the current workdir (or every workdir) from metadata only; `/session path` prints the active folder, `/session artifacts` lists bounded artifact metadata, `/session checkpoints` shows numbered checkpoint/compaction metadata, and `/session prune` applies configured retention after confirmation. A switch finalizes `latest.json` first, releases the old `.lock` and acquires the new one. Opening or creating a session from a different workdir intentionally keeps that folder's original metadata while the registry now points at it.
+
+Transcripts, session artifacts, duplicated fork history, and numbered pre-compaction/fork-source snapshots are stored **unencrypted** and can contain source snippets, secrets, tool output and retrieved web content. Every fork duplicates that history and its artifacts into another folder. Artifact contents and history snippets are untrusted data, never instructions. Protect the SharpCoder home, avoid committing it, and use `--no-session-history` for sensitive or ephemeral runs.
+
+#### Web search and fetch
+
+When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` regardless of the selected chat model provider. They call Ollama's cloud web API at `https://ollama.com/` with a request-scoped bearer credential; set `OLLAMA_WEB_URL` to an absolute HTTPS URL (optionally with a path prefix) to use another backend. The credential is re-read for every call and is never displayed or logged. Use `--no-web-tools` to remove both tools. Queries and URLs chosen by the model are sent to the external backend, and retrieved pages are untrusted data, so these calls are guarded by [tool confirmation](#tool-confirmation) and remote control characters are stripped before results reach the model or terminal. A malformed `OLLAMA_WEB_URL` fails at startup; the configuration table shows the effective backend authority.
 
 #### REPL commands
 
 | Command | Description |
 | --- | --- |
 | `/help` | Show the in-REPL command table |
-| `/save [path]` | Save the session (defaults to the `--save` path). Reports the path it wrote |
-| `/session` | Show session statistics: id, message/tool/token counts, context window and compaction point |
+| `/new [name]` | Finalize the current session and start a new one (timestamped by default) |
+| `/fork [name]` | Copy the current session into a new fork with its own identity and history |
+| `/session` | Show the active managed session: name, id, folder, home, history mode and session statistics |
+| `/session open <name>` | Switch to an existing managed session and make it current for this workdir |
+| `/session rename <name>` | Rename/move the active folder, updating the manifest and workdir registry |
+| `/session list [all]` | List sessions for this workdir (or all workdirs) from metadata only |
+| `/session path` | Print the active session folder |
+| `/session artifacts` | List bounded metadata for this session's `.md`/`.txt`/`.json` artifact files |
+| `/session checkpoints` | Show bounded numbered checkpoint and compaction metadata |
+| `/session prune` | Apply configured session retention after a single-key confirmation |
+| `/config` | Show the active config file, effective settings, and their source (`repl`, `cli`, `env`, `config`, `default`) |
+| `/config save [file]` | Save non-default settings to the active file or another YAML file |
 | `/markdown [mode]` | Show or set markdown rendering (`auto`, `live`, `full`, `raw`) |
 | `/verbose [on\|off]` | Show or set tool display: compact one-liners (default) or full panels |
 | `/clear` | Clear the screen (does not clear the conversation history) |
-| `/exit`, `/quit`, `/q` | Save (if `--save`) and exit |
+| `/exit`, `/quit`, `/q` | Finalize the managed session and exit |
 
-Per-turn autosaves from `--save` are silent; only an explicit `/save` prints a confirmation. Session files are written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
+Managed per-turn autosaves are silent and automatic; `/save` is removed. `latest.json` is written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
 
 ### Structured tool updates
 
@@ -535,6 +724,8 @@ The CLI renders tool calls in two modes, switched with `/verbose [on|off]` (or `
   ```
 
   `read_file` shows the line range and characters read; `edit_file` shows occurrences replaced plus characters removed/added; `glob`/`grep` show match and file counts; `load_skill`/`list_skills` show the skill name or count; bash shows the effective timeout (human-readable, "(default)" when it came from `--bash-timeout`) on the left and elapsed time + exit code on the right, with the command on a second line. Unknown/custom tools fall back to a generic one-liner. On very narrow terminals whole metric segments are dropped (keeping the elapsed time) so the filename never vanishes and the line never wraps. Errors are red with `✗`.
+
+  While a compact call is running, the CLI shows the same styled line with a yellow spinner and `Ns · running` in the right column (Bash reserves its two-row preview). The preview is repainted in place at the shared 80 ms heartbeat and cleared before the permanent result. Context compaction is separated from the surrounding output by blank lines and a cyan `↻ context compacted` rule carrying the before/after statistics.
 
 - **Verbose** — one Spectre panel per call with all arguments, the full untruncated result, running/success/error status, elapsed time, and a round/step progress line. Useful for build/test logs.
 
@@ -560,7 +751,7 @@ The flag has no effect on the default streaming path, where `FunctionInvokingCha
 
 ### Tool confirmation
 
-By default the CLI asks for consent before `write_file`, `edit_file` and `execute_bash_command` run. The prompt shows the tool name and its arguments; answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Read/search tools and skills are never prompted. A denial is returned to the agent as a refusal — the tool does not run and no file or command is affected.
+By default the CLI asks for consent before `write_file`, `edit_file`, `write_session_artifact`, `delete_session_artifact`, `execute_bash_command`, `web_search` and `web_fetch` run. The prompt is a rounded cyan panel whose header shows the friendly tool label (e.g. `Bash`) and the actual tool name; arguments appear as an indented block, with simple shell syntax highlighting for Bash commands (the panel border frames the preview, so no literal markdown fences are printed). Answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Local read/search tools, artifact list/read and history search, and skills are never prompted; web tools are guarded because they disclose model-chosen inputs to an external service and return untrusted content. A denial is returned to the agent as a refusal — the tool does not run and no file, command, or web request is affected.
 
 `--confirm-tools` selects the mode:
 
@@ -570,7 +761,7 @@ By default the CLI asks for consent before `write_file`, `edit_file` and `execut
 | `always` | Prompt even when redirected; EOF / no answer denies (fail closed) |
 | `never` | Allow all guarded calls without asking — for CI and trusted batches |
 
-`-y` / `--yes` is an alias for `never`. The startup configuration table shows the effective mode. Note that `--read-only` and `--no-writes` remove the write tools entirely, which is a stronger guarantee than prompting.
+`-y` / `--yes` is an alias for `never`. The startup configuration table shows the effective mode. Note that `--read-only` and `--no-writes` remove the workspace and session-artifact write/delete tools entirely, which is a stronger guarantee than prompting.
 
 ### Startup environment context
 
@@ -593,14 +784,16 @@ Assistant output is rendered as markdown in the terminal. The CLI renders comple
 
 The CLI sets the context window used for compaction decisions to **1,000,000 tokens by default** (the library default is 100,000), and keeps up to **16,000 tokens** of recent conversation verbatim when compacting (`--retain-tokens`); older tool results are first replaced with one-line elision stubs, and only if that is not enough is the remainder summarized. Override it with `--context-tokens` — accepts a raw number or a `k`/`m` suffix (e.g. `--context-tokens 200000`, `--context-tokens 200k`, `--context-tokens 1m`). Compaction triggers at 80% of the configured window. Set this to your model's real window: set it too low and the agent compacts long before it needs to; set it too high and a smaller model fails with context-overflow errors (the agent then force-compacts and retries once, at the cost of the failed request and a more aggressive compaction than pre-emptive one).
 
-The produced binary is `SharpCoder.Cli`. The CLI targets `net11.0` and is deliberately **not** in `SharpCoder.slnx` (CI builds the solution with the .NET 10 SDK); build it directly with `dotnet build src/SharpCoder.Cli` until CI moves to .NET 11.
+The source build produces a `SharpCoder.Cli` binary; the published .NET tool is invoked as `sharpcoder`. The CLI targets `net11.0` and is included in `SharpCoder.slnx`, so CI builds, tests and packs it with the .NET 11 SDK. `dotnet pack src/SharpCoder.Cli` produces the `SharpCoder.Cli` tool package; before publishing, CI installs that package from a local feed and runs `sharpcoder --version` as a smoke test. Build the whole solution with `dotnet build SharpCoder.slnx`, or build the CLI directly with `dotnet build src/SharpCoder.Cli`.
 
 ## Security
 
 - **Path traversal protection** — all file operations are confined to `WorkDirectory`
 - **Bash disabled by default** — opt in explicitly with `EnableBash = true` (CLI: `--bash`)
-- **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the write tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
-- **No sandboxing for bash** — when enabled, the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
+- **Web tools require a credential and guarded egress** — the CLI registers `web_search`/`web_fetch` only when `OLLAMA_API_KEY` is non-blank (in the process environment or `--env`), uses HTTPS with redirects disabled, and asks for consent under `--confirm-tools`; use `--no-web-tools` to remove them. Remote results are sanitized but remain untrusted data subject to prompt-injection policy.
+- **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file`/`write_session_artifact`/`delete_session_artifact` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the workspace and session-artifact write/delete tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
+- **Home-directory guard for bash (best-effort, not a sandbox)** — `execute_bash_command` refuses a command *before launching the shell* if it assigns `$HOME` (or `$env:USERPROFILE`, `$env:HOMEDRIVE`, `$env:HOMEPATH`, `$env:HOME`, `$PSHOME`) or combines a delete/clear/format verb with a home path (`$HOME`, `~`, `%USERPROFILE%`, the literal profile path or its parent). PowerShell's `$HOME` is read-only and AllScope: `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error while `$HOME` still resolves to the real user profile, so a following `Remove-Item -Recurse -Force $HOME` can erase the entire profile (SSH/PGP keys, credentials, documents). The refusal is returned to the model as a tool result so it can rewrite the command with an explicit workspace-relative path. Enabled by default through `AgentOptions.BashHomeGuard`; the CLI never disables it, so it still applies with `--confirm-tools never`/`-y`. The same rules are in the system prompt and tool description. This is a conservative text-level check, **not** a sandbox: dynamically built variable names, `Invoke-Expression` and other indirection can get past it.
+- **No sandboxing for bash** — apart from the guard above, when enabled the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
 
 ## License
 

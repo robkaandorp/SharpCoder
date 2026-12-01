@@ -4534,6 +4534,11 @@ public sealed class CopilotIntegrationIdHeaderTests
         Assert.False(
             captured.Headers.Contains(IntegrationHeaderName),
             "The Copilot-Integration-Id header is Copilot-only and must never reach the Ollama stack.");
+
+        // The cached-usage bridge uses its own per-call marker; it is delivered as an HTTP header
+        // only, never in the JSON prompt body where it would invalidate provider prefix caching.
+        Assert.True(captured.Headers.Contains(OllamaCachedUsageStore.CallIdHeader));
+        Assert.DoesNotContain(OllamaCachedUsageStore.CallIdHeader, terminal.LastBody!, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -4626,12 +4631,13 @@ public sealed class CopilotIntegrationIdHeaderTests
     private sealed class OllamaProbeTerminalHandler : HttpMessageHandler
     {
         public List<HttpRequestMessage> Requests { get; } = new();
+        public string? LastBody { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Requests.Add(request);
             if (request.Content is not null)
-                await request.Content.ReadAsStringAsync(ct);
+                LastBody = await request.Content.ReadAsStringAsync(ct);
 
             const string done = """{"model":"gpt-oss:20b","created_at":"2024-01-01T00:00:00Z","message":{"role":"assistant","content":"hi"},"done":true,"done_reason":"stop"}""";
 

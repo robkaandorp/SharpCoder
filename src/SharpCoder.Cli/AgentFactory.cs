@@ -17,10 +17,43 @@ public sealed class AgentFactory : IAsyncDisposable
     private readonly EnvironmentDigest _environmentDigest;
     private readonly Func<string?, IChatClient> _clientFactory;
     private readonly IToolConfirmationPrompter _confirmationPrompter;
+    private readonly Func<string?> _webCredentialAccessor;
+    private readonly HttpMessageHandler? _webHandler;
+    private readonly string? _webBaseUrl;
 
     private IChatClient? _client;
     private CodingAgent? _agent;
     private AgentOptions? _agentOptions;
+    private OllamaWebToolBundle? _webTools;
+    private string? _webBackend;
+    private string? _baseCustomInstructions;
+    private string? _resolvedShell;
+
+    /// <summary>
+    /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
+    /// composition sets this to <c>SessionManager.WriteCompactionCheckpointAsync</c> so compaction
+    /// checkpoints are written under the active session's lock.
+    /// </summary>
+    public Func<CompactionCheckpoint, CancellationToken, ValueTask>? CompactionCheckpointHook { get; set; }
+
+    /// <summary>
+    /// Optional CLI-only managed-session artifact/history tools. Program sets this before
+    /// <see cref="CreateAsync(AgentSession?)"/>; the tools read the active session dynamically so
+    /// REPL switches remain reflected in their paths.
+    /// </summary>
+    internal SessionArtifactTools? ArtifactTools { get; set; }
+
+    /// <summary>
+    /// Recomputes the system-prompt artifact block before a turn. Program calls this after any
+    /// REPL session switch so the model sees the current session name and artifact directory.
+    /// </summary>
+    internal void RefreshCustomInstructions()
+    {
+        if (_agentOptions is null || ArtifactTools is null)
+            return;
+        _agentOptions.CustomInstructions = ReplaceShellPlaceholder(
+            ComposeCustomInstructions(_baseCustomInstructions));
+    }
 
     public AgentFactory(CliOptions options, ConsoleUi ui)
         : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
@@ -33,7 +66,10 @@ public sealed class AgentFactory : IAsyncDisposable
         ConsoleUi ui,
         EnvironmentDigest environmentDigest,
         Func<string?, IChatClient>? clientFactory = null,
-        IToolConfirmationPrompter? confirmationPrompter = null)
+        IToolConfirmationPrompter? confirmationPrompter = null,
+        Func<string?>? webCredentialAccessor = null,
+        HttpMessageHandler? webHandler = null,
+        string? webBaseUrl = null)
     {
         _options = options;
         _ui = ui;
@@ -41,21 +77,25 @@ public sealed class AgentFactory : IAsyncDisposable
         _clientFactory = clientFactory ?? ChatClientFactory.Create;
         _confirmationPrompter = confirmationPrompter
             ?? new SpectreToolConfirmationPrompter(
-                Spectre.Console.AnsiConsole.Console,
+                ui.RenderConsole,
                 ui.BeginInteractivePromptAction,
                 ui.EndInteractivePromptAction);
+        _webCredentialAccessor = webCredentialAccessor
+            ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
+        _webHandler = webHandler;
+        _webBaseUrl = webBaseUrl;
     }
 
+    /// <summary>Creates the chat client and agent with a fresh, in-memory session.</summary>
+    public Task<(CodingAgent Agent, AgentSession Session)> CreateAsync() => CreateAsync(null);
+
     /// <summary>
-    /// Creates the chat client and agent. Restores the session from <c>--session</c> when set,
-    /// otherwise starts a fresh one; reports the restored session via the UI.
+    /// Creates the chat client and agent around an already-loaded managed session. The factory
+    /// never reads a raw session file itself; <c>SessionManager</c> owns all session I/O.
     /// </summary>
-    public async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync()
+    public async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync(AgentSession? session)
     {
-        // Load the session first so a bad path fails before any provider credentials are touched.
-        AgentSession session = _options.SessionPath is { Length: > 0 } path
-            ? await AgentSession.LoadAsync(path).ConfigureAwait(false)
-            : AgentSession.Create();
+        session ??= AgentSession.Create();
 
         _client = _clientFactory(_options.Model);
 
@@ -63,9 +103,10 @@ public sealed class AgentFactory : IAsyncDisposable
         // before construction, with a placeholder token for the shell; the token is substituted
         // from CodingAgent.ResolvedBashShell afterwards. BuildSystemPrompt reads these options live
         // on every turn, so the enriched value is what the model sees.
-        var customInstructions = _options.NoEnvContext
+        _baseCustomInstructions = _options.NoEnvContext
             ? null
             : _environmentDigest.Build(_options, EnvironmentDigest.ShellPlaceholder);
+        var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
         // hang a scripted run. --confirm-tools always overrides this by choosing Always directly.
@@ -82,6 +123,9 @@ public sealed class AgentFactory : IAsyncDisposable
             EnableBash = _options.EnableBash,
             EnableFileWrites = !_options.ReadOnly,
             BashShell = _options.Shell,
+            // The CLI has no opt-out flag: $HOME assignment and destructive home paths are always
+            // refused, even with --confirm-tools never / -y or an "always" confirmation answer.
+            BashHomeGuard = true,
             ShowToolCallsInStream = true,
             EmitStructuredToolUpdates = true,
             ReasoningEffort = _options.ReasoningEffort,
@@ -90,6 +134,7 @@ public sealed class AgentFactory : IAsyncDisposable
             ToolAuthorizationCorrelationId = "SharpCoder.Cli",
             OnCompacting = _ui.Compacting,
             OnCompacted = _ui.Compacted,
+            OnCompactionCheckpointAsync = CompactionCheckpointHook,
         };
         // The CLI defaults to a 1M-token window (the library keeps a conservative 100k default).
         agentOptions.MaxContextTokens = _options.ContextTokens ?? CliOptions.DefaultContextTokens;
@@ -98,26 +143,98 @@ public sealed class AgentFactory : IAsyncDisposable
         if (_options.BashTimeoutMs is { } bashTimeoutMs)
             agentOptions.BashTimeoutMs = bashTimeoutMs;
 
+        // Web tools are independent of the selected chat provider: OLLAMA_API_KEY is the key for
+        // Ollama's cloud web API. Registration is a startup decision; the credential accessor is
+        // called once per invocation, so removing/rotating the variable takes effect immediately.
+        if (_options.WebToolsEnabled)
+        {
+            var webBaseUri = ResolveWebBaseUri(_webBaseUrl);
+            _webBackend = GetWebBackend(webBaseUri);
+            _webTools = OllamaWebToolBundle.Create(_webCredentialAccessor, webBaseUri, _webHandler);
+            foreach (var tool in _webTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
+        // Session artifacts are CLI-only and never relax the workdir confinement of FileTools.
+        if (ArtifactTools is not null)
+        {
+            foreach (var tool in ArtifactTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
 
-        if (customInstructions is not null)
-        {
-            // Substitute the shell the agent actually resolved, so the model knows which command
-            // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
-            var resolved = _agent.ResolvedBashShell ?? _options.Shell.ToString();
-            agentOptions.CustomInstructions = customInstructions.Replace(
-                EnvironmentDigest.ShellPlaceholder, resolved, StringComparison.Ordinal);
-        }
-
-        if (_options.SessionPath is not null)
-            _ui.SessionRestored(session);
+        // Substitute the shell the agent actually resolved, so the model knows which command
+        // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
+        // RefreshCustomInstructions uses the same resolved value after REPL session switches.
+        _resolvedShell = _agent.ResolvedBashShell ?? _options.Shell.ToString();
+        agentOptions.CustomInstructions = ReplaceShellPlaceholder(customInstructions);
 
         return (_agent, session);
     }
 
-    /// <summary>Prints the resolved configuration table.</summary>
-    public void ShowConfiguration() =>
+    private string? ComposeCustomInstructions(string? baseInstructions)
+    {
+        var artifactInstructions = ArtifactTools?.CustomInstructions;
+        if (string.IsNullOrWhiteSpace(artifactInstructions))
+            return baseInstructions;
+        return string.IsNullOrWhiteSpace(baseInstructions)
+            ? artifactInstructions
+            : baseInstructions + Environment.NewLine + Environment.NewLine + artifactInstructions;
+    }
+
+    private string? ReplaceShellPlaceholder(string? instructions) =>
+        instructions is null || _resolvedShell is null
+            ? instructions
+            : instructions.Replace(
+                EnvironmentDigest.ShellPlaceholder, _resolvedShell, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Resolves the host-selected web backend. A malformed override fails startup with an
+    /// actionable message rather than silently falling back to the public endpoint.
+    /// </summary>
+    private static Uri ResolveWebBaseUri(string? webBaseUrl)
+    {
+        var raw = webBaseUrl ?? Environment.GetEnvironmentVariable(OllamaWebToolBundle.BaseUriVariable);
+        if (string.IsNullOrWhiteSpace(raw)) return OllamaWebToolBundle.DefaultBaseUri;
+        // Reject raw whitespace, non-HTTPS spellings, queries, fragments and noncanonical
+        // authority spellings before Uri silently discards or rewrites them. The bundle performs
+        // an independent component-level validation before any request can be sent.
+        if (raw != raw.Trim() ||
+            !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            uri.UserInfo.Length != 0 ||
+            uri.GetComponents(UriComponents.UserInfo | UriComponents.Host | UriComponents.Port,
+                UriFormat.UriEscaped).Contains('@', StringComparison.Ordinal) ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0)
+        {
+            // Never echo the raw environment value: it could carry user info, a query token or
+            // terminal escapes. StartupErrorHints names the variable and the required URL shape.
+            throw new InvalidOperationException(
+                $"{OllamaWebToolBundle.BaseUriVariable} must be a canonical absolute HTTPS URL.");
+        }
+        return uri;
+    }
+
+    /// <summary>
+    /// Derives the display authority from parsed URI components only. <c>OriginalString</c> may
+    /// contain parser-discarded trailing whitespace which must never reach the configuration table.
+    /// </summary>
+    private static string GetWebBackend(Uri baseUri)
+    {
+        var host = baseUri.HostNameType == UriHostNameType.IPv6
+            ? "[" + baseUri.DnsSafeHost + "]"
+            : baseUri.DnsSafeHost;
+        var port = baseUri.IsDefaultPort
+            ? string.Empty
+            : ":" + baseUri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return "https://" + host + port;
+    }
+
+    /// <summary>Prints the resolved configuration table, including managed-session details.</summary>
+    public void ShowConfiguration(ManagedSessionInfo? managedSession = null) =>
         _ui.Configuration(
             model: _options.Model,
             workDirectory: _options.WorkDirectory,
@@ -129,10 +246,18 @@ public sealed class AgentFactory : IAsyncDisposable
             shell: _options.Shell,
             reasoning: _options.ReasoningEffort,
             contextTokens: _options.ContextTokens,
-            savePath: _options.SavePath,
+            managedSession: managedSession,
             resolvedShell: _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,
-            bashTimeoutMs: _options.BashTimeoutMs);
+            bashTimeoutMs: _options.BashTimeoutMs,
+            bashHomeGuard: _agentOptions?.BashHomeGuard ?? true,
+            webToolsEnabled: _options.WebToolsEnabled,
+            webBackend: _webBackend,
+            envFilePath: _options.EnvFilePath,
+            envFileAppliedVariables: _options.EnvFileAppliedVariables,
+            envFileSkippedVariables: _options.EnvFileSkippedVariables,
+            configPath: _options.ConfigPath,
+            configFileLoaded: _options.ConfigFileLoaded);
 
     public async ValueTask DisposeAsync()
     {
@@ -140,5 +265,6 @@ public sealed class AgentFactory : IAsyncDisposable
             await _agent.DisposeAsync().ConfigureAwait(false);
         if (_client is IDisposable disposable)
             disposable.Dispose();
+        _webTools?.Dispose();
     }
 }

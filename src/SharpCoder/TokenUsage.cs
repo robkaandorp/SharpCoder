@@ -27,9 +27,10 @@ namespace SharpCoder;
 /// "Not reported" is deliberately distinguishable from zero: <see cref="CachedInputTokens"/> and
 /// <see cref="ReasoningTokens"/> sum only the calls that actually reported a value, and
 /// <see cref="CachedInputReportedCalls"/> / <see cref="ReasoningReportedCalls"/> say how many calls
-/// did. A provider that never reports cached tokens (Ollama, for example) therefore leaves both the
-/// sum and the counter at zero, while a provider that reports a cached count of zero increments the
-/// counter. Consumers must check the counters before treating a zero sum as a measurement.
+/// did. A provider that does not report cached tokens on a call therefore leaves both the sum and the
+/// counter at zero, while a provider that reports a cached count of zero increments the counter.
+/// Consumers must check the counters before treating a zero sum as a measurement. The Ollama
+/// provider bridge now reports native <c>prompt_eval_cached_count</c> values, including zero.
 /// </para>
 /// <para>
 /// A call that returned no usage information at all still counts in <see cref="Calls"/> (with zero

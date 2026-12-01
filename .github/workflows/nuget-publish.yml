@@ -1,4 +1,4 @@
-name: Build and Publish NuGet Package
+name: Build and Publish NuGet Packages
 
 on:
   push:
@@ -20,7 +20,7 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: '10.0.x' # Targeting .NET 10 as used in the project
+        dotnet-version: '11.0.x' # Targeting .NET 11 as used in the project
         
     - name: Restore dependencies
       run: dotnet restore
@@ -30,6 +30,9 @@ jobs:
       
     - name: Test
       run: dotnet test --configuration Release --no-build --verbosity normal
+
+    - name: Pack CLI tool (validation)
+      run: dotnet pack src/SharpCoder.Cli/SharpCoder.Cli.csproj --configuration Release --no-build -o ./nupkg
 
   publish:
     needs: build-and-test
@@ -45,13 +48,8 @@ jobs:
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: '10.0.x'
+        dotnet-version: '11.0.x'
         
-    - name: Build
-      run: |
-        dotnet build src/SharpCoder/SharpCoder.csproj --configuration Release
-        dotnet build src/SharpCoder.Providers/SharpCoder.Providers.csproj --configuration Release
-
     - name: Set version
       id: version
       run: |
@@ -61,12 +59,35 @@ jobs:
         else
           echo "suffix=--version-suffix beta.${{ github.run_number }}" >> $GITHUB_OUTPUT
         fi
-        
+
+    # Pass the same suffix to build and pack so the CLI's --version banner
+    # (AssemblyInformationalVersion) matches the published package version.
+    - name: Build
+      run: |
+        dotnet build src/SharpCoder/SharpCoder.csproj --configuration Release ${{ steps.version.outputs.suffix }}
+        dotnet build src/SharpCoder.Providers/SharpCoder.Providers.csproj --configuration Release ${{ steps.version.outputs.suffix }}
+        dotnet build src/SharpCoder.Cli/SharpCoder.Cli.csproj --configuration Release ${{ steps.version.outputs.suffix }}
+
     - name: Pack
       run: |
         dotnet pack src/SharpCoder/SharpCoder.csproj --configuration Release --no-build -o ./nupkg ${{ steps.version.outputs.suffix }}
         dotnet pack src/SharpCoder.Providers/SharpCoder.Providers.csproj --configuration Release --no-build -o ./nupkg ${{ steps.version.outputs.suffix }}
-      
+        dotnet pack src/SharpCoder.Cli/SharpCoder.Cli.csproj --configuration Release --no-build -o ./nupkg ${{ steps.version.outputs.suffix }}
+
+    # The CLI is a DotnetTool package. Verify it installs and runs before pushing.
+    - name: Smoke test the .NET tool
+      run: |
+        pkg=$(ls ./nupkg/SharpCoder.Cli.*.nupkg)
+        version=$(basename "$pkg" .nupkg)
+        version=${version#SharpCoder.Cli.}
+        dotnet tool install SharpCoder.Cli --tool-path ./tools --source ./nupkg --version "$version"
+        output=$(./tools/sharpcoder --version)
+        echo "$output"
+        if [[ "$output" != *"$version"* ]]; then
+          echo "::error::Tool reported '$output', expected package version '$version'"
+          exit 1
+        fi
+
     - name: NuGet login (OIDC → temporary API key)
       id: login
       uses: NuGet/login@v1

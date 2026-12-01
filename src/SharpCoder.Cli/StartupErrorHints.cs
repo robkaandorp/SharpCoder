@@ -13,13 +13,16 @@ internal static class StartupErrorHints
         if (string.IsNullOrEmpty(message))
             return null;
 
-        // Missing credentials: name the exact variable(s) to set.
+        // More specific web-backend errors must win so a malformed URL is not mistaken for an
+        // OLLAMA_API_KEY/OLLAMA_URL problem. Missing credentials name their exact variable below.
+        if (Contains(message, "OLLAMA_WEB_URL"))
+            return "Set OLLAMA_WEB_URL to an absolute HTTPS URL, or unset it to use https://ollama.com/.";
         if (Contains(message, "OLLAMA_API_KEY"))
-            return "Set OLLAMA_API_KEY (or choose a different --model provider).";
+            return "Set OLLAMA_API_KEY in the environment or --env <file> (or choose a different --model provider).";
         if (Contains(message, "GH_TOKEN") || Contains(message, "GITHUB_TOKEN"))
-            return "Set GH_TOKEN or GITHUB_TOKEN for the copilot/github providers (or choose a different --model).";
+            return "Set GH_TOKEN or GITHUB_TOKEN in the environment or --env <file> for the copilot/github providers (or choose a different --model).";
         if (Contains(message, "OLLAMA_URL"))
-            return "Check OLLAMA_URL (default: http://localhost:11434).";
+            return "Check OLLAMA_URL in the environment or --env <file> (default: http://localhost:11434).";
 
         // Every shell-resolution failure in BashTools names its preference, pwsh or PowerShell.
         // Matching those (rather than any "bash" mention) avoids false hints for unrelated errors.
@@ -28,7 +31,16 @@ internal static class StartupErrorHints
             return "Use --shell auto (or a shell installed on this machine); see --help for the list.";
 
         if (Contains(message, "Unknown LLM provider") || Contains(message, "LLM_PROVIDER"))
-            return "Check --model and LLM_PROVIDER; see --help for supported provider prefixes.";
+            return "Check --model and LLM_PROVIDER (environment or --env <file>); see --help for supported provider prefixes.";
+
+        if (Contains(message, "--session") || Contains(message, "--save"))
+            return "Managed sessions are automatic; see --help for --home, --no-session-history and /session.";
+
+        if (Contains(message, "SHARPCODER_HOME") || Contains(message, "--home"))
+            return "Check --home or SHARPCODER_HOME; the directory will hold config, sessions and workspaces.json.";
+
+        if (Contains(message, "--config"))
+            return "Check --config and the YAML file; see --help for the supported schema, or use /config save to write the current settings.";
 
         if (Contains(message, "WorkDirectory"))
             return "Check --workdir points to an existing directory.";

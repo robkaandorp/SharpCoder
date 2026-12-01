@@ -139,6 +139,9 @@ public class EnvironmentDigestTests
 
         var withBash = digest.Build(Options(dir.Path, bash: true), EnvironmentDigest.ShellPlaceholder, TestContext.Current.CancellationToken);
         Assert.Contains($"Bash tool: enabled (shell: {EnvironmentDigest.ShellPlaceholder})", withBash);
+        Assert.Contains("Home guard: on", withBash);
+        Assert.Contains("$HOME", withBash);
+        Assert.DoesNotContain("Home guard:", writable);
     }
 
     [Fact]
@@ -203,8 +206,7 @@ public class EnvironmentDigestTests
                 confirmTools: ToolConfirmationMode.Auto,
                 reasoning: null,
                 contextTokens: 200_000,
-                shell: SharpCoder.ShellPreference.Auto,
-                savePath: null);
+                shell: SharpCoder.ShellPreference.Auto);
             return console.Output;
         }
 

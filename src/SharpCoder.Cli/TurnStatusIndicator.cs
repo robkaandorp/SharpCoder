@@ -5,63 +5,88 @@ using Spectre.Console;
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// A small, thread-safe, one-line status channel for a single streaming turn.
+/// A small, thread-safe status channel for a single streaming turn.
 ///
-/// In an interactive terminal it paints a transient line with <c>\r</c> and clears it before
-/// the next rendered widget. In redirected/non-interactive output it stays quiet except for
-/// bounded start/finish notices written through the host's notice callbacks, so piped stdout
-/// remains plain model text. Tests can opt into deterministic generation-status lines through
-/// <see cref="EnableGenerationStatus"/> and simulate a terminal through <see cref="InteractiveOverride"/>.
+/// In an interactive terminal it paints a delayed thinking spinner while the provider is
+/// idle, a two-row transient region for compact Bash tool calls, or a styled one-row preview
+/// for other compact tools, with raw cursor control.
+/// It clears that region before the next rendered widget. In redirected/non-interactive output
+/// it stays quiet except for bounded start/finish notices written through the host's notice
+/// callbacks, so piped stdout remains plain model text. Recording hosts can enable deterministic
+/// generation-status lines through <see cref="EnableGenerationStatus"/> and supply a terminal
+/// profile through <see cref="InteractiveOverride"/>.
 ///
 /// Callbacks may arrive from inside the streaming agent's async enumerator while the render
-/// loop is awaiting the next update. All mutable state is protected by a short lock; the helper
-/// is intended for one active turn at a time and never starts a background task of its own.
+/// loop is awaiting the next update. All mutable state is protected by a short lock; ticks are
+/// explicit calls (from the injected heartbeat port or the update dispatcher) — the indicator
+/// never starts a background task or timer of its own.
 /// </summary>
 internal sealed class TurnStatusIndicator
 {
     private const string CompactingLabel = "↻ compacting context…";
-    private static readonly TimeSpan ToolStatusRefresh = TimeSpan.FromSeconds(1);
+    private const string ThinkingLabel = "thinking…";
+
+    /// <summary>Wait before painting a spinner while the agent is waiting or generating.</summary>
+    internal static readonly TimeSpan DefaultThinkingDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Shared frame interval for the thinking spinner, streaming heartbeat, and in-flight tool
+    /// spinner. Generation/compaction elapsed counters still use their one-second refresh.
+    /// </summary>
+    internal static readonly TimeSpan SpinnerFrameInterval = TimeSpan.FromMilliseconds(80);
+
     private const int MaxToolLabelLength = 120;
     private const int StatusFramePrefixWidth = 20;
+    private const int MinTwoRowWidth = 60;
 
     private readonly IAnsiConsole _console;
     private readonly Func<DateTimeOffset> _clock;
     private readonly TimeSpan _refreshInterval;
+    private readonly TimeSpan _thinkingDelay;
     private readonly object _gate;
 
     private StatusKind _kind;
     private DateTimeOffset _startedAt;
     private DateTimeOffset _lastPaintAt;
+    private DateTimeOffset _idleSince;
     private long _chars;
     private long _lastChars;
     private int _lastSeconds = -1;
     private int _lastLength;
     private bool _linePainted;
     private bool _paused;
+    private bool _thinking;
     private int _promptPauseCount;
     private string? _toolLabel;
+    private BashToolStart? _bash;
+    private CompactToolStart? _compact;
     private int _toolFrame;
+    private int _thinkingFrame;
     private bool _toolNoticeWritten;
+    private int _regionRows = 1;
+    private int _regionWidth;
 
     public TurnStatusIndicator(
         IAnsiConsole console,
         Func<DateTimeOffset>? clock = null,
         TimeSpan? refreshInterval = null,
-        object? outputGate = null)
+        object? outputGate = null,
+        TimeSpan? thinkingDelay = null)
     {
         _console = console ?? throw new ArgumentNullException(nameof(console));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _refreshInterval = refreshInterval ?? TimeSpan.FromSeconds(1);
+        _thinkingDelay = thinkingDelay ?? DefaultThinkingDelay;
         _gate = outputGate ?? new object();
     }
 
     /// <summary>
-    /// Records generation status in non-interactive/recorded output. Production never enables
-    /// this: it exists so a deterministic test can observe the status without a timer.
+    /// Records generation status in non-interactive/recorded output. The production CLI never
+    /// enables it; a recording harness can observe status without any timer.
     /// </summary>
     public bool EnableGenerationStatus { get; init; }
 
-    /// <summary>Overrides terminal detection for deterministic tests.</summary>
+    /// <summary>Overrides terminal capability detection at the composition boundary.</summary>
     public bool? InteractiveOverride { get; init; }
 
     /// <summary>
@@ -91,6 +116,22 @@ internal sealed class TurnStatusIndicator
     public bool IsInteractive =>
         InteractiveOverride ?? _console.Profile.Capabilities.Interactive;
 
+    /// <summary>
+    /// True when compact Bash calls may reserve a two-row transient region. The injected console's
+    /// interactive/ANSI capabilities are authoritative: they work when a PTY-backed console is
+    /// supplied even if the process's global stdout is redirected by a host or test runner.
+    /// </summary>
+    private bool CanUseMultiRowRegion =>
+        IsInteractive &&
+        _console.Profile.Capabilities.Ansi &&
+        _console.Profile.Width >= MinTwoRowWidth;
+
+    /// <summary>True when a one-row compact tool preview can use ANSI colors and cursor repaints.</summary>
+    private bool CanUseStyledToolRegion =>
+        IsTransient &&
+        _console.Profile.Capabilities.Ansi &&
+        _console.Profile.Width >= 40;
+
     /// <summary>True while an independently rendered interactive prompt owns the terminal.</summary>
     public bool IsPromptPaused
     {
@@ -99,12 +140,76 @@ internal sealed class TurnStatusIndicator
 
     private bool PromptPaused => _promptPauseCount > 0;
 
+    /// <summary>The start of the current eligible idle period, or MaxValue when none exists.</summary>
+    internal DateTimeOffset IdleSince
+    {
+        get { lock (_gate) return _idleSince; }
+    }
+
+    /// <summary>Preserves an idle deadline across overlapping priority-status callbacks.</summary>
+    internal void RestoreIdle(DateTimeOffset idleSince)
+    {
+        lock (_gate)
+        {
+            if (idleSince < _idleSince)
+                _idleSince = idleSince;
+        }
+    }
+
+    /// <summary>Prepares a fresh turn without emitting any transient output.</summary>
+    public void ResetForTurn(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            ClearTransientRegion();
+            Reset();
+            StartIdleCore(now);
+        }
+    }
+
+    /// <summary>
+    /// Starts/restarts the idle timer after rendered output or a tool round, while a provider
+    /// request is outstanding. An active spinner is left alone so repaints do not reset its delay.
+    /// </summary>
+    public void NoteWaiting(DateTimeOffset? now = null)
+    {
+        lock (_gate)
+            StartIdleCore(now ?? _clock());
+    }
+
+    /// <summary>
+    /// Erases the transient spinner and optionally starts the idle timer again before a newly
+    /// rendered widget, text block, or tool-call status takes ownership of the terminal.
+    /// </summary>
+    private void ClearThinkingCore(DateTimeOffset now, bool restartIdle)
+    {
+        if (_thinking)
+        {
+            _thinking = false;
+            if (IsTransient)
+                ClearTransientRegion();
+        }
+        if (restartIdle)
+            StartIdleCore(now);
+        else
+            _idleSince = DateTimeOffset.MaxValue;
+    }
+
+    private void StartIdleCore(DateTimeOffset now)
+    {
+        if (!IsTransient || PromptPaused || _thinking)
+            return;
+        _idleSince = now;
+        _paused = false;
+    }
+
     /// <summary>Shows an elapsed compaction indicator, taking priority over generation progress.</summary>
     public void BeginCompaction()
     {
         lock (_gate)
         {
             var now = _clock();
+            ClearThinkingCore(now, restartIdle: false);
             _kind = StatusKind.Compacting;
             _startedAt = now;
             _lastPaintAt = DateTimeOffset.MinValue;
@@ -126,21 +231,35 @@ internal sealed class TurnStatusIndicator
         lock (_gate)
         {
             if (IsTransient)
-                ClearTransientLine();
+                ClearTransientRegion();
+            var idleSince = _idleSince;
             Reset();
+            _idleSince = idleSince;
+            _paused = false;
         }
     }
 
     /// <summary>
-    /// Shows an in-flight tool call immediately and starts a low-frequency elapsed spinner. No
-    /// permanent line is written for compact/raw output; only the transient cursor line is used.
+    /// Shows an in-flight tool call immediately and starts the shared 80 ms spinner. No
+    /// permanent line is written for compact/raw output; only transient cursor output is used.
     /// </summary>
-    public void BeginToolCall(string label)
+    public void BeginToolCall(string label) => BeginToolCall(label, null);
+
+    /// <summary>
+    /// Shows an in-flight tool call. A compact Bash call can reserve a two-row preview that
+    /// mirrors its final two-line result; other compact tools reserve a styled one-row preview
+    /// shaped like their finished result. Callers without a preview use the bounded plain-text
+    /// spinner.
+    /// </summary>
+    public void BeginToolCall(string label, ToolCallStart? start)
     {
         lock (_gate)
         {
             var now = _clock();
+            ClearThinkingCore(now, restartIdle: false);
             _toolLabel = TruncateToolLabel(label, _console.Profile.Width);
+            _bash = start as BashToolStart;
+            _compact = start as CompactToolStart;
             _toolFrame = 0;
             _toolNoticeWritten = false;
             _kind = StatusKind.ToolCall;
@@ -148,14 +267,16 @@ internal sealed class TurnStatusIndicator
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
-            if (!PromptPaused)
-                _paused = false;
-            else
+            _regionRows = UseBashRegion(_bash) ? 2 : 1;
+            _regionWidth = 0;
+            if (PromptPaused)
                 return; // An interactive prompt owns the terminal; do not paint a tool frame.
+            _paused = false;
+            Paint(now, force: true);
         }
     }
 
-    /// <summary>Clears the in-flight tool status without discarding generation progress.</summary>
+    /// <summary>Clears the in-flight tool status and suppresses the idle spinner until re-armed.</summary>
     public void EndToolCall()
     {
         lock (_gate)
@@ -163,18 +284,23 @@ internal sealed class TurnStatusIndicator
             if (_kind != StatusKind.ToolCall)
                 return;
             if (IsTransient)
-                ClearTransientLine();
-            // Restore the cumulative generation counter after the tool line is erased.
-            _kind = _chars > 0 ? StatusKind.Generating : StatusKind.None;
+                ClearTransientRegion();
+            _kind = StatusKind.None;
             _toolLabel = null;
+            _bash = null;
+            _compact = null;
             _toolNoticeWritten = false;
-            _lastPaintAt = _clock();
+            _regionRows = 1;
+            _regionWidth = 0;
+            var now = _clock();
+            _lastPaintAt = now;
+            _idleSince = DateTimeOffset.MaxValue;
         }
     }
 
     /// <summary>
-    /// Starts a zero-character generation status at turn start, so a provider that has not yet
-    /// streamed its first token still shows elapsed time. Returns whether a status was started.
+    /// Starts the recorded generation status (enabled only by a recording harness). Returns
+    /// whether a status was started; the recorded channel uses a one-second refresh interval.
     /// </summary>
     public bool BeginGeneration()
     {
@@ -184,42 +310,50 @@ internal sealed class TurnStatusIndicator
         {
             if (PromptPaused || _kind != StatusKind.None)
                 return false;
+            var now = _clock();
+            ClearThinkingCore(now, restartIdle: true);
             _kind = StatusKind.Generating;
-            _startedAt = _clock();
+            _startedAt = now;
             _lastPaintAt = DateTimeOffset.MinValue;
             _lastSeconds = -1;
             _lastChars = -1;
             _paused = false;
-            Paint(_startedAt, force: true);
+            Paint(now, force: true);
             return true;
         }
     }
 
     /// <summary>
-    /// Counts a generated text delta, even when its markdown is buffered. A zero-length call
-    /// repaints an existing status after another output channel has cleared the line.
+    /// Counts a generated text delta, even when its markdown is buffered, and clears/re-arms
+    /// the transient idle spinner. Zero-length calls are ignored.
     /// </summary>
     public void NoteText(int chars)
     {
-        if (!EnableGenerationStatus || chars < 0)
+        if (chars <= 0)
             return;
 
         lock (_gate)
         {
+            // Every generated delta is new work. Clear the idle spinner and start its delay again,
+            // even when recorded generation progress is disabled in production.
+            var now = _clock();
+            ClearThinkingCore(now, restartIdle: true);
             if (PromptPaused)
             {
-                // Count text that arrives while a prompt owns the screen, but never repaint it.
-                _chars += chars;
+                if (EnableGenerationStatus)
+                    _chars += chars;
                 _paused = true;
                 return;
             }
+            if (!EnableGenerationStatus)
+                return;
             if (_kind is StatusKind.Compacting or StatusKind.ToolCall)
                 return; // Compaction and tool execution keep priority until their end callbacks.
             if (_kind == StatusKind.None)
                 BeginGeneration();
             _chars += chars;
-            _paused = false;
-            Paint(_clock(), force: true);
+            _idleSince = now;
+            Paint(now, force: true);
         }
     }
 
@@ -228,27 +362,56 @@ internal sealed class TurnStatusIndicator
     {
         lock (_gate)
         {
-            if (_kind == StatusKind.None || _paused || PromptPaused)
+            if (PromptPaused)
                 return;
             var now = _clock();
-            if (_kind == StatusKind.ToolCall)
-                _toolFrame++;
-            Paint(now, force: false, intervalOverride: _kind == StatusKind.ToolCall ? ToolStatusRefresh : null);
+            var toolOrCompaction = _kind is StatusKind.Compacting or StatusKind.ToolCall;
+            if (toolOrCompaction)
+            {
+                if (_kind == StatusKind.ToolCall)
+                    _toolFrame++;
+                Paint(now, force: false, intervalOverride: SpinnerFrameInterval);
+            }
+            // The deterministic, recorded generation counter still uses its one-second refresh.
+            else if (_kind == StatusKind.Generating && EnableGenerationStatus)
+            {
+                Paint(now, force: false);
+                return;
+            }
+            if (toolOrCompaction)
+                return;
+            var idleElapsed = _idleSince == DateTimeOffset.MaxValue
+                ? TimeSpan.Zero
+                : now - _idleSince;
+            if (!IsTransient || _idleSince == DateTimeOffset.MaxValue ||
+                idleElapsed < _thinkingDelay ||
+                (_kind != StatusKind.None && EnableGenerationStatus))
+                return;
+            _paused = false;
+            _thinkingFrame++;
+            if (now - _lastPaintAt < SpinnerFrameInterval && _thinking &&
+                idleElapsed >= _thinkingDelay + SpinnerFrameInterval)
+                return;
+            PaintThinkingFrame(now);
         }
     }
 
     /// <summary>
-    /// Hides the transient line before a structured tool widget or final markdown block, while
-    /// preserving the cumulative character count so subsequent text can recreate the status.
+    /// Hides the transient line before a structured tool widget or final markdown block while
+    /// preserving the cumulative character count. Optionally re-arms a fresh idle delay.
     /// </summary>
-    public void Pause()
+    public void Pause(bool restartIdle = false)
     {
         lock (_gate)
         {
-            if (IsTransient)
-                ClearTransientLine();
+            var now = _clock();
+            var hadThinkingFrame = _thinking;
+            ClearThinkingCore(now, restartIdle: false);
+            if (!hadThinkingFrame && IsTransient)
+                ClearTransientRegion();
+            _idleSince = restartIdle ? now : DateTimeOffset.MaxValue;
             _paused = true;
-            _lastPaintAt = _clock();
+            _lastPaintAt = now;
         }
     }
 
@@ -260,8 +423,10 @@ internal sealed class TurnStatusIndicator
     {
         lock (_gate)
         {
+            var now = _clock();
+            ClearThinkingCore(now, restartIdle: false);
             if (_promptPauseCount == 0 && IsTransient)
-                ClearTransientLine();
+                ClearTransientRegion();
             _promptPauseCount++;
             _paused = true;
         }
@@ -275,7 +440,15 @@ internal sealed class TurnStatusIndicator
             if (_promptPauseCount > 0)
                 _promptPauseCount--;
             if (_promptPauseCount == 0)
+            {
                 _paused = false;
+                _idleSince = _clock();
+                // The prompt erased the live region. Recreate the styled preview as soon as
+                // "yes"/"all" is answered, without waiting for the next heartbeat.
+                if (_kind == StatusKind.ToolCall && IsTransient &&
+                    (_bash is not null || _compact is not null))
+                    Paint(_clock(), force: true);
+            }
         }
     }
 
@@ -287,8 +460,9 @@ internal sealed class TurnStatusIndicator
             // Clear is an end-of-turn operation: no independently rendered prompt may still own
             // the terminal. Restore the normal clear semantics even if a callback was unbalanced.
             _promptPauseCount = 0;
+            _thinking = false;
             if (IsTransient)
-                ClearTransientLine();
+                ClearTransientRegion();
             Reset();
         }
     }
@@ -298,7 +472,7 @@ internal sealed class TurnStatusIndicator
         if (PromptPaused || _paused)
             return;
         // Callers use force for freshly started state and text-count changes. An ordinary
-        // pause is only released by a subsequent explicit status update, not by a heartbeat.
+        // pause is released by NoteWaiting when it starts the next idle period.
         var elapsed = now - _startedAt;
         if (elapsed < TimeSpan.Zero)
             elapsed = TimeSpan.Zero;
@@ -313,22 +487,14 @@ internal sealed class TurnStatusIndicator
                        _kind != StatusKind.ToolCall)))
             return;
 
-        var label = _kind switch
-        {
-            StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
-            StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel}",
-            _ => $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s",
-        };
-
         if (IsTransient)
         {
-            var clear = _lastLength > label.Length
-                ? new string(' ', _lastLength - label.Length)
-                : string.Empty;
-            // label contains only fixed text and invariant numbers — no markup injection surface.
-            TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}");
-            _linePainted = true;
-            _lastLength = Math.Max(_lastLength, label.Length);
+            if (_kind == StatusKind.ToolCall && _bash is not null && _regionRows == 2)
+                PaintBashRegion(elapsed, first: !_linePainted);
+            else if (_kind == StatusKind.ToolCall && _compact is not null && CanUseStyledToolRegion)
+                PaintCompactToolRegion(elapsed);
+            else
+                PaintOneLine(now, seconds);
         }
         else if (_kind == StatusKind.ToolCall && !_toolNoticeWritten)
         {
@@ -340,7 +506,7 @@ internal sealed class TurnStatusIndicator
         else if (_kind != StatusKind.ToolCall &&
                  EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
         {
-            _console.MarkupLine($"[dim]{Markup.Escape(label)}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]{Markup.Escape(StatusLabel(now, seconds))}[/]");
         }
 
         _lastPaintAt = now;
@@ -348,14 +514,106 @@ internal sealed class TurnStatusIndicator
         _lastChars = _chars;
     }
 
-    private void ClearTransientLine()
+    private void PaintThinkingFrame(DateTimeOffset now)
+    {
+        var label = $"{SpinnerFrames[_thinkingFrame % SpinnerFrames.Length]} {ThinkingLabel}";
+        var clear = _lastLength > label.Length
+            ? new string(' ', _lastLength - label.Length)
+            : string.Empty;
+        TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}");
+        _thinking = true;
+        _lastPaintAt = now;
+        _linePainted = true;
+        _regionRows = 1;
+        _regionWidth = Math.Max(_regionWidth, label.Length);
+        _lastLength = Math.Max(_lastLength, label.Length);
+    }
+
+    private void PaintOneLine(DateTimeOffset now, int seconds)
+    {
+        var label = StatusLabel(now, seconds);
+        var clear = _lastLength > label.Length
+            ? new string(' ', _lastLength - label.Length)
+            : string.Empty;
+        // label contains only fixed text and invariant numbers — no markup injection surface.
+        TerminalStatusWriter.WriteFrame(_console, $"{label}{clear}");
+        _linePainted = true;
+        _regionRows = 1;
+        _regionWidth = Math.Max(_regionWidth, label.Length);
+        _lastLength = Math.Max(_lastLength, label.Length);
+    }
+
+    private void PaintBashRegion(TimeSpan elapsed, bool first)
+    {
+        var lines = BashToolLineFormatter.Busy(
+            elapsed,
+            _bash!.TimeoutMs,
+            _bash.TimeoutIsDefault,
+            _bash.Command,
+            _console.Profile.Width,
+            SpinnerFrames[_toolFrame % SpinnerFrames.Length]);
+        var region = new[] { lines.SummaryAnsi, lines.CommandAnsi };
+        if (first)
+        {
+            TerminalStatusWriter.BeginRegion(_console, region, _console.Profile.Capabilities.ColorSystem);
+            _regionWidth = Math.Max(
+                ToolDisplayFormatters.CellWidth(lines.SummaryPlain),
+                ToolDisplayFormatters.CellWidth(lines.CommandPlain));
+        }
+        else
+        {
+            TerminalStatusWriter.RepaintRegion(
+                _console, region, _regionWidth, _console.Profile.Capabilities.ColorSystem);
+            _regionWidth = Math.Max(_regionWidth, Math.Max(
+                ToolDisplayFormatters.CellWidth(lines.SummaryPlain),
+                ToolDisplayFormatters.CellWidth(lines.CommandPlain)));
+        }
+        _linePainted = true;
+        _lastLength = _regionWidth;
+    }
+
+    /// <summary>
+    /// Repaints one transient compact tool line with the same two-column layout and colors as
+    /// the permanent result, using raw ANSI frames so heartbeats never add a linefeed.
+    /// </summary>
+    private void PaintCompactToolRegion(TimeSpan elapsed)
+    {
+        var line = CompactToolLineFormatter.Busy(
+            elapsed,
+            _compact!,
+            _console.Profile.Width,
+            SpinnerFrames[_toolFrame % SpinnerFrames.Length]);
+        TerminalStatusWriter.WriteFrame(
+            _console, line.Ansi, _console.Profile.Capabilities.ColorSystem);
+        _linePainted = true;
+        _regionRows = 1;
+        var width = ToolDisplayFormatters.CellWidth(line.Plain);
+        _regionWidth = Math.Max(_regionWidth, width);
+        _lastLength = Math.Max(_lastLength, width);
+    }
+
+    private string StatusLabel(DateTimeOffset now, int seconds) => _kind switch
+    {
+        StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
+        StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel}",
+        _ => $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s",
+    };
+
+    private void ClearTransientRegion()
     {
         if (!_linePainted || PromptPaused)
             return;
 
-        TerminalStatusWriter.ClearLine(_console, _lastLength);
+        var rows = _regionRows;
+        TerminalStatusWriter.ClearRegion(_console, rows, Math.Max(_lastLength, _regionWidth));
         _linePainted = false;
         _lastLength = 0;
+        _regionWidth = 0;
+        // Preserve the active Bash region's row count: a prompt can clear and repaint it during
+        // authorization without downgrading later heartbeats to the generic one-line spinner.
+        // Compact previews always use one row, so the same reset is harmless for them.
+        if (_kind != StatusKind.ToolCall || _bash is null)
+            _regionRows = 1;
     }
 
     private void Reset()
@@ -368,10 +626,20 @@ internal sealed class TurnStatusIndicator
         _lastSeconds = -1;
         _paused = false;
         _toolLabel = null;
+        _bash = null;
+        _compact = null;
         _toolNoticeWritten = false;
+        _thinking = false;
+        _thinkingFrame = 0;
+        _idleSince = DateTimeOffset.MaxValue;
+        _regionRows = 1;
+        _regionWidth = 0;
         if (!_linePainted)
             _lastLength = 0;
     }
+
+    private bool UseBashRegion(BashToolStart? bash) =>
+        bash is not null && IsTransient && CanUseMultiRowRegion;
 
     private static string TruncateToolLabel(string label, int consoleWidth)
     {

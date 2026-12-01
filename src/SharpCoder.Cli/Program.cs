@@ -22,45 +22,104 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        var console = AnsiConsole.Console;
 
         CliOptions options;
+        ConfigLoadResult? config = null;
+        SharpCoderHome home = new(SharpCoderHome.DefaultPath, SharpCoderHomeSource.Default);
         try
         {
-            var parsed = CliOptions.Parse(args);
+            // A command-line env file can supply SHARPCODER_HOME, so apply it before resolving
+            // the home and loading the default YAML config. Config env files are loaded below.
+            var cliEnvPath = EnvFile.FindCommandLinePath(args);
+            var cliEnvFile = cliEnvPath is null ? null : EnvFile.Load(cliEnvPath);
+            home = SharpCoderHome.Resolve(args);
+            config = ConfigFile.LoadFromCommandLine(
+                args,
+                path => ConfigFile.ResolveConfigPath(path, home.Path));
+
+            // Config values become CLI defaults; explicit command-line flags later in the array win.
+            var envFile = cliEnvFile ?? ConfigFile.LoadEnvironment(args, config);
+            var noSessionHistory = SharpCoderHome.IsTruthy(
+                Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable));
+            var configArgs = config?.File?.ToCliArgs() ?? Array.Empty<string>();
+            var combinedArgs = configArgs.Concat(args).ToArray();
+            var parsed = CliOptions.Parse(
+                combinedArgs,
+                Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable),
+                envFile,
+                config,
+                home,
+                noSessionHistory,
+                Environment.GetEnvironmentVariable(SharpCoderHome.SessionRetentionDaysVariable),
+                Environment.GetEnvironmentVariable(SharpCoderHome.SessionMaxCheckpointsVariable));
             if (parsed is null)
             {
-                Console.WriteLine(CliOptions.HelpText);
+                SpectreWidgets.WriteTextLine(console, CliOptions.HelpText);
                 return 0;
             }
             options = parsed;
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException or IOException or
+                                       UnauthorizedAccessException or NotSupportedException or
+                                       System.Security.SecurityException)
         {
-            AnsiConsole.MarkupLine($"[red]error:[/] {Markup.Escape(ex.Message)}");
-            AnsiConsole.MarkupLine("[dim]Try 'SharpCoder.Cli --help'.[/]");
+            SpectreWidgets.WriteMarkupLine(console, $"[red]error:[/] {Markup.Escape(ex.Message)}");
+            if (StartupErrorHints.For(ex.Message) is { } hint)
+                SpectreWidgets.WriteMarkupLine(console, $"[dim]hint: {Markup.Escape(hint)}[/]");
+            SpectreWidgets.WriteMarkupLine(console, "[dim]Try 'SharpCoder.Cli --help'.[/]");
             return 2;
         }
 
         if (options.ShowVersion)
         {
-            Console.WriteLine($"SharpCoder.Cli {Version}");
+            SpectreWidgets.WriteTextLine(console, $"SharpCoder.Cli {Version}");
             return 0;
         }
 
         var ui = new ConsoleUi
         {
+            RenderConsole = console,
             MarkdownMode = options.Markdown,
             VerboseToolResults = options.VerboseToolResults,
+            DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
+            EnableCursorVisibility = options.HideCursor,
+            // Only the outer composition owns real time: each turn gets a PeriodicTimer port.
+            HeartbeatFactory = new PeriodicTimerHeartbeatFactory(TurnStatusIndicator.SpinnerFrameInterval),
         };
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);
 
-        await using var factory = new AgentFactory(options, ui);
+        var configManager = new ConfigManager(
+            options,
+            ui,
+            config,
+            args,
+            path => ConfigFile.ResolveConfigPath(path, home.Path));
+        using var sessions = new SessionManager(home, options, Version)
+        {
+            WarningSink = ui.Warning,
+        };
+        var artifactTools = new SessionArtifactTools(sessions, options);
+        var sessionCommands = new SessionCommandHandler(
+            sessions, ui, options.ContextTokens, artifactTools);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
+        await using var factory = new AgentFactory(options, ui)
+        {
+            // The manager reads its active session on every notification, so REPL switches are
+            // never followed by a checkpoint written into the previous session's folder.
+            CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
+            ArtifactTools = artifactTools,
+        };
 
         CodingAgent agent;
         AgentSession session;
+        ManagedSession active;
         try
         {
-            (agent, session) = await factory.CreateAsync().ConfigureAwait(false);
+            // Resolve managed state before any provider credentials or clients are touched.
+            active = await sessions.LoadOrCreateAsync().ConfigureAwait(false);
+            (agent, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -70,29 +129,46 @@ internal static class Program
             return 1;
         }
 
-        factory.ShowConfiguration();
-        AnsiConsole.WriteLine();
+        factory.ShowConfiguration(active.Info);
+        ui.SessionActive(active.Info, session);
+        SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
-        // Ctrl+C cancels the in-flight turn; at an idle prompt it saves (if --save) and exits.
+        // Ctrl+C cancels the in-flight turn; at an idle prompt it finalizes latest.json and exits.
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true; // never let the runtime kill us mid-write
-            var active = _activeTurn;
-            if (active is { IsCancellationRequested: false })
+            var turn = _activeTurn;
+            if (turn is { IsCancellationRequested: false })
             {
+                // Show the cursor while cancellation is reported; the turn's finally and the
+                // normal process-exit hook restore it again if control returns to the REPL.
+                ui.RestoreCursor();
                 ui.Info("cancelling…");
-                active.Cancel();
+                turn.Cancel();
             }
             else
             {
-                SaveSessionToDisk(ui, session, options.SavePath);
+                SaveLatestToDisk(ui, sessions);
+                ui.RestoreCursor();
+                sessions.Dispose();
                 Environment.Exit(0);
             }
         };
 
-        return options.Command == Command.Run
-            ? await RunOnceAsync(agent, session, options, ui).ConfigureAwait(false)
-            : await ChatAsync(agent, session, options, ui).ConfigureAwait(false);
+        int exitCode;
+        try
+        {
+            exitCode = options.Command == Command.Run
+                ? await RunOnceAsync(agent, options, ui, sessions, factory).ConfigureAwait(false)
+                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory)
+                    .ConfigureAwait(false);
+        }
+        finally
+        {
+            SaveLatestToDisk(ui, sessions);
+            ui.RestoreCursor();
+        }
+        return exitCode;
     }
 
     private static readonly string Version = (
@@ -101,54 +177,110 @@ internal static class Program
         ?? "0.0.0").Split('+')[0];
 
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
-    private static async Task<int> RunOnceAsync(CodingAgent agent, AgentSession session, CliOptions options, ConsoleUi ui)
+    private static async Task<int> RunOnceAsync(
+        CodingAgent agent,
+        CliOptions options,
+        ConsoleUi ui,
+        SessionManager sessions,
+        AgentFactory factory)
     {
-        var exitCode = await ExecuteTurnAsync(agent, session, options.Task!, ui).ConfigureAwait(false);
-        // One-shot runs have no REPL to be noisy in, but keep the confirmation for consistency.
-        await SaveSessionAsync(ui, session, options.SavePath).ConfigureAwait(false);
+        var hideCursor = ui.BeginCursorHiddenTurn();
+        int exitCode;
+        try
+        {
+            factory.RefreshCustomInstructions();
+            exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+            // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
+            await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
+        }
+        finally
+        {
+            ui.EndCursorHiddenTurn(hideCursor);
+        }
         return exitCode;
     }
 
     /// <summary>The interactive REPL.</summary>
-    private static async Task<int> ChatAsync(CodingAgent agent, AgentSession session, CliOptions options, ConsoleUi ui)
+    private static async Task<int> ChatAsync(
+        CodingAgent agent,
+        CliOptions options,
+        ConsoleUi ui,
+        ConfigManager config,
+        SessionManager sessions,
+        SessionCommandHandler sessionCommands,
+        AgentFactory factory)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
         {
-            await ExecuteTurnAsync(agent, session, initial, ui).ConfigureAwait(false);
-            await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+            var hideCursor = ui.BeginCursorHiddenTurn();
+            try
+            {
+                factory.RefreshCustomInstructions();
+                await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
+            }
+            finally
+            {
+                ui.EndCursorHiddenTurn(hideCursor);
+            }
         }
 
         ui.Info("Interactive session — /help for commands, /exit to quit.");
-        AnsiConsole.WriteLine();
+        SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
         while (true)
         {
-            AnsiConsole.Markup("[green]❯[/] ");
-            var line = Console.ReadLine();
+            ui.WriteReplPrompt();
+            ui.BeginReplInput();
+            string? line = null;
+            try
+            {
+                // High-level Spectre prompts repaint their own prompt line and reprompt on
+                // invalid input; the REPL needs piped stdin/EOF and the custom ANSI input row.
+                // Single-key prompts use IAnsiConsoleInput.ReadKey in their own adapters.
+                line = Console.ReadLine();
+            }
+            finally
+            {
+                // Only Enter creates a new echoed row; EOF should not add a blank separator.
+                ui.EndReplInput(line is not null);
+            }
             if (line is null) // Ctrl+D / end of redirected input
             {
-                AnsiConsole.WriteLine();
+                SpectreWidgets.WriteBlankLine(ui.RenderConsole);
                 break;
             }
 
             var input = line.Trim();
-            if (input.Length == 0)
-                continue;
-
-            if (input.StartsWith('/'))
+            var hideCursor = ui.BeginCursorHiddenTurn();
+            try
             {
-                if (await HandleSlashCommandAsync(input, ui, session, options).ConfigureAwait(false))
-                    break;
-                continue;
-            }
+                if (input.Length == 0)
+                    continue;
 
-            await ExecuteTurnAsync(agent, session, input, ui).ConfigureAwait(false);
-            // Per-turn autosaves are silent; an explicit /save still reports the path.
-            await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+                if (input.StartsWith('/'))
+                {
+                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
+                            .ConfigureAwait(false))
+                        break;
+                    continue;
+                }
+
+                // Session switches replace the active AgentSession and artifact folder; refresh
+                // both before the next model turn.
+                factory.RefreshCustomInstructions();
+                await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                // Managed per-turn saves are silent; /save is gone because persistence is automatic.
+                await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
+            }
+            finally
+            {
+                ui.EndCursorHiddenTurn(hideCursor);
+            }
         }
 
-        await SaveSessionAsync(ui, session, options.SavePath, announce: false).ConfigureAwait(false);
+        await SaveLatestAsync(ui, sessions).ConfigureAwait(false);
         return 0;
     }
 
@@ -177,7 +309,7 @@ internal static class Program
         }
         catch (OperationCanceledException)
         {
-            AnsiConsole.WriteLine();
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
             ui.Info("cancelled.");
             return 130;
         }
@@ -193,7 +325,11 @@ internal static class Program
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
-    private static async Task<bool> HandleSlashCommandAsync(string input, ConsoleUi ui, AgentSession session, CliOptions options)
+    private static async Task<bool> HandleSlashCommandAsync(
+        string input,
+        ConsoleUi ui,
+        ConfigManager config,
+        SessionCommandHandler sessionCommands)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -214,24 +350,29 @@ internal static class Program
                 ui.Clear();
                 return false;
 
-            case "/session":
-                ui.ShowSessionStats(session, options.ContextTokens, ConsoleUi.DefaultCompactionThreshold);
+            case "/new":
+                await sessionCommands.HandleNewAsync(arg).ConfigureAwait(false);
                 return false;
 
+            case "/fork":
+                await sessionCommands.HandleForkAsync(arg).ConfigureAwait(false);
+                return false;
+
+            case "/session":
+                await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
+                return false;
+
+            case "/config":
+                return HandleConfigCommand(arg, ui, config);
+
             case "/markdown":
-                return HandleMarkdownCommand(arg, ui);
+                return HandleMarkdownCommand(arg, ui, config);
 
             case "/verbose":
-                return HandleVerboseCommand(arg, ui);
+                return HandleVerboseCommand(arg, ui, config);
 
             case "/save":
-                var target = arg ?? options.SavePath;
-                if (target is null)
-                {
-                    ui.Error("no path given — usage: /save <path> (or pass --save at startup)");
-                    return false;
-                }
-                await SaveSessionAsync(ui, session, target).ConfigureAwait(false);
+                ui.Error("/save was removed — managed sessions are saved automatically; see /session");
                 return false;
 
             default:
@@ -240,8 +381,38 @@ internal static class Program
         }
     }
 
+    /// <summary>Handles /config and /config save [file].</summary>
+    private static bool HandleConfigCommand(string? arg, ConsoleUi ui, ConfigManager config)
+    {
+        var parts = arg?.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries) ?? [];
+        var verb = parts.Length > 0 ? parts[0].ToLowerInvariant() : null;
+        var filename = parts.Length > 1 ? parts[1].Trim() : null;
+        try
+        {
+            if (verb is null)
+            {
+                config.Show();
+                return false;
+            }
+            if (verb == "save")
+            {
+                config.Save(string.IsNullOrWhiteSpace(filename) ? null : filename);
+                return false;
+            }
+            ui.Error($"unknown /config command '{verb}' — use /config or /config save [file]");
+            return false;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
+                                   IOException or UnauthorizedAccessException or NotSupportedException or
+                                   YamlDotNet.Core.YamlException)
+        {
+            ui.Error(ex.Message);
+            return false;
+        }
+    }
+
     /// <summary>Handles /markdown [auto|live|full|raw].</summary>
-    private static bool HandleMarkdownCommand(string? arg, ConsoleUi ui)
+    private static bool HandleMarkdownCommand(string? arg, ConsoleUi ui, ConfigManager config)
     {
         if (string.IsNullOrWhiteSpace(arg))
         {
@@ -262,12 +433,13 @@ internal static class Program
                 return false;
         }
 
+        config.MarkLive("markdown");
         ui.Info($"markdown mode: {ui.MarkdownMode.ToString().ToLowerInvariant()}");
         return false;
     }
 
     /// <summary>Handles /verbose [on|off]: compact one-liners vs full tool-call panels.</summary>
-    private static bool HandleVerboseCommand(string? arg, ConsoleUi ui)
+    private static bool HandleVerboseCommand(string? arg, ConsoleUi ui, ConfigManager config)
     {
         if (string.IsNullOrWhiteSpace(arg))
         {
@@ -288,43 +460,58 @@ internal static class Program
                 return false;
         }
 
+        config.MarkLive("verbose");
         ui.Info($"tool display: {(ui.VerboseToolResults ? "verbose (full panels)" : "compact (one line)")}");
         return false;
     }
 
     /// <summary>
-    /// Saves the session atomically. <paramref name="announce"/> is false for per-turn autosaves
-    /// (they happen after every REPL turn and would otherwise flood the transcript); an explicit
-    /// <c>/save</c> keeps the confirmation line.
+    /// Silently replaces the managed session's <c>latest.json</c> after a completed turn and
+    /// appends a bounded turn event. Errors are reported through widgets but never turn a
+    /// successful agent response into a crash. Finalizers pass no user input and only save state.
     /// </summary>
-    private static async Task SaveSessionAsync(ConsoleUi ui, AgentSession session, string? path, bool announce = true)
+    private static async Task SaveLatestAsync(
+        ConsoleUi ui,
+        SessionManager sessions,
+        string? userInput = null)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        var session = sessions.Active?.Session;
+        if (session is null)
             return;
         try
         {
-            await SessionFileWriter.SaveAtomicAsync(session, path).ConfigureAwait(false);
-            if (announce)
-                ui.Info($"session saved to {path}");
+            await sessions.SaveLatestAsync(session).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (IsSessionWriteError(ex))
         {
-            ui.Error($"failed to save session: {ex.Message}");
+            ui.Error($"failed to save managed session: {ex.Message}");
+        }
+
+        if (userInput is not null)
+        {
+            // RecordTurnAsync reports its own non-fatal event I/O warnings through the UI.
+            await sessions.RecordTurnAsync(session, userInput).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Synchronous variant used from the Ctrl+C handler, which cannot await.</summary>
-    private static void SaveSessionToDisk(ConsoleUi ui, AgentSession session, string? path)
+    /// <summary>Synchronous variant used from the Ctrl+C handler and process-exit finalizer.</summary>
+    private static void SaveLatestToDisk(ConsoleUi ui, SessionManager sessions)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        var session = sessions.Active?.Session;
+        if (session is null)
             return;
         try
         {
-            SessionFileWriter.SaveAtomicAsync(session, path).GetAwaiter().GetResult();
+            sessions.SaveLatestAsync(session).GetAwaiter().GetResult();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (IsSessionWriteError(ex))
         {
-            ui.Error($"failed to save session: {ex.Message}");
+            ui.Error($"failed to save managed session: {ex.Message}");
         }
     }
+
+    private static bool IsSessionWriteError(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or NotSupportedException or
+            InvalidOperationException or ArgumentException or System.Text.Json.JsonException or
+            System.Security.SecurityException;
 }

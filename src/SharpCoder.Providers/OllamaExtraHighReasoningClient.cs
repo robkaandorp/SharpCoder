@@ -85,6 +85,9 @@ internal sealed class OllamaExtraHighReasoningClient : IChatClient
     private readonly IChatClient _inner;
     private readonly IDisposable? _ownedTransport;
 
+    /// <summary>Exposes the wrapped client to internal tests without changing disposal ownership.</summary>
+    internal IChatClient InnerClient => _inner;
+
     /// <summary>
     /// Creates a wrapper around <paramref name="inner"/>.
     /// </summary>
