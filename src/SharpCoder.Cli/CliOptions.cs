@@ -115,6 +115,15 @@ public sealed class CliOptions
     /// <summary>Optional explicit name for <c>--new</c>; <c>null</c> uses the timestamp default.</summary>
     public string? NewSessionName { get; init; }
 
+    /// <summary>
+    /// True when <c>--fork</c> / <c>--fork=&lt;name&gt;</c> was passed: branch the workdir's
+    /// current managed session (or the <c>--open</c> source) into a fresh session identity.
+    /// </summary>
+    public bool ForkSessionRequested { get; init; }
+
+    /// <summary>Optional explicit name for <c>--fork</c>; <c>null</c> uses the timestamp default.</summary>
+    public string? ForkSessionName { get; init; }
+
     /// <summary>Name of an existing managed session to open for this workdir (<c>--open</c>).</summary>
     public string? OpenSessionName { get; init; }
 
@@ -237,8 +246,13 @@ public sealed class CliOptions
                                       Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
                 --new [name]          Start a fresh managed session instead of resuming; the
                                       optional single-token name may also be --new=<name>.
+                                      Mutually exclusive with --fork.
+                --fork [name]         Fork this workdir's current session into a new folder and
+                                      identity; the optional name may also be --fork=<name>.
+                                      Use --open <name> to choose a different fork source.
                 --open <name>         Open an existing managed session and make it current for
-                                      this workdir. Takes a name, never a file path.
+                                      this workdir. Takes a name, never a file path. It also
+                                      selects the source for --fork.
                 --no-session-history  Run entirely in memory: read/write no managed session files.
                 --session-history     Re-enable history when SHARPCODER_NO_SESSION_HISTORY=1.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
@@ -285,13 +299,16 @@ public sealed class CliOptions
             events.jsonl holds bounded turn, compaction and lifecycle records.
             --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
             and a single-word task immediately after it is read as the optional name — prefer
-            --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --open <name> makes
-            an existing session current for this workdir. In the REPL use /new [name],
-            /session open <name>, /session rename <name>, /session list [all] and /session path.
-            Session commands are unavailable with --no-session-history. --home selects another
-            home; --no-session-history skips every read/write. The legacy --session and --save
-            flags are removed. Transcripts may contain secrets and tool output: protect the home
-            directory (user-only Unix modes are applied, unencrypted).
+            --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --fork [name] /
+            --fork=<name> duplicates the current session folder, adds a numbered fork-source
+            snapshot, assigns a new session ID and points the workdir at the fork; --open <name>
+            selects a different fork source, or opens an existing session when used alone. In
+            the REPL use /new [name], /fork [name], /session open <name>, /session rename <name>,
+            /session list [all] and /session path. Session commands are unavailable with
+            --no-session-history. --home selects another home; --no-session-history skips every
+            read/write. The legacy --session and --save flags are removed. Transcripts may contain
+            secrets and tool output: protect the home directory (user-only Unix modes are applied,
+            unencrypted).
 
         CONFIG FILE
             <home>/config.yaml is loaded automatically when present. The current folder
@@ -332,6 +349,8 @@ public sealed class CliOptions
             SharpCoder.Cli --home /tmp/sharpcoder-test chat
             SharpCoder.Cli --new run "Start a fresh review"
             SharpCoder.Cli --new=review-1 run "Fix the failing test"
+            SharpCoder.Cli --fork=review-2 run "Explore an alternative"
+            SharpCoder.Cli --open 20261130-150713 --fork branch chat
             SharpCoder.Cli --open 20261130-150713 chat
             SharpCoder.Cli --no-session-history run "Temporary task"
         """;
@@ -400,6 +419,8 @@ public sealed class CliOptions
             SharpCoderHome.IsTruthy(Environment.GetEnvironmentVariable(SharpCoderHome.NoSessionHistoryVariable));
         var newSessionRequested = false;
         string? newSessionName = null;
+        var forkSessionRequested = false;
+        string? forkSessionName = null;
         string? openSessionName = null;
         string? envFilePath = null;
         string? configFilePath = null;
@@ -514,9 +535,18 @@ public sealed class CliOptions
                 case "--new":
                     if (newSessionRequested)
                         throw new ArgumentException("--new may be specified only once.");
+                    ThrowIfNewAndFork(forkSessionRequested);
                     newSessionRequested = true;
                     if (TryConsumeOptionalSessionName(args, ref i, out var optionalName))
                         newSessionName = optionalName;
+                    break;
+                case "--fork":
+                    if (forkSessionRequested)
+                        throw new ArgumentException("--fork may be specified only once.");
+                    ThrowIfNewAndFork(newSessionRequested);
+                    forkSessionRequested = true;
+                    if (TryConsumeOptionalSessionName(args, ref i, out var optionalForkName))
+                        forkSessionName = optionalForkName;
                     break;
                 case "--open":
                     SetOpenSessionName(ref openSessionName, RequireValue(args, ref i, arg), arg);
@@ -561,8 +591,18 @@ public sealed class CliOptions
                     {
                         if (newSessionRequested)
                             throw new ArgumentException("--new may be specified only once.");
+                        ThrowIfNewAndFork(forkSessionRequested);
                         newSessionRequested = true;
                         newSessionName = RequireExplicitSessionName(arg["--new=".Length..], "--new=<name>");
+                        break;
+                    }
+                    if (arg.StartsWith("--fork=", StringComparison.Ordinal))
+                    {
+                        if (forkSessionRequested)
+                            throw new ArgumentException("--fork may be specified only once.");
+                        ThrowIfNewAndFork(newSessionRequested);
+                        forkSessionRequested = true;
+                        forkSessionName = RequireExplicitSessionName(arg["--fork=".Length..], "--fork=<name>");
                         break;
                     }
                     if (arg.StartsWith("--open=", StringComparison.Ordinal))
@@ -586,12 +626,13 @@ public sealed class CliOptions
             return new CliOptions { ShowVersion = true };
 
         // --new wins over --open by design: starting a fresh session never reads the named one.
+        // --fork keeps --open as its source instead.
         if (newSessionRequested)
             openSessionName = null;
 
-        if (noSessionHistory && (newSessionRequested || openSessionName is not null))
+        if (noSessionHistory && (newSessionRequested || forkSessionRequested || openSessionName is not null))
             throw new ArgumentException(
-                "--new and --open require managed session history. Remove --no-session-history " +
+                "--new, --fork and --open require managed session history. Remove --no-session-history " +
                 "(or SHARPCODER_NO_SESSION_HISTORY=1), or pass --session-history for one run.");
 
         var task = positionals.Count > 0 ? string.Join(' ', positionals).Trim() : null;
@@ -631,6 +672,8 @@ public sealed class CliOptions
             NoSessionHistory = noSessionHistory,
             NewSessionRequested = newSessionRequested,
             NewSessionName = newSessionName,
+            ForkSessionRequested = forkSessionRequested,
+            ForkSessionName = forkSessionName,
             OpenSessionName = openSessionName,
             EnvFilePath = envFile?.Path ?? envFilePath,
             ConfigPath = config?.Path ?? configFilePath,
@@ -667,11 +710,21 @@ public sealed class CliOptions
     private const string SessionNameHint =
         "Use a single token without whitespace or path separators (e.g. review-1); see --help.";
 
+    private static void ThrowIfNewAndFork(bool conflictingFlagAlreadySet)
+    {
+        if (conflictingFlagAlreadySet)
+        {
+            throw new ArgumentException(
+                "--new and --fork are mutually exclusive. Use --new to start an empty session " +
+                "or --fork to branch an existing one; see --help.");
+        }
+    }
+
     /// <summary>
-    /// Strict lookahead for <c>--new [name]</c>. A following option, command keyword or quoted
-    /// task stays a normal argument; only a valid single-token name is consumed. Options with a
-    /// required value consume their own value before this loop reaches <c>--new</c>, so a name
-    /// candidate can never be a value another option still needs.
+    /// Strict lookahead for <c>--new [name]</c> and <c>--fork [name]</c>. A following option,
+    /// command keyword or quoted task stays a normal argument; only a valid single-token name is
+    /// consumed. Options with a required value consume their own value before this loop reaches
+    /// the lifecycle flag, so a name candidate can never be a value another option still needs.
     /// </summary>
     private static bool TryConsumeOptionalSessionName(string[] args, ref int i, out string? name)
     {
@@ -696,7 +749,8 @@ public sealed class CliOptions
     {
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException($"Missing session name for {flag}. {SessionNameHint}");
-        // --open <name> consumes its value so a following flag must never be swallowed as a name.
+        // --open <name> and assigned lifecycle forms consume their values so a following flag
+        // must never be swallowed as a name.
         if (value.StartsWith('-'))
             throw new ArgumentException(
                 $"Invalid session name for {flag}: a name cannot start with '-'. {SessionNameHint}");

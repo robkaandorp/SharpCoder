@@ -1,9 +1,9 @@
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// REPL slash commands for managed sessions (<c>/new</c> and <c>/session ...</c>). A switch
-/// finalizes the current transcript first, then replaces the active folder and lock; errors are
-/// reported through the injected console so a failed command never terminates the REPL.
+/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c> and <c>/session ...</c>).
+/// A switch finalizes the current transcript first, then replaces the active folder and lock;
+/// errors are reported through the injected console so a failed command never terminates the REPL.
 /// </summary>
 internal sealed class SessionCommandHandler(
     SessionManager sessions,
@@ -25,6 +25,21 @@ internal sealed class SessionCommandHandler(
             await FinalizeCurrentAsync(ct).ConfigureAwait(false);
             var created = await _sessions.NewAsync(name, ct).ConfigureAwait(false);
             _ui.SessionActive(created.Info, created.Session);
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>Duplicates the current session into a new branch with a fresh identity.</summary>
+    public async Task HandleForkAsync(string? name, CancellationToken ct = default)
+    {
+        if (!RequireHistory())
+            return;
+
+        await RunAsync(async () =>
+        {
+            await FinalizeCurrentAsync(ct).ConfigureAwait(false);
+            var sourceName = _sessions.Active?.Info.Name;
+            var forked = await _sessions.ForkAsync(name, ct: ct).ConfigureAwait(false);
+            _ui.SessionForked(forked.Info, forked.Session, sourceName);
         }).ConfigureAwait(false);
     }
 
@@ -124,7 +139,7 @@ internal sealed class SessionCommandHandler(
             return true;
         _ui.Error(
             "managed session commands are unavailable in --no-session-history mode; " +
-            "restart without it to use /new or /session open, rename, list and path.");
+            "restart without it to use /new, /fork or /session open, rename, list and path.");
         return false;
     }
 

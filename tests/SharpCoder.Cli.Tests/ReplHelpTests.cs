@@ -15,6 +15,8 @@ public class ReplHelpTests
         Assert.Contains("effective config", console.Output, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("non-default settings", console.Output, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("/new [name]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("/fork [name]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("fork", console.Output, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("/session open [name]", console.Output, StringComparison.Ordinal);
         Assert.Contains("/session rename [name]", console.Output, StringComparison.Ordinal);
         Assert.Contains("/session list [all]", console.Output, StringComparison.Ordinal);

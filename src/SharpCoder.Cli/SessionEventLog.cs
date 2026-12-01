@@ -6,7 +6,7 @@ namespace SharpCoder.Cli;
 /// <summary>Metadata-only row appended to <c>checkpoints.jsonl</c>.</summary>
 internal sealed class CheckpointRecord
 {
-    /// <summary><c>pending</c>, <c>compacted</c> or <c>aborted</c>.</summary>
+    /// <summary><c>pending</c>, <c>compacted</c>, <c>aborted</c> or <c>fork-source</c>.</summary>
     public string Kind { get; set; } = string.Empty;
 
     public DateTimeOffset TimestampUtc { get; set; }
@@ -22,6 +22,12 @@ internal sealed class CheckpointRecord
     public string? WorkDirectoryKey { get; set; }
 
     public string? SessionId { get; set; }
+
+    /// <summary>Source session name for a <c>fork-source</c> record.</summary>
+    public string? FromName { get; set; }
+
+    /// <summary>Immutable source session ID for a <c>fork-source</c> record.</summary>
+    public string? FromSessionId { get; set; }
 
     public int? MessagesBefore { get; set; }
 

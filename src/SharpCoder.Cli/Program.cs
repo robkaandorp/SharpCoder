@@ -343,6 +343,10 @@ internal static class Program
                 await sessionCommands.HandleNewAsync(arg).ConfigureAwait(false);
                 return false;
 
+            case "/fork":
+                await sessionCommands.HandleForkAsync(arg).ConfigureAwait(false);
+                return false;
+
             case "/session":
                 await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
                 return false;

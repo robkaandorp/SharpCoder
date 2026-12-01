@@ -68,7 +68,7 @@ internal sealed class SessionManifest
     public SessionRetentionSnapshot Retention { get; set; } = new();
 }
 
-/// <summary>Fork lineage, written by later phases when a branch is created.</summary>
+/// <summary>Fork lineage recorded when a managed session is branched.</summary>
 internal sealed class SessionLineage
 {
     public string? ForkedFromName { get; set; }

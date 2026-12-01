@@ -319,6 +319,17 @@ public sealed class ConsoleUi
             $"id [dim]{Markup.Escape(session.SessionId)}[/], folder [dim]{folder}[/]");
     }
 
+    /// <summary>Reports a new fork, its source, new identity and folder through widgets.</summary>
+    public void SessionForked(ManagedSessionInfo info, AgentSession session, string? sourceName)
+    {
+        var name = info.Name is null ? "in-memory session" : Markup.Escape(info.Name);
+        var source = sourceName is null ? "(unknown source)" : Markup.Escape(sourceName);
+        var folder = info.Directory is null ? "no files" : Markup.Escape(info.Directory);
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"[{Good}]✓[/] Forked session [dim]{name}[/] from [dim]{source}[/] — " +
+            $"id [dim]{Markup.Escape(session.SessionId)}[/], folder [dim]{folder}[/]");
+    }
+
     /// <summary>Dim note shown when context compaction starts.</summary>
     public void Compacting()
     {
@@ -523,6 +534,7 @@ public sealed class ConsoleUi
         var table = new Table().Border(TableBorder.Rounded).AddColumn("[dim]Command[/]").AddColumn("[dim]Description[/]");
         table.AddRow("/help", "Show this help");
         table.AddRow("/new [[name]]", "Finalize the current session and start a new managed session");
+        table.AddRow("/fork [[name]]", "Copy the current session into a new fork with its own identity");
         table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/session open [[name]]", "Switch to an existing managed session");
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");

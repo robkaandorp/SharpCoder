@@ -28,7 +28,9 @@ internal sealed class SessionTestRoot : IDisposable
         bool noSessionHistory = false,
         bool newSessionRequested = false,
         string? newSessionName = null,
-        string? openSessionName = null) => new()
+        string? openSessionName = null,
+        bool forkSessionRequested = false,
+        string? forkSessionName = null) => new()
     {
         WorkDirectory = workDirectory ?? WorkDirectory,
         HomePath = HomePath,
@@ -37,6 +39,8 @@ internal sealed class SessionTestRoot : IDisposable
         NewSessionRequested = newSessionRequested,
         NewSessionName = newSessionName,
         OpenSessionName = openSessionName,
+        ForkSessionRequested = forkSessionRequested,
+        ForkSessionName = forkSessionName,
         Model = "copilot/test",
     };
 

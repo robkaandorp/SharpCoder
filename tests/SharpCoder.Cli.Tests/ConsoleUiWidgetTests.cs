@@ -46,6 +46,30 @@ public class ConsoleUiWidgetTests
     }
 
     [Fact]
+    public void SessionForked_WritesSourceAndNewIdentityThroughWidget()
+    {
+        var console = TestConsoleFactory.Create(width: 120);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var session = SharpCoder.AgentSession.Create("forked-id");
+        var info = new ManagedSessionInfo(
+            Name: "branch",
+            Directory: Path.Combine("home", "sessions", "branch"),
+            HomePath: "home",
+            HomeSource: SharpCoderHomeSource.CommandLine,
+            HistoryEnabled: true,
+            Restored: false,
+            Warning: null);
+
+        ui.SessionForked(info, session, "review [1]");
+
+        Assert.Contains("Forked session", console.Output, StringComparison.Ordinal);
+        Assert.Contains("branch", console.Output, StringComparison.Ordinal);
+        Assert.Contains("review [1]", console.Output, StringComparison.Ordinal);
+        Assert.Contains("forked-id", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("[green]", console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Warning_WritesPlainStderrWidgetAndLeavesRenderedOutputUntouched()
     {
         using var diagnostics = new StringWriter();

@@ -36,8 +36,8 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,054 passed, 0 failed, 0 skipped (920 core, 540 provider, 594 CLI; duration
-1m 16s 186ms). To run a targeted class:
+2,078 passed, 0 failed, 0 skipped (920 core, 540 provider, 618 CLI; duration
+1m 16s 882ms). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -159,7 +159,16 @@ description in sync; never expose a model-controlled bypass.
   `Program` must wire both the hook and `WarningSink`, and pass turn input to
   `RecordTurnAsync`. A fork must duplicate all regular source files (excluding
   transient `.lock`/`*.tmp`), assign a new `AgentSession.Fork()` identity and
-  leave the source unchanged. Artifact tools must stay confined to
+  leave the source unchanged. The phase-4 fork commands
+  (`--fork [name]` / `--fork=<name>` and `/fork [name]`) are CLI-only:
+  `SessionManager.ForkAsync` copies into a hidden temp sibling, adds one
+  numbered `context/NNNNNN-fork-source.json`, rewrites `latest.json` with
+  `AgentSession.Fork()`, records lineage/checkpoint/event rows, atomically
+  renames the folder, points `workspaces.json` at the fork, and transfers the
+  owner lock. `--fork` may use `--open <name>` as its source; `--new` and
+  `--fork` conflict, and ephemeral mode disables `/fork`. REPL callers must
+  finalize `latest.json` before `ForkAsync`; startup forks use the persisted
+  source state. Artifact tools must stay confined to
   `<session>/artifacts/` and label returned content as untrusted data; do not
   relax `FileTools`' workdir confinement. The phase-2
   lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,

@@ -1,3 +1,5 @@
+using System.Reflection;
+using Microsoft.Extensions.AI;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests;
@@ -38,6 +40,72 @@ public class SessionCommandHandlerTests
         Assert.True(File.Exists(Path.Combine(active.Info.Directory!, "context", "000000-initial.json")));
         Assert.True(File.Exists(Path.Combine(active.Info.Directory!, ".lock")));
         Assert.Contains("Started session", harness.Console.Output, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("branch")]
+    public async Task HandleForkAsync_FinalizesSourceAndStartsBranch(string? name)
+    {
+        using var harness = new Harness();
+        var source = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var sourceDirectory = source.Info.Directory!;
+        var sourceId = source.Session.SessionId;
+        source.Session.InputTokensUsed = 55;
+        source.Session.MessageHistory.Add(new ChatMessage(ChatRole.User, "source task"));
+
+        await harness.Handler.HandleForkAsync(name, TestContext.Current.CancellationToken);
+
+        var fork = harness.Manager.Active!;
+        Assert.Contains("Forked session", harness.Console.Output, StringComparison.Ordinal);
+        if (name is not null)
+            Assert.Contains(name, harness.Console.Output, StringComparison.Ordinal);
+        Assert.NotEqual(sourceId, fork.Session.SessionId);
+        Assert.Equal("source task", fork.Session.MessageHistory[0].Text);
+        Assert.Equal(55, (await AgentSession.LoadAsync(
+            Path.Combine(sourceDirectory, "latest.json"),
+            TestContext.Current.CancellationToken)).InputTokensUsed);
+        Assert.False(File.Exists(Path.Combine(sourceDirectory, ".lock")));
+        Assert.True(File.Exists(Path.Combine(fork.Info.Directory!, ".lock")));
+        Assert.True(File.Exists(Path.Combine(
+            fork.Info.Directory!, "context", "000001-fork-source.json")));
+    }
+
+    [Fact]
+    public async Task HandleForkAsync_InvalidName_ReportsErrorAndKeepsActiveSession()
+    {
+        using var harness = new Harness();
+        var active = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var name = active.Info.Name;
+        var directory = active.Info.Directory!;
+
+        await harness.Handler.HandleForkAsync("bad name", TestContext.Current.CancellationToken);
+
+        Assert.Contains("Invalid session name", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Equal(name, harness.Manager.Active!.Info.Name);
+        Assert.Equal(directory, harness.Manager.Active.Info.Directory);
+        Assert.True(File.Exists(Path.Combine(directory, ".lock")));
+    }
+
+    [Fact]
+    public async Task ProgramSlashDispatch_Fork_UsesSessionCommandHandler()
+    {
+        using var harness = new Harness();
+        await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var method = typeof(Program).GetMethod(
+            "HandleSlashCommandAsync",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var task = (Task<bool>)method.Invoke(null, [
+            "/fork branch",
+            harness.Ui,
+            null!,
+            harness.Handler,
+        ])!;
+
+        Assert.False(await task);
+        Assert.Equal("branch", harness.Manager.Active!.Info.Name);
+        Assert.Contains("Forked session", harness.Console.Output, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -126,12 +194,14 @@ public class SessionCommandHandlerTests
         await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
 
         await harness.Handler.HandleNewAsync(null, TestContext.Current.CancellationToken);
+        await harness.Handler.HandleForkAsync(null, TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("open x", TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("rename x", TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("list", TestContext.Current.CancellationToken);
         await harness.Handler.HandleSessionAsync("path", TestContext.Current.CancellationToken);
 
         Assert.Contains("--no-session-history", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("/fork", harness.Console.Output, StringComparison.Ordinal);
         Assert.False(Directory.Exists(harness.Root.HomePath));
     }
 

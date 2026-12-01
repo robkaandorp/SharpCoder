@@ -6,8 +6,8 @@ namespace SharpCoder.Cli;
 /// Foundation for automatic, managed sessions: resolves the current workdir's session from the
 /// workspace registry, creates the folder layout, owns its single-writer lock, and atomically
 /// maintains <c>latest.json</c>, compaction checkpoints, bounded event records and the metadata
-/// manifest. Lifecycle commands (new, open, rename and list) are implemented here; forks and
-/// artifact tools build on this class in later phases.
+/// manifest. Lifecycle commands (new, fork, open, rename and list) are implemented here;
+/// artifact tools build on this class in a later phase.
 /// </summary>
 internal sealed class SessionManager : IDisposable
 {
@@ -66,8 +66,12 @@ internal sealed class SessionManager : IDisposable
             return _active;
         }
 
-        // --new deliberately skips the resume path (and --open), while --open selects a named
-        // folder instead of the registry's current pointer. Both own their own registry lock.
+        // --fork branches from the workdir's current session or the --open source. --new
+        // deliberately skips the resume path (and --open), while --open alone selects a named
+        // folder instead of the registry's current pointer. All own their own registry lock.
+        if (_options.ForkSessionRequested)
+            return await ForkAsync(_options.ForkSessionName, _options.OpenSessionName, ct)
+                .ConfigureAwait(false);
         if (_options.NewSessionRequested)
             return await NewAsync(_options.NewSessionName, ct).ConfigureAwait(false);
         if (_options.OpenSessionName is { } openName)
@@ -139,6 +143,330 @@ internal sealed class SessionManager : IDisposable
         _lastRecordedMessageCount = 0;
         await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
         return created;
+    }
+
+    /// <summary>
+    /// Branches a managed session into a new folder and <see cref="AgentSession"/> identity while
+    /// preserving every regular source file as history. The workdir registry is pointed at the
+    /// fork; the source folder and its identity remain unchanged. A <paramref name="sourceName"/>
+    /// selects a named source (used by <c>--fork --open &lt;name&gt;</c>); otherwise the active
+    /// REPL session or the workdir's registry entry is used.
+    /// </summary>
+    public async Task<ManagedSession> ForkAsync(
+        string? explicitName,
+        string? sourceName = null,
+        CancellationToken ct = default)
+    {
+        RequireHistory();
+        EnsureDirectories();
+
+        using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+        var (registry, _) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+        ManagedSession? source = null;
+        ManagedSession? created = null;
+        var sourceIsExternal = false;
+        try
+        {
+            source = await ResolveForkSourceAsync(sourceName, registry, ct).ConfigureAwait(false);
+            sourceIsExternal = !ReferenceEquals(source, _active);
+            created = await CreateForkFolderAsync(source, explicitName, ct).ConfigureAwait(false);
+
+            registry.Entries[_workDirectoryKey] = new WorkspaceRegistryEntry
+            {
+                SessionName = created.Manifest!.Name,
+                UpdatedAt = _utcNow(),
+            };
+            await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
+
+            // Replacing the active session releases the source lock and transfers ownership to
+            // the fork's lock. An external source lock is released in the finally block.
+            ReplaceActive(created);
+            return created;
+        }
+        catch
+        {
+            created?.Dispose();
+            if (created?.Info.Directory is { } directory && Directory.Exists(directory))
+                TryDeleteTempDirectory(directory);
+            throw;
+        }
+        finally
+        {
+            if (sourceIsExternal)
+                source?.Dispose();
+        }
+    }
+
+    private async Task<ManagedSession> ResolveForkSourceAsync(
+        string? sourceName,
+        WorkspaceRegistry registry,
+        CancellationToken ct)
+    {
+        if (sourceName is { } explicitSource)
+        {
+            var requested = SessionNaming.ValidateExplicit(explicitSource);
+            if (_active?.Manifest is { } activeManifest &&
+                string.Equals(activeManifest.Name, requested.Canonical, StringComparison.Ordinal))
+            {
+                return _active;
+            }
+
+            var directory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, requested.Canonical);
+            if (!Directory.Exists(directory))
+            {
+                throw new ArgumentException(
+                    $"Managed session '{requested.DisplayName}' was not found. " +
+                    "Use /session list to see available sessions, or --new to start one.");
+            }
+
+            var (namedSource, _) = await TryLoadExistingAsync(requested.Canonical, null, ct)
+                .ConfigureAwait(false);
+            return namedSource ?? throw new InvalidOperationException(
+                $"Managed session '{requested.DisplayName}' is missing or unreadable; its files were preserved. " +
+                "Use --new to start one, or /session list to choose another source.");
+        }
+
+        if (_active is not null)
+            return _active;
+
+        if (!registry.Entries.TryGetValue(_workDirectoryKey, out var entry) ||
+            string.IsNullOrWhiteSpace(entry.SessionName))
+        {
+            throw new InvalidOperationException(
+                "There is no managed session to fork for this workdir. " +
+                "Use --new to start one, or --open <name> to choose a fork source.");
+        }
+
+        var (source, _) = await TryLoadExistingAsync(entry.SessionName, null, ct)
+            .ConfigureAwait(false);
+        return source ?? throw new InvalidOperationException(
+            "The current managed session is missing or unreadable; its files were preserved. " +
+            "Use --new to start one, or --open <name> to choose another source.");
+    }
+
+    private async Task<ManagedSession> CreateForkFolderAsync(
+        ManagedSession source,
+        string? explicitName,
+        CancellationToken ct)
+    {
+        if (source.Info.Directory is not { } sourceDirectory ||
+            source.Manifest is not { } sourceManifest ||
+            source.LatestPath is not { } sourceLatestPath)
+        {
+            throw new InvalidOperationException("The fork source has no managed-session folder to copy.");
+        }
+        if (!File.Exists(sourceLatestPath))
+            throw new InvalidOperationException("The fork source's latest.json is missing; its files were preserved.");
+
+        var name = AllocateName(explicitName);
+        var directory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, name.Canonical);
+        var tempDirectory = Path.Combine(
+            _home.SessionsPath,
+            $".{name.Canonical}.{Guid.NewGuid():N}.tmp");
+        SessionLock? targetLock = null;
+        var moved = false;
+        try
+        {
+            SessionPermissions.CreateDirectory(tempDirectory, _home.Path);
+            CopyRegularSessionFiles(sourceDirectory, tempDirectory);
+
+            var contextDirectory = Path.Combine(tempDirectory, "context");
+            SessionPermissions.CreateDirectory(contextDirectory, _home.Path);
+            var checkpointNumber = Math.Max(1, sourceManifest.NextCheckpoint);
+            var forkSourceFileName = SessionNaming.FormatCheckpoint(checkpointNumber, "fork-source");
+            var forkSourcePath = Path.Combine(contextDirectory, forkSourceFileName);
+            File.Copy(sourceLatestPath, forkSourcePath, overwrite: false);
+            SessionPermissions.SetUserOnlyFile(forkSourcePath);
+            PreserveFileTimestamps(sourceLatestPath, forkSourcePath);
+
+            var sourceSession = await AgentSession.LoadAsync(sourceLatestPath, ct).ConfigureAwait(false);
+            var forkedSession = sourceSession.Fork();
+            await SessionFileWriter.SaveAtomicAsync(
+                forkedSession,
+                Path.Combine(tempDirectory, "latest.json"),
+                ct).ConfigureAwait(false);
+
+            var manifestPath = Path.Combine(tempDirectory, "session.json");
+            var manifestJson = await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false);
+            var manifest = JsonSerializer.Deserialize<SessionManifest>(manifestJson, SessionJson.Options)
+                ?? throw new InvalidDataException("The copied session manifest is empty.");
+            var now = _utcNow();
+            var sourceName = sourceManifest.Name.Length > 0 ? sourceManifest.Name : source.Info.Name ?? string.Empty;
+            var sourceSessionId = sourceSession.SessionId;
+            manifest.SchemaVersion = 1;
+            manifest.Name = name.Canonical;
+            manifest.DisplayName = name.DisplayName;
+            manifest.SessionId = forkedSession.SessionId;
+            manifest.CreatedAt = forkedSession.CreatedAt;
+            manifest.UpdatedAt = now;
+            manifest.WorkDirectory = _workDirectory;
+            manifest.WorkDirectoryKey = _workDirectoryKey;
+            manifest.Model = _options.Model;
+            manifest.CliVersion = _cliVersion;
+            manifest.Latest = "latest.json";
+            manifest.NextCheckpoint = checkpointNumber + 1;
+            manifest.Lineage = new SessionLineage
+            {
+                ForkedFromName = sourceName,
+                ForkedFromSessionId = sourceSessionId,
+                ForkedAt = now,
+            };
+            await AtomicFile.WriteJsonAsync(manifestPath, manifest, SessionJson.Options, ct)
+                .ConfigureAwait(false);
+
+            var relativeSnapshot = $"context/{forkSourceFileName}";
+            await SessionEventLog.AppendAsync(
+                Path.Combine(tempDirectory, "checkpoints.jsonl"),
+                new CheckpointRecord
+                {
+                    Kind = "fork-source",
+                    TimestampUtc = now,
+                    Number = checkpointNumber,
+                    File = relativeSnapshot,
+                    Reason = "Fork",
+                    Model = manifest.Model,
+                    WorkDirectoryKey = manifest.WorkDirectoryKey,
+                    SessionId = forkedSession.SessionId,
+                    FromName = sourceName,
+                    FromSessionId = sourceSessionId,
+                    MessagesBefore = sourceSession.MessageHistory.Count,
+                    TokensBefore = sourceSession.EstimatedContextTokens,
+                },
+                ct).ConfigureAwait(false);
+            await SessionEventLog.AppendAsync(
+                Path.Combine(tempDirectory, "events.jsonl"),
+                new SessionEventRecord
+                {
+                    Kind = "session_forked",
+                    TimestampUtc = now,
+                    SessionId = forkedSession.SessionId,
+                    Name = name.DisplayName,
+                    Reason = "Fork",
+                    Checkpoint = checkpointNumber,
+                    File = relativeSnapshot,
+                    Detail = SessionEventLog.Sanitize(
+                        $"from {sourceName} ({sourceSessionId})", SessionEventLog.MaxDetailChars),
+                    TotalMessages = forkedSession.MessageHistory.Count,
+                },
+                ct).ConfigureAwait(false);
+
+            // A directory move is atomic and fails if another writer won the same name race.
+            Directory.Move(tempDirectory, directory);
+            moved = true;
+            targetLock = SessionLock.Acquire(directory);
+            var info = new ManagedSessionInfo(
+                Name: name.DisplayName,
+                Directory: directory,
+                HomePath: _home.Path,
+                HomeSource: _home.Source,
+                HistoryEnabled: true,
+                Restored: false,
+                Warning: null);
+            var managed = new ManagedSession
+            {
+                Session = forkedSession,
+                Info = info,
+                Manifest = manifest,
+                Lock = targetLock,
+            };
+            targetLock = null;
+            return managed;
+        }
+        catch
+        {
+            targetLock?.Dispose();
+            if (moved)
+                TryDeleteTempDirectory(directory);
+            TryDeleteTempDirectory(tempDirectory);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Recursively copies regular files from a source session folder into a hidden target sibling.
+    /// Transient <c>.lock</c>/<c>*.tmp</c> files and reparse points are excluded; relative paths,
+    /// user-only modes and timestamps are preserved. The source folder is only read.
+    /// </summary>
+    private void CopyRegularSessionFiles(string sourceRoot, string targetRoot)
+    {
+        CopyDirectory(sourceRoot, targetRoot);
+
+        void CopyDirectory(string sourceDirectory, string targetDirectory)
+        {
+            SessionPermissions.CreateDirectory(targetDirectory, _home.Path);
+            foreach (var file in Directory.EnumerateFiles(sourceDirectory))
+            {
+                var fileName = Path.GetFileName(file);
+                if (fileName.Equals(".lock", StringComparison.Ordinal) ||
+                    fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                    IsReparsePoint(file))
+                {
+                    continue;
+                }
+
+                var relative = Path.GetRelativePath(sourceRoot, file);
+                if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
+                    continue;
+                var destination = Path.Combine(targetRoot, relative);
+                var destinationDirectory = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(destinationDirectory))
+                    SessionPermissions.CreateDirectory(destinationDirectory, _home.Path);
+                File.Copy(file, destination, overwrite: false);
+                SessionPermissions.SetUserOnlyFile(destination);
+                PreserveFileTimestamps(file, destination);
+            }
+
+            foreach (var child in Directory.EnumerateDirectories(sourceDirectory))
+            {
+                if (IsReparsePoint(child))
+                    continue;
+                var relative = Path.GetRelativePath(sourceRoot, child);
+                if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
+                    continue;
+                CopyDirectory(child, Path.Combine(targetRoot, relative));
+            }
+            PreserveDirectoryTimestamps(sourceDirectory, targetDirectory);
+        }
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            return true; // Unreadable special entries are not regular files.
+        }
+    }
+
+    private static void PreserveFileTimestamps(string source, string destination)
+    {
+        try
+        {
+            File.SetCreationTimeUtc(destination, File.GetCreationTimeUtc(source));
+            File.SetLastAccessTimeUtc(destination, File.GetLastAccessTimeUtc(source));
+            File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            // Some filesystems do not expose creation/access times; the file contents are intact.
+        }
+    }
+
+    private static void PreserveDirectoryTimestamps(string source, string destination)
+    {
+        try
+        {
+            Directory.SetCreationTimeUtc(destination, Directory.GetCreationTimeUtc(source));
+            Directory.SetLastAccessTimeUtc(destination, Directory.GetLastAccessTimeUtc(source));
+            Directory.SetLastWriteTimeUtc(destination, Directory.GetLastWriteTimeUtc(source));
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            // Best effort: relative paths and regular file contents are the durable requirements.
+        }
     }
 
     /// <summary>
