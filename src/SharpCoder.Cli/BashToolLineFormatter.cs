@@ -49,9 +49,11 @@ internal static class BashToolLineFormatter
             : "unknown";
         var (exitMarkup, exitPlain) = facts?.TimedOut == true
             ? ("[red]timed out[/]", "timed out")
-            : facts?.ExitCode is { } code
-                ? (code == 0 ? "[green]exit 0[/]" : $"[red]exit {code}[/]", $"exit {code}")
-                : ("[dim]exit ?[/]", "exit ?");
+            : facts?.Refused == true
+                ? ("[yellow]refused[/]", "refused")
+                : facts?.ExitCode is { } code
+                    ? (code == 0 ? "[green]exit 0[/]" : $"[red]exit {code}[/]", $"exit {code}")
+                    : ("[dim]exit ?[/]", "exit ?");
         var glyph = Markup.Remove(status).Trim();
         var glyphAnsi = CompactLineLayout.PlainAnsi(status);
 

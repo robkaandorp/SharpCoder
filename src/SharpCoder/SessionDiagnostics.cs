@@ -36,6 +36,12 @@ public sealed class SessionDiagnostics
     /// </summary>
     public string BashShell { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Whether the bash tool's pre-flight home-directory guard was enabled (refuses
+    /// <c>$HOME</c> assignment and destructive home paths before a shell is started).
+    /// </summary>
+    public bool BashHomeGuard { get; set; }
+
     /// <summary>Whether file write operations were enabled.</summary>
     public bool EnableFileWrites { get; set; }
 

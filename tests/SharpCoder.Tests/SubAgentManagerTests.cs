@@ -1403,6 +1403,27 @@ public class SubAgentManagerTests
         Assert.DoesNotContain("parent_only_tool", tools);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SubAgent_Inherits_Parent_BashHomeGuard(bool guard)
+    {
+        var parent = ParentOptions();
+        parent.BashHomeGuard = guard;
+        var manager = new SubAgentManager(DefaultOptions(), new CapturingClient("done"), parent);
+        await using var _ = manager;
+
+        AgentOptions? captured = null;
+        manager.OnSubAgentOptionsCreated = o => captured = o;
+
+        var info = await manager.StartAsync(new SubAgentRequest { Task = "work" },
+            TestContext.Current.CancellationToken);
+        await manager.AwaitAsync(new[] { info.Id }, TestContext.Current.CancellationToken);
+
+        Assert.NotNull(captured);
+        Assert.Equal(guard, captured!.BashHomeGuard);
+    }
+
     [Fact]
     public async Task SubAgent_Does_Not_AutoLoad_Workspace_Instructions()
     {

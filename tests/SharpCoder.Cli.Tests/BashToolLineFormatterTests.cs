@@ -68,6 +68,21 @@ public class BashToolLineFormatterTests
     }
 
     [Fact]
+    public void Refused_UsesRefusedStateInsteadOfAnExitCode()
+    {
+        var refused = BashToolLineFormatter.Completed(
+            "[red]✗[/]", "Bash",
+            new ToolCallFacts { TimeoutMs = 120000, TimeoutIsDefault = true, Refused = true },
+            new Dictionary<string, object?> { ["command"] = "Remove-Item -Recurse -Force $HOME" },
+            "1ms", 100);
+
+        Assert.Contains("refused", refused.SummaryMarkup);
+        Assert.Contains("refused", refused.SummaryPlain);
+        Assert.DoesNotContain("exit", refused.SummaryPlain);
+        Assert.Contains("✗", refused.SummaryMarkup);
+    }
+
+    [Fact]
     public void ErrorAndTimeout_UseFinalStates()
     {
         var error = BashToolLineFormatter.Completed(

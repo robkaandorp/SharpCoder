@@ -77,6 +77,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         public ShellPreference BashShell;
         public string? BashShellPath;
         public Func<string, string>? BashShellArgsFormat;
+        public bool BashHomeGuard;
         public IReadOnlyList<ImageAttachment>? Images;
 
         /// <summary>
@@ -558,6 +559,8 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashShell = _parentOptions.BashShell,
                 BashShellPath = _parentOptions.BashShellPath,
                 BashShellArgsFormat = _parentOptions.BashShellArgsFormat,
+                // Sub-agents must not get a weaker home-directory guard than their parent.
+                BashHomeGuard = _parentOptions.BashHomeGuard,
                 Images = SnapshotImages(request.Images),
 
                 // Copied from the manager's fixed creation-time pair while the request is being
@@ -734,6 +737,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashShell = spec.BashShell,
                 BashShellPath = spec.BashShellPath,
                 BashShellArgsFormat = spec.BashShellArgsFormat,
+                BashHomeGuard = spec.BashHomeGuard,
                 Logger = _logger
             };
             if (spec.SystemPrompt != null)

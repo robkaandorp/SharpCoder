@@ -100,6 +100,9 @@ internal sealed class EnvironmentDigest
         sb.AppendLine();
         sb.AppendLine("Configured capabilities:");
         sb.AppendLine($"  Bash tool: {(options.EnableBash ? $"enabled (shell: {shellDescription})" : "disabled")}");
+        // The CLI never turns AgentOptions.BashHomeGuard off, so this is unconditional when bash is on.
+        if (options.EnableBash)
+            sb.AppendLine("  Home guard: on ($HOME assignment and destructive home paths are refused before the shell starts)");
         sb.AppendLine($"  File tools: read_file, glob, grep{(options.ReadOnly ? string.Empty : ", write_file, edit_file")} ({(options.ReadOnly ? "read-only" : "writes enabled")})");
         sb.AppendLine("  Skills: enabled (list_skills, load_skill)");
         sb.AppendLine($"  Web tools: {WebToolsDescription(options)}");

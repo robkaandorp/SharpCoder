@@ -59,6 +59,16 @@ public sealed class ToolCallFacts
 
     /// <summary>True when the command hit its timeout. <c>execute_bash_command</c>.</summary>
     public bool? TimedOut { get; set; }
+
+    /// <summary>
+    /// True when the tool refused the call <em>before</em> producing any side effect — for example
+    /// when <c>execute_bash_command</c> rejects a <c>$HOME</c> assignment or a destructive
+    /// home-directory path through <see cref="AgentOptions.BashHomeGuard"/>. The result text then
+    /// contains the refusal instead of a command transcript, and <see cref="ExitCode"/> is null.
+    /// Null means the tool did not report this metric (a refusal and an ordinary result are then
+    /// distinguished by the result text).
+    /// </summary>
+    public bool? Refused { get; set; }
 }
 
 /// <summary>

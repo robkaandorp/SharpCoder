@@ -76,7 +76,9 @@ Full documentation, YAML schema, tool-confirmation behaviour and security notes:
 
 ## Security
 
-Bash is disabled by default (`--bash` opts in, with no sandboxing). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`. Managed transcripts are stored unencrypted and can contain secrets, tool output and retrieved web content; protect the SharpCoder home (user-only Unix modes are applied) or use `--no-session-history`. Only run the agent in workspaces you trust.
+Bash is disabled by default (`--bash` opts in, with no sandboxing apart from the home-directory guard below). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`. Managed transcripts are stored unencrypted and can contain secrets, tool output and retrieved web content; protect the SharpCoder home (user-only Unix modes are applied) or use `--no-session-history`. Only run the agent in workspaces you trust.
+
+**Home-directory guard:** `execute_bash_command` refuses a command before starting the shell if it assigns `$HOME` (or another home-directory variable) or combines a delete/clear/format verb with a home path such as `$HOME`, `~` or `%USERPROFILE%`. In PowerShell `$HOME` is read-only, so `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error while the variable still points at the real user profile — a following `Remove-Item -Recurse -Force $HOME` can then delete the whole profile. The guard is always on in the CLI, even with `--confirm-tools never`/`-y`, and the startup table shows its state. It is a conservative text-level check, not a sandbox.
 
 ## License
 

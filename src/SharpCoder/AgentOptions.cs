@@ -41,8 +41,10 @@ public sealed class AgentOptions
     /// Enables the bash/shell execution tool. Defaults to <c>false</c> for security.
     /// <para>
     /// <b>WARNING:</b> When enabled, the LLM can execute arbitrary shell commands on the
-    /// host system with the same privileges as the running process. There is no sandboxing,
-    /// command filtering, or directory confinement — the agent has full shell access.
+    /// host system with the same privileges as the running process. Apart from the best-effort
+    /// <see cref="BashHomeGuard"/> (which blocks <c>$HOME</c> assignment and destructive home paths),
+    /// there is no sandboxing, command filtering, or directory confinement — the agent has full
+    /// shell access.
     /// Only enable this in trusted or sandboxed environments (e.g. containers, CI runners).
     /// </para>
     /// </summary>
@@ -98,6 +100,29 @@ public sealed class AgentOptions
     /// <see cref="ToolCallFacts.TimeoutMs"/> / <see cref="ToolCallFacts.TimeoutIsDefault"/>.
     /// </summary>
     public int BashTimeoutMs { get; set; } = 120000;
+
+    /// <summary>
+    /// When <see langword="true"/> (the default), <c>execute_bash_command</c> refuses commands
+    /// before launching a shell if they try to assign <c>$HOME</c> / <c>$home</c>,
+    /// <c>$env:USERPROFILE</c> or another home-directory variable, or if they combine a destructive
+    /// verb with a home-directory reference (<c>$HOME</c>, <c>~</c>, <c>%USERPROFILE%</c>, the
+    /// literal profile path, or its parent). The refusal is returned to the model as a tool result so
+    /// it can rewrite the command with an explicit path inside <see cref="WorkDirectory"/>.
+    /// <para>
+    /// This exists because PowerShell's <c>$HOME</c> is a read-only, AllScope automatic variable:
+    /// <c>$HOME = 'C:\Temp\scratch'</c> fails with a <em>non-terminating</em> error while <c>$HOME</c>
+    /// still resolves to the real user profile, so a following <c>Remove-Item -Recurse -Force
+    /// $HOME</c> can delete the entire profile (SSH/PGP keys, credentials, documents). The check is
+    /// text-level and best-effort, not a sandbox; the same rules are also injected into the system
+    /// prompt and the bash tool description.
+    /// </para>
+    /// <para>
+    /// Set this to <see langword="false"/> only in a disposable sandbox where the model legitimately
+    /// manages the machine's home directory. <c>SharpCoder.Cli</c> never disables it, so the guard
+    /// still applies with <c>--confirm-tools never</c> / <c>-y</c> or an "allow always" answer.
+    /// </para>
+    /// </summary>
+    public bool BashHomeGuard { get; set; } = true;
 
     /// <summary>Registers tools for reading files and searching paths and contents. File paths are checked for lexical containment within <see cref="WorkDirectory"/>, but symlinks and reparse points are not resolved, so a workspace link can allow a read or search to reach a file outside the workspace. Defaults to <see langword="true"/>.</summary>
     public bool EnableFileOps { get; set; } = true;

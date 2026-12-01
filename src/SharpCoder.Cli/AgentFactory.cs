@@ -94,6 +94,9 @@ public sealed class AgentFactory : IAsyncDisposable
             EnableBash = _options.EnableBash,
             EnableFileWrites = !_options.ReadOnly,
             BashShell = _options.Shell,
+            // The CLI has no opt-out flag: $HOME assignment and destructive home paths are always
+            // refused, even with --confirm-tools never / -y or an "always" confirmation answer.
+            BashHomeGuard = true,
             ShowToolCallsInStream = true,
             EmitStructuredToolUpdates = true,
             ReasoningEffort = _options.ReasoningEffort,
@@ -197,6 +200,7 @@ public sealed class AgentFactory : IAsyncDisposable
             resolvedShell: _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,
             bashTimeoutMs: _options.BashTimeoutMs,
+            bashHomeGuard: _agentOptions?.BashHomeGuard ?? true,
             webToolsEnabled: _options.WebToolsEnabled,
             webBackend: _webBackend,
             envFilePath: _options.EnvFilePath,

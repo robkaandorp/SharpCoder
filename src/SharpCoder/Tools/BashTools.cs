@@ -46,6 +46,7 @@ public sealed class BashTools
     private readonly string? _shellPathOverride;
     private readonly Func<string, string>? _shellArgsFormat;
     private readonly ShellPreference _shellPreference;
+    private readonly bool _protectHomeDirectory;
 
     /// <summary>
     /// Preamble prepended to every PowerShell invocation. Sets UTF-8 on the console so redirected
@@ -289,9 +290,10 @@ public sealed class BashTools
     /// <param name="timeoutMs">Default whole-capture timeout in milliseconds. Defaults to 120000; values less than or equal to zero also use 120000.</param>
     /// <param name="logger">Optional logger for command and cleanup diagnostics.</param>
     /// <param name="shell">Which shell to launch. <see cref="ShellPreference.Auto"/> (the default) prefers pwsh on Windows, then Windows PowerShell, then cmd.exe; on Linux/macOS it uses bash, falling back to /bin/sh.</param>
+    /// <param name="protectHomeDirectory">When <see langword="true"/> (the default), commands that assign <c>$HOME</c> or another home-directory variable, or that combine a destructive verb with a home-directory path, are refused before a shell process is started. See <see cref="ShellCommandGuard"/>.</param>
     /// <exception cref="InvalidOperationException">The requested shell is not available on this machine. The shell is resolved once, here, so a bad configuration fails before any command is attempted.</exception>
-    public BashTools(string workingDirectory, int timeoutMs = 120000, ILogger? logger = null, ShellPreference shell = ShellPreference.Auto)
-        : this(workingDirectory, timeoutMs, logger, null, null, shell)
+    public BashTools(string workingDirectory, int timeoutMs = 120000, ILogger? logger = null, ShellPreference shell = ShellPreference.Auto, bool protectHomeDirectory = true)
+        : this(workingDirectory, timeoutMs, logger, null, null, shell, protectHomeDirectory)
     {
     }
 
@@ -302,6 +304,7 @@ public sealed class BashTools
     /// <param name="shellPathOverride">Optional shell executable path; when omitted, the platform default is used.</param>
     /// <param name="shellArgsFormat">Optional formatter that turns the command into the argument string passed to the override shell. The result is split on whitespace into individual arguments; single and double quotes group words and are dropped; there is no escape processing. When omitted with an override, bash-style <c>-c</c> arguments are used.</param>
     /// <param name="shell">Which shell to launch. Ignored when <paramref name="shellPathOverride"/> is set.</param>
+    /// <param name="protectHomeDirectory">When <see langword="true"/> (the default), commands that assign <c>$HOME</c> or another home-directory variable, or that combine a destructive verb with a home-directory path, are refused before a shell process is started. See <see cref="ShellCommandGuard"/>.</param>
     /// <exception cref="InvalidOperationException">The requested shell is not available on this machine. The shell is resolved once, here, so a bad configuration fails before any command is attempted.</exception>
     public BashTools(
         string workingDirectory,
@@ -309,7 +312,8 @@ public sealed class BashTools
         ILogger? logger,
         string? shellPathOverride,
         Func<string, string>? shellArgsFormat,
-        ShellPreference shell = ShellPreference.Auto)
+        ShellPreference shell = ShellPreference.Auto,
+        bool protectHomeDirectory = true)
     {
         _workingDirectory = workingDirectory;
         _timeoutMs = timeoutMs > 0 ? timeoutMs : 120000;
@@ -317,8 +321,12 @@ public sealed class BashTools
         _shellPathOverride = shellPathOverride;
         _shellArgsFormat = shellArgsFormat;
         _shellPreference = shell;
+        _protectHomeDirectory = protectHomeDirectory;
         _resolvedShell = ResolveShell();
     }
+
+    /// <summary>Whether the home-directory pre-flight guard is active on this instance (test seam).</summary>
+    internal bool ProtectHomeDirectory => _protectHomeDirectory;
 
     /// <summary>
     /// Internal timing seam so tests can observe the effective per-call timeout without
@@ -376,6 +384,16 @@ public sealed class BashTools
     /// stdout/stderr pipes can therefore never make this call wait indefinitely.
     /// </para>
     /// <para>
+    /// <strong>Home-directory guard.</strong> When <c>protectHomeDirectory</c> is enabled (the default),
+    /// a command is refused <em>before the shell process is created</em> when it assigns
+    /// <c>$HOME</c>/<c>$env:USERPROFILE</c> (or related variables) or combines a destructive verb with
+    /// a home-directory path. In PowerShell <c>$HOME</c> is read-only and AllScope: an assignment
+    /// raises a non-terminating error while the variable still resolves to the real user profile,
+    /// so a following <c>Remove-Item -Recurse -Force $HOME</c> can erase the whole profile. The refusal
+    /// is returned as a tool result, not thrown, so the model can rewrite the command. The check is
+    /// text-level and best-effort; it is not a sandbox.
+    /// </para>
+    /// <para>
     /// <strong>Documented limitation.</strong> Descendant termination is only attempted through the
     /// runtime's <c>Process.Kill(entireProcessTree)</c> capability while the root process is still
     /// alive. When the root has already exited, when descendants escaped the process ancestry, or
@@ -391,10 +409,10 @@ public sealed class BashTools
     /// <param name="command">Command text passed to a fresh shell process.</param>
     /// <param name="ct">Cancels command execution; cancellation is thrown rather than returned as transcript text.</param>
     /// <param name="timeout_ms">Optional whole-capture timeout in milliseconds; null uses the configured default, and non-positive values are rejected.</param>
-    /// <returns>A command transcript containing captured output and exit status, or truthful timeout/error diagnostics; cancellation is not returned as text.</returns>
+    /// <returns>A command transcript containing captured output and exit status, truthful timeout/error diagnostics, or a pre-flight refusal from the home-directory guard; cancellation is not returned as text.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Propagated through the returned task when <paramref name="timeout_ms"/> is zero or negative; validation occurs before the first await.</exception>
     /// <exception cref="System.OperationCanceledException">Propagated through the returned task when <paramref name="ct"/> is cancelled or cancellation is raised during command execution or cleanup.</exception>
-    [Description("Executes a command in a fresh shell process; no shell state (working directory, variables, background jobs) is carried between calls. On Windows the shell is PowerShell 7+ (pwsh) when installed, falling back to Windows PowerShell, then cmd.exe; on Linux/macOS it is bash. Sequence statements with ; (PowerShell 7+ also supports && and ||; Windows PowerShell 5.1 supports neither — use 'if ($?)' or ';' instead). Prefer single quotes for literal strings in PowerShell. On PowerShell prefer cmdlet or native-tool syntax over cmd.exe batch syntax. An optional per-invocation timeout (timeout_ms, in milliseconds) selects how long the shell is waited on for this call only; when it is omitted the tool's configured default timeout is used (normally 120000 ms). The timeout is a deadline over the whole capture: it stays active until the process has exited and its stdout/stderr have been fully drained, so a lingering child holding the output pipes open cannot make the call hang. Pass a larger budget for known long-running work, for example 900000 for a multi-minute validation run. timeout_ms must be greater than zero; zero or negative values are rejected. Long output is shortened to its head and tail with an explicit marker in between; redirect large output to a file and read it back with grep, tail/head, or read_file with offset/limit.")]
+    [Description("Executes a command in a fresh shell process; no shell state (working directory, variables, background jobs) is carried between calls. On Windows the shell is PowerShell 7+ (pwsh) when installed, falling back to Windows PowerShell, then cmd.exe; on Linux/macOS it is bash. Sequence statements with ; (PowerShell 7+ also supports && and ||; Windows PowerShell 5.1 supports neither — use 'if ($?)' or ';' instead). Prefer single quotes for literal strings in PowerShell. On PowerShell prefer cmdlet or native-tool syntax over cmd.exe batch syntax. An optional per-invocation timeout (timeout_ms, in milliseconds) selects how long the shell is waited on for this call only; when it is omitted the tool's configured default timeout is used (normally 120000 ms). The timeout is a deadline over the whole capture: it stays active until the process has exited and its stdout/stderr have been fully drained, so a lingering child holding the output pipes open cannot make the call hang. Pass a larger budget for known long-running work, for example 900000 for a multi-minute validation run. timeout_ms must be greater than zero; zero or negative values are rejected. Long output is shortened to its head and tail with an explicit marker in between; redirect large output to a file and read it back with grep, tail/head, or read_file with offset/limit. SAFETY: never assign to $HOME/$home or $env:USERPROFILE (PowerShell's $HOME is read-only, so the assignment fails while the variable still points at the real user profile). Never use $HOME, ~, %USERPROFILE% or a literal home path as the target of a delete, recursive delete, clear or format command: those commands are refused before the shell starts when AgentOptions.BashHomeGuard is enabled (the default). Print resolved absolute paths and keep destructive operations inside the work directory.")]
     public async Task<string> execute_bash_command(
         [Description("The command to execute")] string command,
         CancellationToken ct,
@@ -412,6 +430,23 @@ public sealed class BashTools
 
         // A call that is already cancelled must not launch anything.
         ct.ThrowIfCancellationRequested();
+
+        // Hard pre-flight guard: refuse home-variable assignments and destructive home paths
+        // BEFORE a shell process exists. A confirmation prompt is not sufficient protection here —
+        // it can be answered "always" or be disabled for scripted runs — and a recursive delete of
+        // the real user profile is not recoverable.
+        if (_protectHomeDirectory && ShellCommandGuard.Inspect(command) is { } violation)
+        {
+            _logger.LogWarning("Refused bash command before launch ({Rule}): {Command}", violation.Rule, command);
+            ToolCallMetrics.Publish(new ToolCallFacts
+            {
+                TimeoutMs = effectiveTimeoutMs,
+                TimeoutIsDefault = !timeout_ms.HasValue,
+                TimedOut = false,
+                Refused = true,
+            });
+            return BuildHomeGuardRefusal(violation);
+        }
 
         Process? process = null;
         Task<string>? outputTask = null;
@@ -854,6 +889,23 @@ public sealed class BashTools
         }
 
         return lines;
+    }
+
+    /// <summary>
+    /// Builds the model-visible transcript for a command refused by the home-directory guard. It is
+    /// deliberately shaped like a command transcript (including the exit-code line) so hosts that
+    /// display tool results do not have to special-case a refusal.
+    /// </summary>
+    private string BuildHomeGuardRefusal(ShellGuardViolation violation)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("--- COMMAND REFUSED BEFORE EXECUTION (home-directory guard) ---");
+        sb.AppendLine(violation.Reason);
+        sb.AppendLine("The command was NOT executed: no shell process was started.");
+        sb.AppendLine($"Keep destructive operations inside the work directory: {_workingDirectory}");
+        sb.AppendLine("Rewrite the command with an explicit workspace-relative path and retry.");
+        sb.AppendLine("--- EXIT CODE: not observed ---");
+        return sb.ToString();
     }
 
     private static string BuildCompletedResult(

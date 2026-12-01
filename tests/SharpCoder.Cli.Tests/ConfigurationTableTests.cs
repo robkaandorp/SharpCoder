@@ -46,6 +46,32 @@ public class ConfigurationTableTests
     }
 
     [Theory]
+    [InlineData(true, "on")]
+    [InlineData(false, "off")]
+    public void Configuration_ReportsHomeGuardState(bool guard, string expected)
+    {
+        var console = TestConsoleFactory.Create(width: 140);
+        var ui = new ConsoleUi { RenderConsole = console };
+
+        ui.Configuration(
+            model: "copilot/test-model",
+            workDirectory: "/repo",
+            maxSteps: 25,
+            enableBash: true,
+            readOnly: false,
+            noEnvContext: false,
+            confirmTools: ToolConfirmationMode.Auto,
+            reasoning: null,
+            contextTokens: 200_000,
+            shell: SharpCoder.ShellPreference.Auto,
+            bashHomeGuard: guard);
+
+        Assert.Contains("Home guard", console.Output);
+        Assert.Contains("$HOME", console.Output);
+        Assert.Contains(expected, console.Output);
+    }
+
+    [Theory]
     [InlineData(ToolConfirmationMode.Auto, "auto")]
     [InlineData(ToolConfirmationMode.Always, "always")]
     [InlineData(ToolConfirmationMode.Never, "off")]

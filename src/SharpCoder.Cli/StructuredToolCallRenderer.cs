@@ -115,7 +115,9 @@ internal sealed class StructuredToolCallRenderer
 
     private void RenderCompact(ToolCallUpdate detail)
     {
-        var status = detail.IsError ? "[red]✗[/]" : "[green]✓[/]";
+        // A hard guard refusal is not an exception, but it is not a successful call either: show
+        // the failure glyph so a human never reads a refused destructive command as "done".
+        var status = detail.IsError || WasRefused(detail) ? "[red]✗[/]" : "[green]✓[/]";
         var label = Label(detail.Name);
         var facts = detail.Facts;
         var args = detail.Arguments;
@@ -330,11 +332,16 @@ internal sealed class StructuredToolCallRenderer
 
     private static string Label(string name) => ToolDisplayLabels.Markup(name);
 
+    /// <summary>True when a built-in tool refused the call before producing any side effect.</summary>
+    private static bool WasRefused(ToolCallUpdate detail) => detail.Facts?.Refused == true;
+
     // ---------------------------------------------------------------- verbose
 
     private void RenderPanel(ToolCallUpdate detail)
     {
-        var status = detail.IsError ? "[red]✗ error[/]" : "[green]✓ ok[/]";
+        var status = detail.IsError ? "[red]✗ error[/]"
+            : WasRefused(detail) ? "[yellow]✗ refused[/]"
+            : "[green]✓ ok[/]";
         var elapsed = ToolDisplayFormatters.Duration(detail.Elapsed);
         var grid = new Grid().AddColumn();
 
@@ -368,6 +375,7 @@ internal sealed class StructuredToolCallRenderer
             if (facts.SkillCount is { } sc) metrics.Add($"{sc:n0} skills");
             if (facts.TimeoutMs is { } t) metrics.Add($"timeout {ToolDisplayFormatters.Timeout(t)}{(facts.TimeoutIsDefault == true ? " (default)" : string.Empty)}");
             if (facts.ExitCode is { } ec) metrics.Add($"exit {ec}");
+            if (facts.Refused == true) metrics.Add("refused");
             if (metrics.Count > 0)
                 grid.AddRow(new Markup($"  [dim]{Markup.Escape(string.Join(" · ", metrics))}[/]"));
         }
@@ -384,7 +392,7 @@ internal sealed class StructuredToolCallRenderer
         {
             Header = new PanelHeader($" 🔧 {Label(detail.Name)}  {status}  {Markup.Escape(elapsed)} "),
             Border = BoxBorder.Rounded,
-            BorderStyle = new Style(detail.IsError ? Color.Red : Color.Cyan1),
+            BorderStyle = new Style(detail.IsError || WasRefused(detail) ? Color.Red : Color.Cyan1),
             Expand = true,
         };
         SpectreWidgets.WriteWidget(_console, panel);

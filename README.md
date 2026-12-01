@@ -15,7 +15,7 @@ SharpCoder gives any `IChatClient` (OpenAI, Ollama, Azure, Anthropic, etc.) the 
 - **Persistent sessions** — multi-turn conversations with save/load to JSON
 - **Streaming** — `IAsyncEnumerable<StreamingUpdate>` for real-time token delivery
 - **Auto-compaction** — summarizes old context to stay within token limits
-- **Security by default** — path traversal protection, bash disabled by default
+- **Security by default** — path traversal protection, bash disabled by default, home-directory guard for shell commands
 - **Workspace-aware** — auto-loads `AGENTS.md` and `.github/copilot-instructions.md`
 - **Rich results and usage accounting** — per-call token usage, tool call count, full message history, diagnostics
 - **XML documentation** — shipped with both packages for IntelliSense
@@ -330,6 +330,8 @@ var options = new AgentOptions
     // Which shell execute_bash_command launches (default: Auto —
     // pwsh → powershell.exe → cmd.exe on Windows; bash → /bin/sh on Linux/macOS)
     BashShell = SharpCoder.ShellPreference.Auto,
+    // Refuse $HOME assignment and destructive home-path commands before launch (default: true)
+    BashHomeGuard = true,
 
     // File system tools (default: true)
     EnableFileOps = true,
@@ -413,6 +415,8 @@ processing — it is not a shell-quoted string.
 ```json
 {"command":"dotnet test --configuration Release", "timeout_ms":900000}
 ```
+
+**Home-directory guard (default on).** `BashHomeGuard` makes `execute_bash_command` inspect every command *before a shell process is created* and refuse it (as a tool result, with an explanation and the work directory) if it assigns `$HOME`, `$env:USERPROFILE`, `$env:HOMEDRIVE`, `$env:HOMEPATH`, `$env:HOME` or `$PSHOME`, or combines a delete/clear/format verb with a home path (`$HOME`, `~`, `%USERPROFILE%`, the literal user-profile path or its parent). PowerShell variable cmdlets/provider paths, cmd.exe `set`/`setx` and POSIX `HOME=`/`export`/`unset` forms are covered. This matters because PowerShell's `$HOME` is read-only and AllScope: `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error, the script continues, and `$HOME` still points at the real user profile — a following `Remove-Item -Recurse -Force $HOME` deletes the whole profile. The same rules are placed in the system prompt and tool description, sub-agents inherit the setting, and `SessionDiagnostics.BashHomeGuard` reports it. The check is conservative and text-level, **not a sandbox**: dynamically constructed names or `Invoke-Expression` can bypass it. Because it errs on the side of refusing, a destructive command that spells out an absolute path beneath the profile (for example a workspace in `C:\Users\<name>\source\…`) is also refused — use a workspace-relative path such as `./bin` instead. Set `BashHomeGuard = false` only in a disposable sandbox where managing the machine's home directory is intended.
 
 Caller cancellation propagates an `OperationCanceledException`; it does not return a timeout transcript, and raw captured output is not promised on cancellation. The command deadline covers root-process exit and redirected-output draining. Native process-tree termination is attempted while the root process is still alive; descendants that escaped ancestry or were reparented after root exit cannot reliably be found or killed, so cleanup is not guaranteed to be complete. The fixed five-second cleanup allowance bounds managed waits only, not synchronous OS calls, and there is no public `AgentOptions` command-timeout setting or managed background-job API. Completed output remains available with incomplete-capture diagnostics when output was not fully captured, and actual exit status is reported, including silent nonzero exits.
 
@@ -739,7 +743,8 @@ The source build produces a `SharpCoder.Cli` binary; the published .NET tool is 
 - **Bash disabled by default** — opt in explicitly with `EnableBash = true` (CLI: `--bash`)
 - **Web tools require a credential and guarded egress** — the CLI registers `web_search`/`web_fetch` only when `OLLAMA_API_KEY` is non-blank (in the process environment or `--env`), uses HTTPS with redirects disabled, and asks for consent under `--confirm-tools`; use `--no-web-tools` to remove them. Remote results are sanitized but remain untrusted data subject to prompt-injection policy.
 - **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the write tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
-- **No sandboxing for bash** — when enabled, the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
+- **Home-directory guard for bash (best-effort, not a sandbox)** — `execute_bash_command` refuses a command *before launching the shell* if it assigns `$HOME` (or `$env:USERPROFILE`, `$env:HOMEDRIVE`, `$env:HOMEPATH`, `$env:HOME`, `$PSHOME`) or combines a delete/clear/format verb with a home path (`$HOME`, `~`, `%USERPROFILE%`, the literal profile path or its parent). PowerShell's `$HOME` is read-only and AllScope: `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error while `$HOME` still resolves to the real user profile, so a following `Remove-Item -Recurse -Force $HOME` can erase the entire profile (SSH/PGP keys, credentials, documents). The refusal is returned to the model as a tool result so it can rewrite the command with an explicit workspace-relative path. Enabled by default through `AgentOptions.BashHomeGuard`; the CLI never disables it, so it still applies with `--confirm-tools never`/`-y`. The same rules are in the system prompt and tool description. This is a conservative text-level check, **not** a sandbox: dynamically built variable names, `Invoke-Expression` and other indirection can get past it.
+- **No sandboxing for bash** — apart from the guard above, when enabled the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
 
 ## License
 

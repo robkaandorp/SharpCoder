@@ -80,6 +80,40 @@ public class AgentFactoryAuthorizationTests
         Assert.Equal(0, prompter.AskCount);
     }
 
+    [Fact]
+    public async Task CreateAsync_YesFlag_HomeGuardStillRefusesDestructiveBashCommand()
+    {
+        // -y (--confirm-tools never) disables the consent prompt entirely. The hard $HOME guard
+        // must still refuse a recursive delete of the profile before any shell process exists.
+        using var dir = new TempDirectory();
+        var options = CliOptions.Parse(new[] { "run", "-w", dir.Path, "--bash", "-y", "task" })!;
+        var prompter = new DenyingPrompter();
+        const string command = "$HOME = 'C:\\Temp\\scratch'; Remove-Item -Recurse -Force $HOME";
+        var client = new ScriptedClient(
+            new ScriptedClient.Round
+            {
+                ToolName = "execute_bash_command",
+                ToolArgs = new Dictionary<string, object?> { ["command"] = command },
+            },
+            new ScriptedClient.Round { Text = "Acknowledged." });
+
+        await using var factory = new AgentFactory(
+            options,
+            new ConsoleUi(),
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => client,
+            prompter);
+        var (agent, _) = await factory.CreateAsync();
+
+        var session = AgentSession.Create();
+        await agent.ExecuteAsync(session, "clean up", TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, prompter.AskCount);
+        var results = string.Join(" | ", client.ToolResults);
+        Assert.Contains("COMMAND REFUSED BEFORE EXECUTION", results, StringComparison.Ordinal);
+        Assert.Contains("no shell process was started", results, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class DenyingPrompter : IToolConfirmationPrompter
     {
         public int AskCount { get; private set; }

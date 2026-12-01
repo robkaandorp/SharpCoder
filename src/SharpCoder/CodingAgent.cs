@@ -221,7 +221,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 logger: _logger,
                 shellPathOverride: options.BashShellPath,
                 shellArgsFormat: options.BashShellArgsFormat,
-                shell: options.BashShell);
+                shell: options.BashShell,
+                protectHomeDirectory: options.BashHomeGuard);
             _resolvedBashShell = _bashTools.ResolvedShellDescription;
         }
     }
@@ -1185,6 +1186,18 @@ public sealed class CodingAgent : IAsyncDisposable
             }
         }
 
+        if (_options.EnableBash)
+        {
+            // Defense in depth: the hard refusal lives in BashTools/ShellCommandGuard, but the model
+            // should never generate the command in the first place. A host that replaces SystemPrompt
+            // still gets these rules, and the bash tool description carries a short version too.
+            sb.AppendLine();
+            sb.AppendLine("# Shell safety");
+            sb.AppendLine(SharpCoder.Tools.ShellCommandGuard.SystemPromptGuidance);
+            if (_options.BashHomeGuard)
+                sb.AppendLine(SharpCoder.Tools.ShellCommandGuard.EnforcementNote);
+        }
+
         if (SubAgentsEffectivelyEnabled)
         {
             sb.AppendLine();
@@ -1215,6 +1228,7 @@ public sealed class CodingAgent : IAsyncDisposable
             WorkDirectory = _options.WorkDirectory,
             EnableBash = _options.EnableBash,
             BashShell = _resolvedBashShell ?? _options.BashShell.ToString(),
+            BashHomeGuard = _options.BashHomeGuard,
             EnableFileWrites = _options.EnableFileWrites,
             AutoLoadedWorkspaceInstructions = _options.AutoLoadWorkspaceInstructions,
             SkillsEnabled = _options.EnableSkills,

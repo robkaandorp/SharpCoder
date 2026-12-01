@@ -219,7 +219,8 @@ public sealed class ConsoleUi
         int envFileSkippedVariables = 0,
         string? configPath = null,
         bool configFileLoaded = false,
-        ManagedSessionInfo? managedSession = null)
+        ManagedSessionInfo? managedSession = null,
+        bool bashHomeGuard = true)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -241,6 +242,11 @@ public sealed class ConsoleUi
         table.AddRow("Bash timeout",
             $"[dim]{Markup.Escape(ToolDisplayFormatters.Timeout(effectiveTimeout))}" +
             (bashTimeoutMs is null ? " (default)" : string.Empty) + "[/]");
+        table.AddRow("Home guard", !enableBash
+            ? "[dim]n/a (bash disabled)[/]"
+            : bashHomeGuard
+                ? "[green]on[/] [dim]($HOME assignment and destructive home paths are refused)[/]"
+                : $"[{Warn}]off[/] [dim](host disabled AgentOptions.BashHomeGuard; $HOME is unprotected)[/]");
         table.AddRow("File writes", readOnly
             ? "[dim]disabled (--read-only)[/]"
             : $"[{Warn}]enabled[/] [dim](write_file/edit_file run without confirmation)[/]");

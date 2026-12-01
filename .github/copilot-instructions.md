@@ -93,9 +93,14 @@ form the core and are tightly coupled — change one, check the others:
   even on failure.
 
 Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
-`SkillTools.cs`) and are registered via `AIFunctionFactory.Create(...)` inside
-`CodingAgent.BuildChatOptions()`. All file operations are confined to
-`AgentOptions.WorkDirectory` — never introduce a tool that escapes it.
+`ShellCommandGuard.cs`, `SkillTools.cs`) and are registered via
+`AIFunctionFactory.Create(...)` inside `CodingAgent.BuildChatOptions()`.
+All file operations are confined to `AgentOptions.WorkDirectory` — never
+introduce a tool that escapes it. `ShellCommandGuard` is a **hard pre-flight
+check** inside `BashTools.execute_bash_command`: it refuses `$HOME`
+assignment and destructive home-path commands before a shell process exists.
+Keep its rules, the `# Shell safety` system-prompt section and the bash tool
+description in sync; never expose a model-controlled bypass.
 
 ## Conventions specific to this codebase
 
@@ -103,6 +108,14 @@ Tools live in `src/SharpCoder/Tools/` (`FileTools.cs`, `BashTools.cs`,
   parameters to `CodingAgent`; add a property to `AgentOptions` with a sensible
   default that preserves existing behavior (backward compat is a stated goal of
   every minor release — see `CHANGELOG.md`).
+- **Shell safety is a hard invariant.** `AgentOptions.BashHomeGuard` defaults to
+  `true`, sub-agents inherit the parent's value, and `SharpCoder.Cli` never
+  disables it (not even with `--confirm-tools never`/`-y`). The agent must never
+  assign `$HOME`/`$home` in PowerShell scripts — `$HOME` is read-only and
+  AllScope, so the assignment fails non-terminatingly while the variable still
+  resolves to the real user profile, and a following recursive delete can erase
+  the whole home directory. Destructive commands must use explicit, verified
+  paths inside the workdir. Do not weaken the guard or add an opt-out to the CLI.
 - **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
   `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
   Keep the public API source-compatible where practical, but the package now

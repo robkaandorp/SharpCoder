@@ -131,6 +131,35 @@ public class StructuredToolCallRendererTests
     }
 
     [Fact]
+    public void Compact_BashGuardRefusal_IsFlaggedAsFailed()
+    {
+        var console = TestConsoleFactory.Create(width: 120);
+        var renderer = Renderer(console, ToolDisplayMode.Compact);
+        var args = new Dictionary<string, object?> { ["command"] = "Remove-Item -Recurse -Force $HOME" };
+        var facts = new ToolCallFacts { TimeoutMs = 120000, TimeoutIsDefault = true, Refused = true };
+
+        renderer.Finished(Detail(name: "execute_bash_command", arguments: args, facts: facts,
+            result: "--- COMMAND REFUSED BEFORE EXECUTION (home-directory guard) ---"));
+
+        Assert.Contains("✗", console.Output);
+        Assert.Contains("refused", console.Output);
+        Assert.DoesNotContain("exit 0", console.Output);
+    }
+
+    [Fact]
+    public void Verbose_BashGuardRefusal_ShowsRefusedStatus()
+    {
+        var console = TestConsoleFactory.Create(width: 140);
+        var renderer = Renderer(console, ToolDisplayMode.Verbose);
+        var facts = new ToolCallFacts { TimeoutMs = 120000, TimeoutIsDefault = true, Refused = true };
+
+        renderer.Finished(Detail(name: "execute_bash_command", facts: facts,
+            result: "--- COMMAND REFUSED BEFORE EXECUTION (home-directory guard) ---"));
+
+        Assert.Contains("refused", console.Output);
+    }
+
+    [Fact]
     public void Compact_Bash_ExplicitTimeoutIsNotLabelledDefault()
     {
         var console = TestConsoleFactory.Create(width: 120);
