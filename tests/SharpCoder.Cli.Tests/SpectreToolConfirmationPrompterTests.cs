@@ -109,7 +109,7 @@ public class SpectreToolConfirmationPrompterTests
 
         Assert.Contains("tool authorization: write_file", console.Output);
         Assert.Contains("Write", console.Output);
-        Assert.Contains("```text", console.Output);
+        Assert.DoesNotContain("```", console.Output);
         Assert.Contains("filePath:", console.Output);
         // Markup.Escape doubles the brackets and MarkupLine parses them back to literal
         // characters, so the argument must be visible as the original verbatim value.
@@ -207,7 +207,7 @@ public class SpectreToolConfirmationPrompterTests
     }
 
     [Fact]
-    public async Task AskAsync_RendersFriendlyHeaderAndFencedBashBlock()
+    public async Task AskAsync_RendersFriendlyHeaderAndHighlightedBashWithoutMarkdownFences()
     {
         var console = TestConsoleFactory.Create();
         var prompter = new SpectreToolConfirmationPrompter(console, _ => Key(null));
@@ -218,14 +218,48 @@ public class SpectreToolConfirmationPrompterTests
 
         Assert.Contains("tool authorization: execute_bash_command", console.Output);
         Assert.Contains("Bash", console.Output);
-        Assert.Contains("```bash", console.Output);
-        Assert.Contains("```", console.Output);
+        // The preview is a Spectre panel, not rendered markdown: code fences must not leak as text.
+        Assert.DoesNotContain("```", console.Output);
+        // The command is still shown and highlighted (ShellSyntaxHighlighterTests covers the styles).
+        Assert.Contains("command:", console.Output);
         Assert.Contains("git", console.Output);
         Assert.Contains("--short", console.Output);
         Assert.Contains("echo", console.Output);
         Assert.DoesNotContain("[dim]", console.Output);
         Assert.DoesNotContain("[yellow]", console.Output);
         Assert.DoesNotContain("[magenta]", console.Output);
+    }
+
+    [Fact]
+    public async Task AskAsync_NoArguments_ShowsPlaceholderWithoutMarkdownFences()
+    {
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(console, _ => Key(null));
+
+        await prompter.AskAsync(Context(), TestContext.Current.CancellationToken);
+
+        Assert.Contains("(no arguments)", console.Output);
+        Assert.DoesNotContain("```", console.Output);
+    }
+
+    [Fact]
+    public async Task AskAsync_ArgumentValueContainingTripleTicks_IsPreservedVerbatim()
+    {
+        // Only the synthetic fences are gone; triple ticks that are part of an actual argument
+        // (for example a markdown file being written) must still be visible to the human.
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(console, _ => Key(null));
+
+        await prompter.AskAsync(
+            Context(("content", "```\nhello\n```")),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("content:", console.Output);
+        Assert.Contains("hello", console.Output);
+        // Exactly the two fences from the argument value. With the old synthetic fences this was
+        // four (opening "```text" + closing "```" + the two real ones).
+        var fenceCount = console.Output.Split("```", StringSplitOptions.None).Length - 1;
+        Assert.Equal(2, fenceCount);
     }
 
     private sealed class ThrowingPrompter : IToolConfirmationPrompter

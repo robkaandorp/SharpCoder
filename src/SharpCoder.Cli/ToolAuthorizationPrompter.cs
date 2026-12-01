@@ -262,16 +262,16 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     }
 
     /// <summary>
-    /// Returns already-escaped markup lines describing the tool arguments inside a fenced
-    /// triple-tick block. Bash commands get simple shell syntax highlighting; other values stay
-    /// escaped and verbatim so brackets and Spectre markup in file contents remain visible.
+    /// Returns already-escaped markup lines describing the tool arguments. Bash commands get simple
+    /// shell syntax highlighting; other values stay escaped and verbatim so brackets and Spectre
+    /// markup in file contents remain visible. The surrounding <see cref="Panel"/> already frames
+    /// the block, so no markdown-style code fences are emitted: Spectre renders <c>Markup</c>
+    /// widgets, not markdown, and a literal <c>```</c> line would be printed as visible text.
     /// </summary>
     private static IReadOnlyList<string> Describe(ToolAuthorizationContext context)
     {
         var lines = new List<string>();
         var isBash = context.ToolName == "execute_bash_command";
-        var language = isBash ? "bash" : "text";
-        lines.Add($"[dim]```{language}[/]");
         foreach (var (name, value) in context.Arguments)
         {
             var text = value?.ToString() ?? "(null)";
@@ -287,7 +287,6 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         }
         if (context.Arguments.Count == 0)
             lines.Add("  [dim](no arguments)[/]");
-        lines.Add("[dim]```[/]");
         return lines;
     }
 
