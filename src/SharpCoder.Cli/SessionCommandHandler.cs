@@ -1,8 +1,8 @@
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c> and <c>/session ...</c>,
-/// including checkpoint browsing and retention pruning).
+/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c>, <c>/compact</c> and
+/// <c>/session ...</c>, including checkpoint browsing and retention pruning).
 /// A switch finalizes the current transcript first, then replaces the active folder and lock;
 /// errors are reported through the injected console so a failed command never terminates the REPL.
 /// </summary>
@@ -12,7 +12,8 @@ internal sealed class SessionCommandHandler(
     int? contextTokens,
     SessionArtifactTools artifactTools,
     Func<char?>? readPruneKey = null,
-    Func<bool>? canPromptInteractively = null)
+    Func<bool>? canPromptInteractively = null,
+    Func<AgentSession, CancellationToken, Task<bool>>? compactSession = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
@@ -21,6 +22,7 @@ internal sealed class SessionCommandHandler(
     private readonly Func<char?> _readPruneKey = readPruneKey ?? (() => ReadPruneKey(ui));
     private readonly Func<bool> _canPromptInteractively = canPromptInteractively ??
         (() => !Console.IsInputRedirected && !Console.IsOutputRedirected);
+    private readonly Func<AgentSession, CancellationToken, Task<bool>>? _compactSession = compactSession;
 
     private static char? ReadPruneKey(ConsoleUi ui)
     {
@@ -61,6 +63,64 @@ internal sealed class SessionCommandHandler(
             var forked = await _sessions.ForkAsync(name, ct: ct).ConfigureAwait(false);
             _ui.SessionForked(forked.Info, forked.Session, sourceName);
         }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Manually compacts the active session's conversation history, bypassing threshold and
+    /// auto-compaction settings. Works in both managed and in-memory (<c>--no-session-history</c>)
+    /// sessions without warning.
+    /// </summary>
+    public async Task HandleCompactAsync(string? arg, CancellationToken ct = default)
+    {
+        if (!string.IsNullOrWhiteSpace(arg))
+        {
+            _ui.Error("/compact takes no arguments.");
+            return;
+        }
+
+        var active = _sessions.Active;
+        if (active is null)
+        {
+            _ui.Error("there is no active managed session.");
+            return;
+        }
+
+        if (_compactSession is null)
+        {
+            _ui.Error("compaction is unavailable in this session.");
+            return;
+        }
+
+        bool compacted;
+        try
+        {
+            compacted = await _ui.RenderStandaloneCompactionAsync(
+                () => _compactSession(active.Session, ct),
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
+            _ui.Info("cancelled.");
+            return;
+        }
+        catch (Exception ex) when (SessionCommandErrors.IsRecoverable(ex) ||
+                                   ex is HttpRequestException or TimeoutException)
+        {
+            _ui.Error(ex.Message);
+            return;
+        }
+
+        if (!compacted)
+        {
+            if (_ui.LastStandaloneCompactionAttempted)
+                _ui.Error("context compaction failed or produced no summary; session history was left unchanged.");
+            else
+                _ui.Info("Nothing to compact — not enough messages in the active session.");
+            return;
+        }
+
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
     }
 
     /// <summary>

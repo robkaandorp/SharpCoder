@@ -101,8 +101,6 @@ internal static class Program
             WarningSink = ui.Warning,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
-        var sessionCommands = new SessionCommandHandler(
-            sessions, ui, options.ContextTokens, artifactTools);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         await using var factory = new AgentFactory(options, ui)
         {
@@ -111,6 +109,12 @@ internal static class Program
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
             ArtifactTools = artifactTools,
         };
+        var sessionCommands = new SessionCommandHandler(
+            sessions,
+            ui,
+            options.ContextTokens,
+            artifactTools,
+            compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct));
         AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
         CodingAgent agent;
@@ -293,7 +297,9 @@ internal static class Program
         _activeTurn = turnCts;
         try
         {
-            var stream = agent.ExecuteStreamingAsync(session, input, turnCts.Token);
+            var stream = SessionArtifactFactsStream.Wrap(
+                agent.ExecuteStreamingAsync(session, input, turnCts.Token),
+                turnCts.Token);
             var result = await ui.RenderStreamAsync(stream, turnCts.Token).ConfigureAwait(false);
             if (result is null)
             {
@@ -359,6 +365,21 @@ internal static class Program
             case "/fork":
                 await sessionCommands.HandleForkAsync(arg).ConfigureAwait(false);
                 return false;
+
+            case "/compact":
+            {
+                using var compactCts = new CancellationTokenSource();
+                _activeTurn = compactCts;
+                try
+                {
+                    await sessionCommands.HandleCompactAsync(arg, compactCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _activeTurn = null;
+                }
+                return false;
+            }
 
             case "/session":
                 await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);

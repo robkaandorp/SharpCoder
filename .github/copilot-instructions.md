@@ -196,7 +196,9 @@ description in sync; never expose a model-controlled bypass.
   `SessionArtifactTools` registers `list_session_artifacts`,
   `read_session_artifact`, `write_session_artifact`, `edit_session_artifact`, `delete_session_artifact`
   (the write/edit/delete tools are guarded by `--confirm-tools` and omitted in
-  `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`.
+  `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`;
+  `SessionArtifactRenderFacts` + `SessionArtifactFactsStream` keep their compact
+  rendering metrics CLI-only without modifying core `ToolCallFacts`.
   All returned content is labeled `UNTRUSTED DATA`; history search reads bounded
   checkpoint/event metadata and snapshot filenames only, never rehydrating full
   transcripts. Artifact writes use `AtomicFile`; deletion removes one regular
@@ -219,9 +221,12 @@ description in sync; never expose a model-controlled bypass.
   `/session prune`; prune uses a single-key `IAnsiConsoleInput` confirmation, never
   `AnsiConsole.Confirm`. The phase-2
   lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,
-  `/new [name]`, `/session open|rename|list|path`) are CLI-only: parsing and help
+  `/new [name]`, `/compact`, `/session open|rename|list|path`) are CLI-only: parsing and help
   live in `CliOptions`, REPL dispatch in `SessionCommandHandler`, and folder,
-  lock and registry transitions in `SessionManager`. A switch must finalize
+  lock and registry transitions in `SessionManager` (`/compact` delegates through
+  `AgentFactory.CompactAsync` -> `CodingAgent.CompactAsync` with
+  `CompactionCheckpointReason.Manual`, drives `ConsoleUi.RenderStandaloneCompactionAsync`,
+  and also works in `--no-session-history` mode). A switch must finalize
   `latest.json` before releasing the old `.lock` and acquiring the new one;
   `--no-session-history` disables all lifecycle commands (bare `/session`
   statistics still work in memory). `Program` must read

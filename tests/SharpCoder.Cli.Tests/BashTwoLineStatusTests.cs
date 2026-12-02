@@ -114,12 +114,13 @@ public class BashTwoLineStatusTests
         var final = new StructuredToolCallRenderer(console, ToolDisplayMode.Compact, false);
         final.Finished(BashFinished());
 
-        // The transient row has cyan/yellow/dim SGR codes like the permanent result, and its
-        // running clock never exposes milliseconds or tenths.
+        // The transient row has cyan/yellow/dim SGR codes like the permanent result; sub-second
+        // elapsed time shows milliseconds (0ms), while >= 1s uses whole seconds without tenths.
         Assert.Contains("\x1b[38;5;11m", initial);
         Assert.Contains("\x1b[38;5;14mBash", initial);
         Assert.Contains("\x1b[2m", initial);
-        Assert.Contains("0s · ", initial);
+        Assert.Contains("0ms · ", initial);
+        Assert.Contains("1s · ", initial);
         Assert.Contains("running", initial);
         Assert.DoesNotContain("1.4s", initial);
         Assert.DoesNotContain("1499ms", initial);

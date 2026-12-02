@@ -201,27 +201,45 @@ public sealed class ContextCompactor
     /// Internal compaction entry point carrying both the execution's <see cref="ChatOptions"/> and
     /// its built system prompt, so the cache-friendly path can reproduce the exact cached prefix.
     /// </summary>
-    internal async Task<bool> CompactIfNeededAsync(
+    internal Task<bool> CompactIfNeededAsync(
         AgentSession session,
         AgentOptions options,
         UsageRecorder? recorder,
         ChatOptions? chatOptions,
         string? systemPrompt,
         CancellationToken ct)
+        => CompactIfNeededAsync(
+            session, options, recorder, chatOptions, systemPrompt,
+            force: false, CompactionCheckpointReason.Threshold, ct);
+
+    /// <summary>
+    /// Internal compaction entry point carrying the execution's <see cref="ChatOptions"/>, built
+    /// system prompt, whether threshold/auto-compaction guards are bypassed, and the
+    /// <see cref="CompactionCheckpointReason"/> recorded on checkpoints.
+    /// </summary>
+    internal async Task<bool> CompactIfNeededAsync(
+        AgentSession session,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatOptions? chatOptions,
+        string? systemPrompt,
+        bool force,
+        CompactionCheckpointReason reason,
+        CancellationToken ct)
     {
-        if (!options.EnableAutoCompaction) return false;
+        if (!force && !options.EnableAutoCompaction) return false;
 
         var threshold = (long)(options.MaxContextTokens * options.CompactionThreshold);
         var estimated = session.LastKnownContextTokens > 0
             ? session.LastKnownContextTokens
             : session.EstimatedContextTokens;
 
-        if (estimated < threshold) return false;
+        if (!force && estimated < threshold) return false;
 
         if (UseProviderCache())
             return await CompactWithProviderCacheAsync(
                 session, options, recorder, chatOptions, null, systemPrompt,
-                CompactionCheckpointReason.Threshold, ct);
+                reason, ct);
 
         var startIndex = FindStartIndex(session.MessageHistory);
         if (session.MessageHistory.Count - startIndex <= options.CompactionRetainRecent)
@@ -230,16 +248,25 @@ public sealed class ContextCompactor
         var tokensBefore = estimated;
         var messagesBefore = session.MessageHistory.Count - startIndex;
 
-        _logger.LogInformation(
-            "Context compaction triggered: ~{Tokens} tokens (threshold: {Threshold}), {Messages} messages",
-            estimated, threshold, messagesBefore);
+        if (force)
+        {
+            _logger.LogInformation(
+                "Manual context compaction triggered: ~{Tokens} tokens, {Messages} messages",
+                estimated, messagesBefore);
+        }
+        else
+        {
+            _logger.LogInformation(
+                "Context compaction triggered: ~{Tokens} tokens (threshold: {Threshold}), {Messages} messages",
+                estimated, threshold, messagesBefore);
+        }
 
-        var checkpoint = CreateCheckpointScope(session, options, CompactionCheckpointReason.Threshold);
+        var checkpoint = CreateCheckpointScope(session, options, reason);
         try
         {
             var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
                 session.MessageHistory, startIndex, null, options,
-                substituteNullSummary: true, ResolveRecorder(recorder, session, options),
+                substituteNullSummary: !force, ResolveRecorder(recorder, session, options),
                 protectedMessage: null, ct, checkpoint);
 
             if (!compacted)

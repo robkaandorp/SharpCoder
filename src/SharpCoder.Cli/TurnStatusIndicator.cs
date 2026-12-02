@@ -494,7 +494,7 @@ internal sealed class TurnStatusIndicator
             else if (_kind == StatusKind.ToolCall && _compact is not null && CanUseStyledToolRegion)
                 PaintCompactToolRegion(elapsed);
             else
-                PaintOneLine(now, seconds);
+                PaintOneLine(elapsed);
         }
         else if (_kind == StatusKind.ToolCall && !_toolNoticeWritten)
         {
@@ -506,7 +506,7 @@ internal sealed class TurnStatusIndicator
         else if (_kind != StatusKind.ToolCall &&
                  EnableGenerationStatus && (RecordedStatusAllowed?.Invoke() ?? true))
         {
-            SpectreWidgets.WriteMarkupLine(_console, $"[dim]{Markup.Escape(StatusLabel(now, seconds))}[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]{Markup.Escape(StatusLabel(elapsed))}[/]");
         }
 
         _lastPaintAt = now;
@@ -529,9 +529,9 @@ internal sealed class TurnStatusIndicator
         _lastLength = Math.Max(_lastLength, label.Length);
     }
 
-    private void PaintOneLine(DateTimeOffset now, int seconds)
+    private void PaintOneLine(TimeSpan elapsed)
     {
-        var label = StatusLabel(now, seconds);
+        var label = StatusLabel(elapsed);
         var clear = _lastLength > label.Length
             ? new string(' ', _lastLength - label.Length)
             : string.Empty;
@@ -592,12 +592,16 @@ internal sealed class TurnStatusIndicator
         _lastLength = Math.Max(_lastLength, width);
     }
 
-    private string StatusLabel(DateTimeOffset now, int seconds) => _kind switch
+    private string StatusLabel(TimeSpan elapsed)
     {
-        StatusKind.Compacting => $"{CompactingLabel} {seconds.ToString(CultureInfo.InvariantCulture)}s",
-        StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel}",
-        _ => $"… generating {_chars:n0} chars · {seconds.ToString(CultureInfo.InvariantCulture)}s",
-    };
+        var formattedElapsed = ToolDisplayFormatters.Elapsed(elapsed);
+        return _kind switch
+        {
+            StatusKind.Compacting => $"{CompactingLabel} {formattedElapsed}",
+            StatusKind.ToolCall => $"{SpinnerFrames[_toolFrame % SpinnerFrames.Length]} {_toolLabel} · {formattedElapsed}",
+            _ => $"… generating {_chars:n0} chars · {formattedElapsed}",
+        };
+    }
 
     private void ClearTransientRegion()
     {

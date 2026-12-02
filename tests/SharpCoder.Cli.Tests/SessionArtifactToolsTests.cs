@@ -488,6 +488,122 @@ public class SessionArtifactToolsTests
         Assert.Equal(SessionArtifactTools.MaxSearchResults, CountOccurrences(result, "[event:"));
     }
 
+    [Fact]
+    public async Task RenderFacts_PublishedAcrossArtifactAndHistoryTools_WithCrlfAndEofClamping()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var previous = SessionArtifactFactsContext.BeginTurn(out var channel);
+        try
+        {
+            var writeCall = new ToolCallUpdate { Name = SessionArtifactTools.WriteToolName, CallId = "w1" };
+            channel.BeginToolCall(writeCall);
+            await harness.Tools.WriteSessionArtifactAsync("notes.md", "alpha\r\nbeta\r\ngamma", TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(writeCall);
+            Assert.NotNull(writeCall.Facts);
+            Assert.Equal("alpha\r\nbeta\r\ngamma".Length, writeCall.Facts!.CharactersWritten);
+            Assert.Equal(writeCall.Facts.CharactersWritten, writeCall.Facts.CharactersAdded);
+
+            var readCall = new ToolCallUpdate { Name = SessionArtifactTools.ReadToolName, CallId = "r1" };
+            channel.BeginToolCall(readCall);
+            await harness.Tools.ReadSessionArtifactAsync("notes.md", offset: 2, limit: 50, TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(readCall);
+            Assert.NotNull(readCall.Facts);
+            Assert.Equal(2, readCall.Facts!.StartLine);
+            Assert.Equal(3, readCall.Facts.EndLine);
+            Assert.Equal("beta".Length + "gamma".Length, readCall.Facts.CharactersRead);
+
+            var emptyReadCall = new ToolCallUpdate { Name = SessionArtifactTools.ReadToolName, CallId = "r-empty" };
+            channel.BeginToolCall(emptyReadCall);
+            await harness.Tools.ReadSessionArtifactAsync("notes.md", offset: 99, limit: 5, TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(emptyReadCall);
+            Assert.NotNull(emptyReadCall.Facts);
+            Assert.Equal(0, emptyReadCall.Facts!.CharactersRead);
+
+            var editCall = new ToolCallUpdate { Name = SessionArtifactTools.EditToolName, CallId = "e1" };
+            channel.BeginToolCall(editCall);
+            await harness.Tools.EditSessionArtifactAsync("notes.md", "beta", "delta-123", TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(editCall);
+            Assert.NotNull(editCall.Facts);
+            Assert.Equal(1, editCall.Facts!.OccurrencesReplaced);
+            Assert.Equal("beta".Length, editCall.Facts.CharactersRemoved);
+            Assert.Equal("delta-123".Length, editCall.Facts.CharactersAdded);
+
+            var listCall = new ToolCallUpdate { Name = SessionArtifactTools.ListToolName, CallId = "l1" };
+            channel.BeginToolCall(listCall);
+            await harness.Tools.ListSessionArtifactsAsync(TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(listCall);
+            Assert.NotNull(listCall.Facts);
+            Assert.Equal(1, listCall.Facts!.MatchCount);
+
+            await File.WriteAllTextAsync(
+                harness.Active.EventsPath!,
+                "{\"kind\":\"turn\",\"detail\":\"delta match\"}\n",
+                TestContext.Current.CancellationToken);
+            var searchCall = new ToolCallUpdate { Name = SessionArtifactTools.SearchToolName, CallId = "s1" };
+            channel.BeginToolCall(searchCall);
+            await harness.Tools.SearchSessionHistoryAsync("delta", max_results: 5, TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(searchCall);
+            Assert.NotNull(searchCall.Facts);
+            Assert.Equal(1, searchCall.Facts!.MatchCount);
+
+            var deleteCall = new ToolCallUpdate { Name = SessionArtifactTools.DeleteToolName, CallId = "d1" };
+            channel.BeginToolCall(deleteCall);
+            await harness.Tools.DeleteSessionArtifactAsync("notes.md", TestContext.Current.CancellationToken);
+            channel.CompleteToolCall(deleteCall);
+            Assert.NotNull(deleteCall.Facts);
+            Assert.Equal(1, deleteCall.Facts!.MatchCount);
+        }
+        finally
+        {
+            SessionArtifactFactsContext.EndTurn(previous);
+        }
+    }
+
+    [Fact]
+    public async Task RenderFacts_NotPublishedOnHandledFailures()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(
+            Path.Combine(harness.ArtifactsDirectory, "doc.md"),
+            "hello world",
+            TestContext.Current.CancellationToken);
+        var previous = SessionArtifactFactsContext.BeginTurn(out var channel);
+        try
+        {
+            var readMiss = new ToolCallUpdate { Name = SessionArtifactTools.ReadToolName, CallId = "read-miss" };
+            channel.BeginToolCall(readMiss);
+            var missing = await harness.Tools.ReadSessionArtifactAsync("missing.md", cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Contains("was not found", missing, StringComparison.OrdinalIgnoreCase);
+            channel.CompleteToolCall(readMiss);
+            Assert.Null(readMiss.Facts);
+
+            var writeBad = new ToolCallUpdate { Name = SessionArtifactTools.WriteToolName, CallId = "write-bad" };
+            channel.BeginToolCall(writeBad);
+            var badWrite = await harness.Tools.WriteSessionArtifactAsync("../escape.md", "x", TestContext.Current.CancellationToken);
+            Assert.Contains("artifact write failed", badWrite, StringComparison.Ordinal);
+            channel.CompleteToolCall(writeBad);
+            Assert.Null(writeBad.Facts);
+
+            var editMiss = new ToolCallUpdate { Name = SessionArtifactTools.EditToolName, CallId = "edit-miss" };
+            channel.BeginToolCall(editMiss);
+            var badEdit = await harness.Tools.EditSessionArtifactAsync("doc.md", "not-found", "y", TestContext.Current.CancellationToken);
+            Assert.Contains("not found", badEdit, StringComparison.OrdinalIgnoreCase);
+            channel.CompleteToolCall(editMiss);
+            Assert.Null(editMiss.Facts);
+
+            var deleteMiss = new ToolCallUpdate { Name = SessionArtifactTools.DeleteToolName, CallId = "delete-miss" };
+            channel.BeginToolCall(deleteMiss);
+            var badDelete = await harness.Tools.DeleteSessionArtifactAsync("missing.md", TestContext.Current.CancellationToken);
+            Assert.Contains("was not found", badDelete, StringComparison.OrdinalIgnoreCase);
+            channel.CompleteToolCall(deleteMiss);
+            Assert.Null(deleteMiss.Facts);
+        }
+        finally
+        {
+            SessionArtifactFactsContext.EndTurn(previous);
+        }
+    }
+
     private static AIFunction Tool(IReadOnlyList<AITool> tools, string name) =>
         Assert.IsAssignableFrom<AIFunction>(tools.Single(tool => tool.Name == name));
 

@@ -47,6 +47,33 @@ internal static class ToolDisplayFormatters
     }
 
     /// <summary>
+    /// Formats an in-progress elapsed duration: sub-second values keep milliseconds
+    /// (<c>0ms</c>, <c>820ms</c>, <c>999ms</c>), whole seconds below one minute are floored without
+    /// decimals (<c>1s</c>, <c>59s</c>), and longer durations use compact units (<c>1m</c>,
+    /// <c>2m4s</c>, <c>1h5m</c>, <c>25h</c>). Culture-invariant.
+    /// </summary>
+    public static string Elapsed(TimeSpan value)
+    {
+        if (value <= TimeSpan.Zero || value.TotalMilliseconds < 1)
+            return "0ms";
+
+        if (value.TotalMilliseconds < 1000)
+            return Duration(value);
+
+        var total = (long)Math.Floor(value.TotalSeconds);
+        if (total < 60)
+            return total.ToString(CultureInfo.InvariantCulture) + "s";
+
+        var hours = total / 3600;
+        var minutes = total % 3600 / 60;
+        var secs = total % 60;
+
+        if (hours > 0)
+            return NonZeroUnits(("h", hours), ("m", minutes));
+        return NonZeroUnits(("m", minutes), ("s", secs));
+    }
+
+    /// <summary>
     /// Joins only the non-zero (unit, value) pairs with no separator, e.g. <c>1h5m</c>, <c>25h</c>,
     /// <c>2m3s</c>. The first unit is always emitted (it is non-zero by construction).
     /// </summary>

@@ -18,7 +18,7 @@ internal static class ToolDisplayLabels
         "execute_bash_command" => "Bash",
         "web_search" => "Search",
         "web_fetch" => "Fetch",
-        "list_session_artifacts" => "Artifacts",
+        "list_session_artifacts" => "Artifact List",
         "read_session_artifact" => "Artifact Read",
         "write_session_artifact" => "Artifact Write",
         "edit_session_artifact" => "Artifact Edit",

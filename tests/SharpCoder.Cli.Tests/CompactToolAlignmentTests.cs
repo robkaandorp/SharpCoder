@@ -164,6 +164,18 @@ public class CompactToolAlignmentTests
                 (ToolCallFacts?)new ToolCallFacts { MatchCount = 12 }, "8ms"),
             ("list_skills", new Dictionary<string, object?>(),
                 (ToolCallFacts?)new ToolCallFacts { SkillCount = 3 }, "8ms"),
+            (SessionArtifactTools.ReadToolName, new Dictionary<string, object?> { ["path"] = "nested/plan.md", ["offset"] = 1, ["limit"] = 20 },
+                (ToolCallFacts?)new ToolCallFacts { StartLine = 1, EndLine = 10, CharactersRead = 240 }, "8ms"),
+            (SessionArtifactTools.WriteToolName, new Dictionary<string, object?> { ["path"] = "nested/plan.md" },
+                (ToolCallFacts?)new ToolCallFacts { CharactersWritten = 240 }, "8ms"),
+            (SessionArtifactTools.EditToolName, new Dictionary<string, object?> { ["path"] = "nested/plan.md" },
+                (ToolCallFacts?)new ToolCallFacts { OccurrencesReplaced = 1, CharactersRemoved = 4, CharactersAdded = 9 }, "8ms"),
+            (SessionArtifactTools.DeleteToolName, new Dictionary<string, object?> { ["path"] = "nested/plan.md" },
+                (ToolCallFacts?)new ToolCallFacts { MatchCount = 1 }, "8ms"),
+            (SessionArtifactTools.ListToolName, new Dictionary<string, object?>(),
+                (ToolCallFacts?)new ToolCallFacts { MatchCount = 4 }, "8ms"),
+            (SessionArtifactTools.SearchToolName, new Dictionary<string, object?> { ["query"] = "compaction" },
+                (ToolCallFacts?)new ToolCallFacts { MatchCount = 2 }, "8ms"),
         })
         {
             var console = TestConsoleFactory.Create(width: 80);

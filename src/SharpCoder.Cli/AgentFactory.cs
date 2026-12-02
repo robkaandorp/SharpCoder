@@ -59,6 +59,19 @@ public sealed class AgentFactory : IAsyncDisposable
             ComposeCustomInstructions(_baseCustomInstructions));
     }
 
+    /// <summary>
+    /// Manually compacts <paramref name="session"/> through the active agent after refreshing
+    /// custom instructions so any REPL session switch is reflected in the replayed system prompt.
+    /// </summary>
+    internal Task<bool> CompactAsync(AgentSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (_agent is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        RefreshCustomInstructions();
+        return _agent.CompactAsync(session, ct);
+    }
+
     public AgentFactory(CliOptions options, ConsoleUi ui)
         : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
     {

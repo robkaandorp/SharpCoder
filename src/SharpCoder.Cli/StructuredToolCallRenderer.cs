@@ -60,6 +60,9 @@ internal sealed class StructuredToolCallRenderer
         var subject = detail.Name switch
         {
             "read_file" or "write_file" or "edit_file" => ToolDisplayFormatters.Argument(detail.Arguments, "filePath"),
+            "read_session_artifact" or "write_session_artifact" or "edit_session_artifact" or "delete_session_artifact" =>
+                ToolDisplayFormatters.Argument(detail.Arguments, "path"),
+            "search_session_history" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
             "glob" or "grep" => ToolDisplayFormatters.Argument(detail.Arguments, "pattern"),
             "load_skill" => ToolDisplayFormatters.Argument(detail.Arguments, "name"),
             "execute_bash_command" => ToolDisplayFormatters.Argument(detail.Arguments, "command"),
@@ -138,6 +141,12 @@ internal sealed class StructuredToolCallRenderer
             "read_file" => ReadFileParts(args, facts),
             "edit_file" => EditFileParts(args, facts),
             "write_file" => WriteFileParts(args, facts),
+            "read_session_artifact" => ArtifactReadParts(args, facts),
+            "edit_session_artifact" => ArtifactEditParts(args, facts),
+            "write_session_artifact" => ArtifactWriteParts(args, facts),
+            "delete_session_artifact" => ArtifactDeleteParts(args, facts),
+            "list_session_artifacts" => ArtifactListParts(facts),
+            "search_session_history" => HistorySearchParts(args, facts),
             "load_skill" => SkillParts(args, facts),
             "list_skills" => SkillsParts(facts),
             "glob" => GlobParts(args, facts),
@@ -230,29 +239,117 @@ internal sealed class StructuredToolCallRenderer
             ? ms
             : null;
 
-    /// <summary>File read/edit/write share the same subject: an emphasised, compact file path.</summary>
-    private (CompactSubject, string) ReadFileParts(IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    /// <summary>File and artifact read/edit/write share the same subject formatting and metrics.</summary>
+    private static (CompactSubject, string) ReadFileParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts) =>
+        ReadParts(
+            ToolDisplayFormatters.Argument(args, "filePath"),
+            args,
+            facts,
+            defaultLimit: 2000,
+            maxLimit: int.MaxValue);
+
+    private static (CompactSubject, string) ArtifactReadParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts) =>
+        ReadParts(
+            ToolDisplayFormatters.Argument(args, "path"),
+            args,
+            facts,
+            defaultLimit: SessionArtifactTools.DefaultReadLines,
+            maxLimit: SessionArtifactTools.MaxReadLines);
+
+    private static (CompactSubject, string) ReadParts(
+        string? path,
+        IReadOnlyDictionary<string, object?> args,
+        ToolCallFacts? facts,
+        int defaultLimit,
+        int maxLimit)
     {
-        var range = facts?.StartLine is { } start && facts.EndLine is { } end
-            ? $"{start}–{end}"
-            : "?";
+        var range = FormatReadRange(args, facts, defaultLimit, maxLimit);
         var chars = facts?.CharactersRead is { } n ? $"{n:n0} chars" : "? chars";
-        return (CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")), $"{range} · {chars}");
+        return (CompactSubject.Path(path), $"{range} · {chars}");
     }
 
-    private (CompactSubject, string) EditFileParts(IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    private static string FormatReadRange(
+        IReadOnlyDictionary<string, object?> args,
+        ToolCallFacts? facts,
+        int defaultLimit,
+        int maxLimit)
+    {
+        if (facts?.StartLine is { } start && facts.EndLine is { } end)
+            return $"{start}–{end}";
+
+        var hasOffset = TryParseIntArgument(args, "offset", out var rawOffset);
+        var hasLimit = TryParseIntArgument(args, "limit", out var rawLimit);
+        if (!hasOffset && !hasLimit)
+            return "?";
+
+        var fallbackStart = hasOffset ? Math.Max(1, rawOffset) : 1;
+        var take = hasLimit
+            ? (rawLimit <= 0 ? 1 : Math.Min(rawLimit, maxLimit))
+            : defaultLimit;
+        var fallbackEnd = (long)fallbackStart + take - 1;
+        return $"{fallbackStart}–{fallbackEnd}";
+    }
+
+    private static bool TryParseIntArgument(IReadOnlyDictionary<string, object?> args, string key, out int value)
+    {
+        value = 0;
+        var raw = ToolDisplayFormatters.Argument(args, key);
+        return raw is not null &&
+               int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                   System.Globalization.CultureInfo.InvariantCulture, out value);
+    }
+
+    private static (CompactSubject, string) EditFileParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts) =>
+        EditParts(ToolDisplayFormatters.Argument(args, "filePath"), facts);
+
+    private static (CompactSubject, string) ArtifactEditParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts) =>
+        EditParts(ToolDisplayFormatters.Argument(args, "path"), facts);
+
+    private static (CompactSubject, string) EditParts(string? path, ToolCallFacts? facts)
     {
         var occurrences = facts?.OccurrencesReplaced is { } n ? $"{n}×" : "?×";
         var removed = facts?.CharactersRemoved is { } r ? $"−{r:n0}" : "−?";
         var added = facts?.CharactersAdded is { } a ? $"+{a:n0}" : "+?";
-        return (CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")),
-            $"{occurrences} · {removed}/{added} chars");
+        return (CompactSubject.Path(path), $"{occurrences} · {removed}/{added} chars");
     }
 
-    private (CompactSubject, string) WriteFileParts(IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    private static (CompactSubject, string) WriteFileParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
     {
         var chars = facts?.CharactersWritten is { } n ? $"{n:n0} chars" : "? chars";
         return (CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")), chars);
+    }
+
+    private static (CompactSubject, string) ArtifactWriteParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    {
+        var count = facts?.CharactersWritten ?? facts?.CharactersAdded;
+        var chars = count is { } n ? $"{n:n0} chars" : "? chars";
+        return (CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path")), chars);
+    }
+
+    private static (CompactSubject, string) ArtifactDeleteParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    {
+        var metric = facts?.MatchCount is { } n
+            ? (n == 1 ? "1 file" : $"{n:n0} files")
+            : "? files";
+        return (CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path")), metric);
+    }
+
+    private static (CompactSubject, string) ArtifactListParts(ToolCallFacts? facts) =>
+        (CompactSubject.Plain(string.Empty),
+            facts?.MatchCount is { } n ? $"{n:n0} artifacts" : "? artifacts");
+
+    private static (CompactSubject, string) HistorySearchParts(
+        IReadOnlyDictionary<string, object?> args, ToolCallFacts? facts)
+    {
+        var count = facts?.MatchCount is { } n ? $"{n:n0} hits" : "? hits";
+        return (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"), count);
     }
 
     private static (CompactSubject, string) SkillParts(
@@ -312,6 +409,10 @@ internal sealed class StructuredToolCallRenderer
         {
             "read_file" or "edit_file" or "write_file" =>
                 CompactSubject.Path(ToolDisplayFormatters.Argument(args, "filePath")),
+            "read_session_artifact" or "edit_session_artifact" or "write_session_artifact" or "delete_session_artifact" =>
+                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path")),
+            "list_session_artifacts" => CompactSubject.Plain(string.Empty),
+            "search_session_history" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
             "glob" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "pattern") ?? "?"),
             "grep" => CompactSubject.Bold(GrepStartSubject(args)),
             "load_skill" => CompactSubject.Bold(ToolDisplayFormatters.Argument(args, "name") ?? "?"),

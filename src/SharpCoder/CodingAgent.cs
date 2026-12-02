@@ -498,6 +498,40 @@ public sealed class CodingAgent : IAsyncDisposable
     }
 
     /// <summary>
+    /// Manually compacts <paramref name="session"/> using this agent's configured compaction
+    /// strategy (provider-cache replay when sharing the main client, or bounded summarization when a
+    /// dedicated <see cref="AgentOptions.CompactionClient"/> is configured), bypassing threshold and
+    /// <see cref="AgentOptions.EnableAutoCompaction"/> checks.
+    /// </summary>
+    /// <param name="session">The session whose conversation history should be compacted.</param>
+    /// <param name="ct">Cancels the compaction summary request.</param>
+    /// <returns>
+    /// <c>true</c> if history was compacted; <c>false</c> when there are too few messages to
+    /// compact, summarization returned no content, or a handled summarization error occurred.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="session"/> is <c>null</c>.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the agent has already been disposed.</exception>
+    /// <exception cref="OperationCanceledException">Propagated when <paramref name="ct"/> cancels the summary request.</exception>
+    public Task<bool> CompactAsync(AgentSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(CodingAgent));
+
+        var recorder = new UsageRecorder(_options, session, _logger);
+        var chatOptions = BuildChatOptions(recorder, ct);
+        return _compactor.CompactIfNeededAsync(
+            session,
+            _options,
+            recorder,
+            chatOptions,
+            BuildSystemPrompt(),
+            force: true,
+            CompactionCheckpointReason.Manual,
+            ct);
+    }
+
+    /// <summary>
     /// Execute a task with streaming, yielding incremental text updates as they arrive,
     /// with optional image attachments.
     /// The final update has <see cref="StreamingUpdateKind.Completed"/> with the full <see cref="AgentResult"/>.

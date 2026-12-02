@@ -112,7 +112,9 @@ internal sealed class SessionArtifactTools
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return RenderList(await ListAsync(cancellationToken).ConfigureAwait(false));
+            var result = await ListAsync(cancellationToken).ConfigureAwait(false);
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(ItemCount: result.Artifacts.Count));
+            return RenderList(result);
         }
         catch (Exception ex) when (IsRecoverable(ex))
         {
@@ -158,16 +160,24 @@ internal sealed class SessionArtifactTools
             if (start > lines.Length || lines.Length == 0)
             {
                 sb.AppendLine("No lines are available in the requested range.");
+                SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(CharactersRead: 0));
                 return TruncateOutput(sb.ToString(), MaxReadChars);
             }
 
+            long charactersRead = 0;
             for (var lineNumber = start; lineNumber <= end; lineNumber++)
             {
+                var sanitized = SanitizeContent(lines[lineNumber - 1], MaxLineChars);
+                charactersRead += sanitized.Length;
                 sb.Append(lineNumber).Append(": ");
-                sb.AppendLine(SanitizeContent(lines[lineNumber - 1], MaxLineChars));
+                sb.AppendLine(sanitized);
             }
             if (end < lines.Length)
                 sb.AppendLine($"… ({lines.Length - end} more line(s); raise offset/limit or use a smaller artifact).");
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(
+                StartLine: start,
+                EndLine: end,
+                CharactersRead: (int)Math.Min(charactersRead, int.MaxValue)));
             return TruncateOutput(sb.ToString(), MaxReadChars);
         }
         catch (Exception ex) when (IsRecoverable(ex))
@@ -207,6 +217,9 @@ internal sealed class SessionArtifactTools
             var relative = SessionArtifactPaths.GetDisplayRelative(root, fullPath);
             await AtomicFile.WriteTextAsync(fullPath, content, cancellationToken).ConfigureAwait(false);
             await _sessions.RecordArtifactWriteAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(
+                CharactersWritten: content.Length,
+                CharactersAdded: content.Length));
             return Prefix($"Wrote {bytes:n0} bytes to artifact '{Safe(relative)}'. " +
                           "The content was not injected into the model context.");
         }
@@ -300,6 +313,10 @@ internal sealed class SessionArtifactTools
 
             await AtomicFile.WriteTextAsync(fullPath, updated, cancellationToken).ConfigureAwait(false);
             await _sessions.RecordArtifactWriteAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(
+                OccurrencesReplaced: 1,
+                CharactersRemoved: needle.Length,
+                CharactersAdded: replacement.Length));
             return Prefix(
                 $"Edited artifact '{Safe(relative)}' (1 occurrence replaced, {bytes:n0} bytes, {lineEnding} line endings). " +
                 "The content was not injected into the model context.");
@@ -343,6 +360,7 @@ internal sealed class SessionArtifactTools
 
             File.Delete(fullPath);
             await _sessions.RecordArtifactDeletedAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(ItemCount: 1));
             return Prefix($"Deleted artifact '{Safe(relative)}' ({bytes:n0} bytes). " +
                           "Only this regular file was removed; directories were left untouched.");
         }
@@ -388,6 +406,7 @@ internal sealed class SessionArtifactTools
                 sb.AppendLine($"  {hit}");
             if (hits.Length >= take)
                 sb.AppendLine($"… result cap {take} reached; narrow the query to see more.");
+            SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(ItemCount: hits.Length));
             return TruncateOutput(sb.ToString(), MaxSearchOutputChars);
         }
         catch (Exception ex) when (IsRecoverable(ex))

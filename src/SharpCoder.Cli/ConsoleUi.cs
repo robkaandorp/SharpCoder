@@ -143,6 +143,10 @@ public sealed class ConsoleUi
 
     private TerminalCursorVisibilityScope? _cursorVisibility;
     private bool _replInputStyled;
+    private int _compactionStartCount;
+
+    /// <summary>True when the most recent <see cref="RenderStandaloneCompactionAsync"/> invoked <see cref="Compacting"/>.</summary>
+    internal bool LastStandaloneCompactionAttempted { get; private set; }
 
     /// <summary>Exposes the shared status channel to hosts that drive status explicitly.</summary>
     internal TurnStatusIndicator SharedStatus => Status;
@@ -358,6 +362,7 @@ public sealed class ConsoleUi
         // idle deadline when callbacks overlap so a long compaction still shows activity.
         lock (_turnOutputGate)
         {
+            _compactionStartCount++;
             var idleSince = Status.IdleSince;
             Status.BeginCompaction();
             Status.RestoreIdle(idleSince);
@@ -497,6 +502,52 @@ public sealed class ConsoleUi
         }
     }
 
+    /// <summary>
+    /// Runs a standalone compaction outside a streaming turn while driving the status heartbeat
+    /// and cursor visibility. <see cref="Compacting"/> and <see cref="Compacted"/> own the
+    /// start indicator and final summary block; <c>finally</c> always stops the heartbeat and
+    /// clears any transient status defensively on no-op, error, or cancellation.
+    /// </summary>
+    internal async Task<bool> RenderStandaloneCompactionAsync(
+        Func<Task<bool>> compactAsync,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(compactAsync);
+        var hideCursor = BeginCursorHiddenTurn();
+        var status = Status;
+        int startCountBefore;
+        lock (_turnOutputGate)
+        {
+            startCountBefore = _compactionStartCount;
+            LastStandaloneCompactionAttempted = false;
+            status.ResetForTurn(CurrentStatusTime());
+        }
+
+        var heartbeat = HeartbeatFactory?.Create() ?? NullStatusHeartbeat.Instance;
+        try
+        {
+            await heartbeat.StartAsync(OnHeartbeatTick, ct).ConfigureAwait(false);
+            return await compactAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await heartbeat.DisposeAsync().ConfigureAwait(false);
+            lock (_turnOutputGate)
+            {
+                LastStandaloneCompactionAttempted = _compactionStartCount != startCountBefore;
+                status.EndCompaction();
+                status.Clear();
+            }
+            EndCursorHiddenTurn(hideCursor);
+        }
+
+        ValueTask OnHeartbeatTick(CancellationToken _)
+        {
+            TickStatus(status);
+            return ValueTask.CompletedTask;
+        }
+    }
+
     /// <summary>Renders the per-turn outcome: status, model, usage and cumulative session totals.</summary>
     public void ShowResult(AgentResult result, AgentSession session)
     {
@@ -555,6 +606,7 @@ public sealed class ConsoleUi
         table.AddRow("/help", "Show this help");
         table.AddRow("/new [[name]]", "Finalize the current session and start a new managed session");
         table.AddRow("/fork [[name]]", "Copy the current session into a new fork with its own identity");
+        table.AddRow("/compact", "Compact the active session history now");
         table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/session open [[name]]", "Switch to an existing managed session");
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");

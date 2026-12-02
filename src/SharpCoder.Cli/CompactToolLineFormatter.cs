@@ -6,7 +6,7 @@ namespace SharpCoder.Cli;
 /// <summary>
 /// Builds the transient one-row preview for compact non-Bash tool calls. It uses the shared
 /// two-column layout so the running line looks exactly like the permanent result, except for a
-/// yellow spinner in place of the success glyph and <c>Ns · running</c> in the right column.
+/// yellow spinner in place of the success glyph and <c>{elapsed} · running</c> in the right column.
 /// </summary>
 internal static class CompactToolLineFormatter
 {
@@ -14,9 +14,9 @@ internal static class CompactToolLineFormatter
 
     internal static Line Busy(TimeSpan elapsed, CompactToolStart start, int width, string spinnerGlyph)
     {
-        var seconds = WholeSeconds(elapsed);
-        var right = $"{seconds} · running";
-        var rightMarkup = $"{Markup.Escape(seconds)} · [yellow]running[/]";
+        var formatted = ToolDisplayFormatters.Elapsed(elapsed);
+        var right = $"{formatted} · running";
+        var rightMarkup = $"{Markup.Escape(formatted)} · [yellow]running[/]";
         var statusMarkup = "[yellow]" + Markup.Escape(spinnerGlyph) + "[/]";
         var statusAnsi = CompactLineLayout.PlainAnsi(statusMarkup);
 
@@ -32,12 +32,5 @@ internal static class CompactToolLineFormatter
             statusMarkup,
             statusAnsi);
         return new Line(summary.Plain, summary.Markup, summary.Ansi);
-    }
-
-    /// <summary>Whole seconds with no sub-second precision for the running preview.</summary>
-    private static string WholeSeconds(TimeSpan value)
-    {
-        var seconds = value < TimeSpan.Zero ? 0L : (long)value.TotalSeconds;
-        return seconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + "s";
     }
 }
