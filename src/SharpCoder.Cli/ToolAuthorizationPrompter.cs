@@ -305,7 +305,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         var isBash = context.ToolName == "execute_bash_command";
         foreach (var (name, value) in context.Arguments)
         {
-            var text = FormatArgumentValue(value);
+            var text = ToolDisplayFormatters.FormatValue(value);
             if (text.Length > 600) text = text[..599] + "…";
             var contentLines = text.Replace("\r\n", "\n").Split('\n');
             lines.Add($"  [dim]{Markup.Escape(name)}:[/]");
@@ -320,14 +320,6 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
             lines.Add("  [dim](no arguments)[/]");
         return lines;
     }
-
-    private static string FormatArgumentValue(object? value) => value switch
-    {
-        null => "(null)",
-        string s => s,
-        IEnumerable<string> items => "[" + string.Join(", ", items) + "]",
-        _ => value.ToString() ?? "(null)",
-    };
 
     /// <summary>
     /// Production adapter around Spectre.Console's asynchronous

@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Globalization;
+using System.Text.Json;
 using Spectre.Console;
 
 namespace SharpCoder.Cli;
@@ -109,4 +111,26 @@ internal static class ToolDisplayFormatters
     /// <summary>Reads a string argument from the structured tool-call payload.</summary>
     public static string? Argument(IReadOnlyDictionary<string, object?> args, string key) =>
         args.TryGetValue(key, out var value) ? value?.ToString() : null;
+
+    /// <summary>
+    /// Formats a tool argument value for human display (prompts, compact tool rows, verbose panels),
+    /// unwrapping arrays/lists (such as <c>object?[]</c>, <c>string[]</c>, or JSON arrays) instead of
+    /// printing <c>System.Object[]</c>.
+    /// </summary>
+    public static string FormatValue(object? value) => value switch
+    {
+        null => "(null)",
+        string s => s,
+        JsonElement je => FormatJsonElement(je),
+        IEnumerable items => "[" + string.Join(", ", items.Cast<object?>().Select(FormatValue)) + "]",
+        _ => value.ToString() ?? "(null)",
+    };
+
+    private static string FormatJsonElement(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => "(null)",
+        JsonValueKind.String => element.GetString() ?? string.Empty,
+        JsonValueKind.Array => "[" + string.Join(", ", element.EnumerateArray().Select(FormatJsonElement)) + "]",
+        _ => element.GetRawText(),
+    };
 }

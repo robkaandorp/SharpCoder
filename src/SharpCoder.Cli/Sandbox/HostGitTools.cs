@@ -346,20 +346,25 @@ internal sealed class HostGitTools : IDisposable
                 var parts = verify.StandardOutput.Trim().Split('|', 5);
                 if (parts.Length == 5)
                 {
-                    var sigLabel = parts[2] switch
+                    var fullHash = parts[0].Trim();
+                    var shortHash = parts[1].Trim();
+                    var sigCode = parts[2].Trim();
+                    var signer = parts[3].Trim();
+                    var subject = parts[4].Trim();
+                    var sigLabel = sigCode switch
                     {
-                        "G" => $"signed (good signature: {parts[3]})",
-                        "U" => $"signed (good signature, untrusted validity: {parts[3]})",
-                        "X" => $"signed (expired signature: {parts[3]})",
-                        "Y" => $"signed (expired key: {parts[3]})",
-                        "R" => $"signed (revoked key: {parts[3]})",
+                        "G" => $"signed (good signature: {signer})",
+                        "U" => $"signed (good signature, untrusted validity: {signer})",
+                        "X" => $"signed (expired signature: {signer})",
+                        "Y" => $"signed (expired key: {signer})",
+                        "R" => $"signed (revoked key: {signer})",
                         "E" => "signed (signature could not be checked)",
                         "B" => "BAD signature",
                         _ => "unsigned (no commit.gpgsign configured in host ~/.gitconfig)",
                     };
-                    sb.AppendLine($"Commit: {parts[1]} ({parts[0]})");
+                    sb.AppendLine($"Commit: {shortHash} ({fullHash})");
                     sb.AppendLine($"Signature: {sigLabel}");
-                    sb.AppendLine($"Subject: {parts[4]}");
+                    sb.AppendLine($"Subject: {subject}");
                 }
             }
             AppendOutput(sb, commitResult);

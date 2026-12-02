@@ -294,7 +294,7 @@ internal sealed class StructuredToolCallRenderer
     private static (CompactSubject, string) GenericParts(ToolCallUpdate detail)
     {
         var parts = detail.Arguments.Take(3)
-            .Select(a => $"{a.Key}={a.Value?.ToString()}");
+            .Select(a => $"{a.Key}={ToolDisplayFormatters.FormatValue(a.Value)}");
         return (CompactSubject.Plain(string.Join(", ", parts)), string.Empty);
     }
 
@@ -319,7 +319,7 @@ internal sealed class StructuredToolCallRenderer
             "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
             "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
             _ => CompactSubject.Plain(string.Join(", ", args.Take(3)
-                .Select(a => $"{a.Key}={a.Value?.ToString()}"))),
+                .Select(a => $"{a.Key}={ToolDisplayFormatters.FormatValue(a.Value)}"))),
         };
     }
 
@@ -354,7 +354,7 @@ internal sealed class StructuredToolCallRenderer
         {
             foreach (var (key, value) in detail.Arguments)
             {
-                var text = value?.ToString() ?? "(null)";
+                var text = ToolDisplayFormatters.FormatValue(value);
                 if (text.Length > 600) text = text[..599] + "…";
                 foreach (var line in text.Replace("\r\n", "\n").Split('\n').Take(8))
                     grid.AddRow(new Markup($"  [dim]{Markup.Escape(key)}:[/] {Markup.Escape(line)}"));

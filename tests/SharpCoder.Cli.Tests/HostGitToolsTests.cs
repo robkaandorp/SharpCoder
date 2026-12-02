@@ -99,14 +99,14 @@ public sealed class HostGitToolsTests : IDisposable
     }
 
     [Fact]
-    public async Task SpectrePrompter_HostGitTools_OmitsAlwaysOptionAndTreatsKeyAAsNo()
+    public async Task SpectrePrompter_HostGitTools_OmitsAlwaysOptionAndFormatsObjectArrayFiles()
     {
         var console = TestConsoleFactory.Create();
         var prompter = new SpectreToolConfirmationPrompter(console, _ => new ValueTask<char?>('a'));
         var ctx = AuthorizationContextFactory.Create(
             "git_commit",
             ("message", "Add feature"),
-            ("files", new[] { "src/A.cs", "src/B.cs" }));
+            ("files", new object?[] { "src/A.cs", "src/B.cs" }));
 
         var answer = await prompter.AskAsync(ctx, TestContext.Current.CancellationToken);
 
@@ -115,6 +115,17 @@ public sealed class HostGitToolsTests : IDisposable
         Assert.Contains("[y]es once", console.Output);
         Assert.DoesNotContain("[a]lways", console.Output);
         Assert.Contains("[src/A.cs, src/B.cs]", console.Output);
+        Assert.DoesNotContain("System.Object[]", console.Output);
+    }
+
+    [Fact]
+    public void ToolDisplayFormatters_FormatValue_UnwrapsObjectArraysAndJsonArrays()
+    {
+        Assert.Equal("[a.cs, b.cs]", ToolDisplayFormatters.FormatValue(new object?[] { "a.cs", "b.cs" }));
+        Assert.Equal("[a.cs, b.cs]", ToolDisplayFormatters.FormatValue(new[] { "a.cs", "b.cs" }));
+
+        using var doc = System.Text.Json.JsonDocument.Parse("[\"CHANGELOG.md\", \"src/Foo.cs\"]");
+        Assert.Equal("[CHANGELOG.md, src/Foo.cs]", ToolDisplayFormatters.FormatValue(doc.RootElement));
     }
 
     // ------------------------------------------------------------------
@@ -210,7 +221,7 @@ public sealed class HostGitToolsTests : IDisposable
         var runner = new FakeHostGitRunner(args =>
         {
             if (args.Contains("log"))
-                return new HostGitProcessResult(0, "0123456789abcdef0123456789abcdef01234567|0123456|G|Jane Doe <jane@example.com>|Fix bug\n", "", false);
+                return new HostGitProcessResult(0, "0123456789abcdef0123456789abcdef01234567|0123456|G|Jane Doe <jane@example.com>\r|Fix bug\r\n", "", false);
             return new HostGitProcessResult(0, "[develop 0123456] Fix bug\n 1 file changed\n", "", false);
         });
 
