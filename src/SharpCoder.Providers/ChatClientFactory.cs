@@ -699,12 +699,19 @@ public static class ChatClientFactory
     /// by <see cref="Create"/> — means a real <see cref="HttpClientHandler"/>; a test can pass a fake
     /// so the whole production wiring (token → discovery → transmitted URI) is exercised offline.
     /// </param>
-    private static IChatClient CreateCopilotClient(string model, HttpMessageHandler? terminalHandler)
+    /// <param name="retryDelay">Optional HTTP retry-delay override so retry tests run fast.</param>
+    /// <param name="streamingRetryBaseDelay">Optional SSE retry-delay override so retry tests run fast.</param>
+    private static IChatClient CreateCopilotClient(
+        string model,
+        HttpMessageHandler? terminalHandler,
+        TimeSpan? retryDelay = null,
+        TimeSpan? streamingRetryBaseDelay = null)
     {
         var ghToken = ResolveCopilotToken();
         if (ghToken is null) throw new InvalidOperationException("GH_TOKEN or GITHUB_TOKEN is required for copilot provider");
 
         var useResponsesApi = RequiresResponsesEndpoint(model);
+        var chatCompletionsBridge = useResponsesApi ? null : new CopilotChatCompletionsBridge();
 
         // The OpenAIClient is built inside the factory closure so it can be handed the HttpClient
         // created by the core. The core's wrapper owns that HttpClient's disposal: the OpenAI SDK
@@ -728,11 +735,19 @@ public static class ChatClientFactory
                     }
                 );
 
-                return useResponsesApi
-                    ? openAiClient.GetResponsesClient().AsIChatClient(model)
-                    : openAiClient.GetChatClient(model).AsIChatClient();
+                if (useResponsesApi)
+                    return openAiClient.GetResponsesClient().AsIChatClient(model);
+
+                var innerChatClient = openAiClient.GetChatClient(model).AsIChatClient();
+                return new CopilotChatCompletionsClient(
+                    innerChatClient,
+                    model,
+                    chatCompletionsBridge!,
+                    streamingRetryBaseDelay: streamingRetryBaseDelay);
             },
-            endpointToken: ghToken);
+            endpointToken: ghToken,
+            retryDelay: retryDelay,
+            chatCompletionsBridge: chatCompletionsBridge);
     }
 
     /// <summary>
@@ -743,8 +758,14 @@ public static class ChatClientFactory
     /// </summary>
     /// <param name="model">The Copilot model to build the client for.</param>
     /// <param name="terminalHandler">The innermost handler that replaces the real transport.</param>
-    internal static IChatClient CreateCopilotClientForTest(string model, HttpMessageHandler terminalHandler)
-        => CreateCopilotClient(model, terminalHandler);
+    /// <param name="retryDelay">Optional HTTP retry-delay override so retry tests run fast.</param>
+    /// <param name="streamingRetryBaseDelay">Optional SSE retry-delay override so retry tests run fast.</param>
+    internal static IChatClient CreateCopilotClientForTest(
+        string model,
+        HttpMessageHandler terminalHandler,
+        TimeSpan? retryDelay = null,
+        TimeSpan? streamingRetryBaseDelay = null)
+        => CreateCopilotClient(model, terminalHandler, retryDelay, streamingRetryBaseDelay);
 
     /// <summary>
     /// Builds the Copilot-owned <see cref="HttpClient"/> over the FULL production handler chain
@@ -763,6 +784,11 @@ public static class ChatClientFactory
     /// <paramref name="terminalHandler"/>, so every request — and every resilience retry attempt —
     /// is sent to the discovered endpoint. <see langword="null"/> (the test seams' default) means no
     /// endpoint resolution at all.
+    /// </param>
+    /// <param name="chatCompletionsBridge">
+    /// Optional chat-completions bridge that wraps the chain with
+    /// <see cref="CopilotChatCompletionsBridgeHandler"/> for <c>reasoning_opaque</c> replay/capture
+    /// and SSE <c>finish_reason="error"</c> observation.
     /// </param>
     /// <remarks>
     /// <para>
@@ -786,12 +812,14 @@ public static class ChatClientFactory
     /// </remarks>
     private static HttpClient CreateCopilotHttpClient(
         bool useResponsesApi, string extraHighMapping, HttpMessageHandler terminalHandler,
-        out DelegatingHandler copilotHandler, TimeSpan? retryDelay = null, string? endpointToken = null)
+        out DelegatingHandler copilotHandler, TimeSpan? retryDelay = null, string? endpointToken = null,
+        CopilotChatCompletionsBridge? chatCompletionsBridge = null)
     {
         ArgumentNullException.ThrowIfNull(terminalHandler);
 
         var httpClient = new HttpClient(CreateCopilotHandlerChain(
-            useResponsesApi, extraHighMapping, terminalHandler, out copilotHandler, retryDelay, endpointToken))
+            useResponsesApi, extraHighMapping, terminalHandler, out copilotHandler, retryDelay, endpointToken,
+            chatCompletionsBridge))
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
@@ -821,6 +849,12 @@ public static class ChatClientFactory
     /// The token whose per-account endpoint every request is sent to, or <see langword="null"/> to
     /// skip endpoint resolution entirely — see <see cref="CreateCopilotHttpClient"/>.
     /// </param>
+    /// <param name="retryDelay">Optional HTTP retry-delay override so retry tests run fast.</param>
+    /// <param name="chatCompletionsBridge">
+    /// Optional chat-completions bridge that correlates <c>reasoning_opaque</c> thought signatures
+    /// and SSE <c>finish_reason="error"</c> observations between <see cref="CopilotChatCompletionsClient"/>
+    /// and <see cref="CopilotChatCompletionsBridgeHandler"/>.
+    /// </param>
     /// <remarks>
     /// On any construction failure (factory throw or null result) the <see cref="HttpClient"/> is
     /// disposed best-effort — without masking the original exception — before the failure rethrows,
@@ -828,13 +862,16 @@ public static class ChatClientFactory
     /// </remarks>
     private static IChatClient CreateCopilotClientCore(
         bool useResponsesApi, string extraHighMapping, HttpMessageHandler terminalHandler,
-        Func<HttpClient, IChatClient> clientFactory, string? endpointToken = null)
+        Func<HttpClient, IChatClient> clientFactory, string? endpointToken = null,
+        TimeSpan? retryDelay = null,
+        CopilotChatCompletionsBridge? chatCompletionsBridge = null)
     {
         ArgumentNullException.ThrowIfNull(terminalHandler);
         ArgumentNullException.ThrowIfNull(clientFactory);
 
         var httpClient = CreateCopilotHttpClient(
-            useResponsesApi, extraHighMapping, terminalHandler, out _, endpointToken: endpointToken);
+            useResponsesApi, extraHighMapping, terminalHandler, out _, retryDelay: retryDelay,
+            endpointToken: endpointToken, chatCompletionsBridge: chatCompletionsBridge);
 
         try
         {
@@ -864,7 +901,7 @@ public static class ChatClientFactory
     /// <see cref="HttpClient"/> over the production handler chain (resilience → Copilot handler →
     /// reasoning-effort mapping with <see cref="CopilotExtraHighMapping"/>) with an injectable
     /// terminal handler and an injectable inner-client factory, exactly as the production
-    /// <see cref="CreateCopilotClient(string, HttpMessageHandler?)"/> does apart from the token/endpoint wiring. Has no token
+    /// <see cref="CreateCopilotClient(string, HttpMessageHandler?, TimeSpan?, TimeSpan?)"/> does apart from the token/endpoint wiring. Has no token
     /// dependency.
     /// </summary>
     /// <param name="useResponsesApi">Whether to use the /responses branch of the chain.</param>
@@ -1016,9 +1053,14 @@ public static class ChatClientFactory
     /// Optional token enabling per-account endpoint discovery; see
     /// <see cref="CreateCopilotHttpClient"/>. <see langword="null"/> inserts no endpoint handler.
     /// </param>
+    /// <param name="chatCompletionsBridge">
+    /// Optional chat-completions bridge; when non-<see langword="null"/>, wraps the resilient chain
+    /// in <see cref="CopilotChatCompletionsBridgeHandler"/>.
+    /// </param>
     private static HttpMessageHandler CreateCopilotHandlerChain(
         bool useResponsesApi, string extraHighMapping, HttpMessageHandler terminalHandler,
-        out DelegatingHandler copilotHandler, TimeSpan? retryDelay = null, string? endpointToken = null)
+        out DelegatingHandler copilotHandler, TimeSpan? retryDelay = null, string? endpointToken = null,
+        CopilotChatCompletionsBridge? chatCompletionsBridge = null)
     {
         copilotHandler = useResponsesApi
             ? new CopilotResponsesHandler()
@@ -1032,7 +1074,10 @@ public static class ChatClientFactory
             ? [copilotHandler, new ReasoningEffortMappingHandler(extraHighMapping), terminalHandler]
             : [copilotHandler, new ReasoningEffortMappingHandler(extraHighMapping), new CopilotEndpointHandler(endpointToken), terminalHandler];
 
-        return CreateResilientHandler(BuildHandlerChain(handlers), retryDelay);
+        var resilient = CreateResilientHandler(BuildHandlerChain(handlers), retryDelay);
+        return chatCompletionsBridge is null
+            ? resilient
+            : new CopilotChatCompletionsBridgeHandler(chatCompletionsBridge, resilient);
     }
 
     /// <summary>
