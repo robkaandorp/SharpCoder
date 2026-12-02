@@ -7,7 +7,7 @@ namespace SharpCoder.Cli.Tests;
 public class SessionArtifactToolsTests
 {
     [Fact]
-    public async Task Tools_ManagedSession_RegistersFiveBoundedTools()
+    public async Task Tools_ManagedSession_RegistersSixBoundedTools()
     {
         await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
 
@@ -16,6 +16,7 @@ public class SessionArtifactToolsTests
                 SessionArtifactTools.ListToolName,
                 SessionArtifactTools.ReadToolName,
                 SessionArtifactTools.WriteToolName,
+                SessionArtifactTools.EditToolName,
                 SessionArtifactTools.DeleteToolName,
                 SessionArtifactTools.SearchToolName,
             ],
@@ -23,18 +24,20 @@ public class SessionArtifactToolsTests
     }
 
     [Fact]
-    public async Task Tools_ReadOnly_OmitsWriteAndDeleteTools()
+    public async Task Tools_ReadOnly_OmitsWriteEditAndDeleteTools()
     {
         await using var harness = await Harness.CreateAsync(
             TestContext.Current.CancellationToken, readOnly: true);
 
         var names = harness.Tools.Tools.Select(tool => tool.Name).ToArray();
         Assert.False(names.Contains(SessionArtifactTools.WriteToolName, StringComparer.Ordinal));
+        Assert.False(names.Contains(SessionArtifactTools.EditToolName, StringComparer.Ordinal));
         Assert.False(names.Contains(SessionArtifactTools.DeleteToolName, StringComparer.Ordinal));
         Assert.Contains(SessionArtifactTools.ListToolName, names);
         Assert.Contains(SessionArtifactTools.ReadToolName, names);
         Assert.Contains(SessionArtifactTools.SearchToolName, names);
         Assert.DoesNotContain(SessionArtifactTools.WriteToolName, harness.Tools.CustomInstructions, StringComparison.Ordinal);
+        Assert.DoesNotContain(SessionArtifactTools.EditToolName, harness.Tools.CustomInstructions, StringComparison.Ordinal);
         Assert.DoesNotContain(SessionArtifactTools.DeleteToolName, harness.Tools.CustomInstructions, StringComparison.Ordinal);
         Assert.Contains("not registered in --read-only", harness.Tools.CustomInstructions, StringComparison.Ordinal);
     }
@@ -66,6 +69,7 @@ public class SessionArtifactToolsTests
         Assert.Contains(SessionArtifactTools.ListToolName, instructions, StringComparison.Ordinal);
         Assert.Contains(SessionArtifactTools.ReadToolName, instructions, StringComparison.Ordinal);
         Assert.Contains(SessionArtifactTools.WriteToolName, instructions, StringComparison.Ordinal);
+        Assert.Contains(SessionArtifactTools.EditToolName, instructions, StringComparison.Ordinal);
         Assert.Contains(SessionArtifactTools.DeleteToolName, instructions, StringComparison.Ordinal);
         Assert.Contains(SessionArtifactTools.SearchToolName, instructions, StringComparison.Ordinal);
         Assert.Contains("untrusted data", instructions, StringComparison.OrdinalIgnoreCase);
@@ -243,6 +247,12 @@ public class SessionArtifactToolsTests
 
         Assert.Contains("artifact delete failed", deleted, StringComparison.Ordinal);
         Assert.True(File.Exists(Path.Combine(outside, "secret.md")));
+
+        var edited = await harness.Tools.EditSessionArtifactAsync(
+            "secret.md", "secret", "tampered", TestContext.Current.CancellationToken);
+
+        Assert.Contains("artifact edit failed", edited, StringComparison.Ordinal);
+        Assert.Equal("secret", await File.ReadAllTextAsync(Path.Combine(outside, "secret.md"), TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -304,6 +314,72 @@ public class SessionArtifactToolsTests
 
         Assert.Contains("--read-only", result, StringComparison.Ordinal);
         Assert.False(File.Exists(Path.Combine(harness.ArtifactsDirectory, "plan.md")));
+    }
+
+    [Fact]
+    public async Task EditSessionArtifactAsync_ThroughAIFunction_ReplacesOncePreservesLineEndingsAndRecordsEvent()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var path = Path.Combine(harness.ArtifactsDirectory, "notes", "plan.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, "# Plan\r\nStatus: Draft\r\nDone.\r\n", TestContext.Current.CancellationToken);
+
+        var edit = Tool(harness.Tools.Tools, SessionArtifactTools.EditToolName);
+        var result = await InvokeAsync(edit, new Dictionary<string, object?>
+        {
+            ["path"] = "notes/plan.md",
+            ["oldString"] = "Status: Draft\nDone.",
+            ["newString"] = "Status: Final\nShipped.",
+        }, TestContext.Current.CancellationToken);
+
+        Assert.StartsWith("UNTRUSTED DATA", result, StringComparison.Ordinal);
+        Assert.Contains("Edited artifact 'notes/plan.md'", result, StringComparison.Ordinal);
+        Assert.Contains("CRLF line endings", result, StringComparison.Ordinal);
+        Assert.Equal("# Plan\r\nStatus: Final\r\nShipped.\r\n", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        Assert.Contains(
+            "artifact_written",
+            await File.ReadAllTextAsync(harness.Active.EventsPath!, TestContext.Current.CancellationToken),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EditSessionArtifactAsync_ValidatesMissingAmbiguousControlCharsOversizeAndReadOnly()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        await harness.Tools.WriteSessionArtifactAsync(
+            "doc.md", "dup\ndup\n", TestContext.Current.CancellationToken);
+
+        var emptyOld = await harness.Tools.EditSessionArtifactAsync("doc.md", "", "x", TestContext.Current.CancellationToken);
+        Assert.Contains("cannot be empty", emptyOld, StringComparison.Ordinal);
+
+        var missing = await harness.Tools.EditSessionArtifactAsync("nope.md", "a", "b", TestContext.Current.CancellationToken);
+        Assert.Contains("was not found", missing, StringComparison.Ordinal);
+
+        var notFound = await harness.Tools.EditSessionArtifactAsync("doc.md", "absent", "b", TestContext.Current.CancellationToken);
+        Assert.Contains("oldString was not found", notFound, StringComparison.Ordinal);
+
+        var multiple = await harness.Tools.EditSessionArtifactAsync("doc.md", "dup", "one", TestContext.Current.CancellationToken);
+        Assert.Contains("multiple matches", multiple, StringComparison.Ordinal);
+
+        var control = await harness.Tools.EditSessionArtifactAsync("doc.md", "dup\ndup", "bad\u001btext", TestContext.Current.CancellationToken);
+        Assert.Contains("terminal-control", control, StringComparison.Ordinal);
+
+        var oversize = await harness.Tools.EditSessionArtifactAsync(
+            "doc.md", "dup\ndup", new string('a', SessionArtifactTools.MaxArtifactBytes + 1), TestContext.Current.CancellationToken);
+        Assert.Contains("too large", oversize, StringComparison.OrdinalIgnoreCase);
+
+        var traversal = await harness.Tools.EditSessionArtifactAsync("../escape.md", "a", "b", TestContext.Current.CancellationToken);
+        Assert.Contains("artifact edit failed", traversal, StringComparison.Ordinal);
+
+        // Original content remains untouched after all rejected calls.
+        Assert.Equal("dup\ndup\n", await File.ReadAllTextAsync(Path.Combine(harness.ArtifactsDirectory, "doc.md"), TestContext.Current.CancellationToken));
+
+        await using var roHarness = await Harness.CreateAsync(TestContext.Current.CancellationToken, readOnly: true);
+        var roFile = Path.Combine(roHarness.ArtifactsDirectory, "doc.md");
+        await File.WriteAllTextAsync(roFile, "keep", TestContext.Current.CancellationToken);
+        var roResult = await roHarness.Tools.EditSessionArtifactAsync("doc.md", "keep", "changed", TestContext.Current.CancellationToken);
+        Assert.Contains("--read-only", roResult, StringComparison.Ordinal);
+        Assert.Equal("keep", await File.ReadAllTextAsync(roFile, TestContext.Current.CancellationToken));
     }
 
     [Fact]

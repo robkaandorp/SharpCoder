@@ -194,8 +194,8 @@ description in sync; never expose a model-controlled bypass.
   enumeration/output and rejects traversal, absolute paths, terminal-control
   characters and symlink/reparse-point escapes (including a replaced root).
   `SessionArtifactTools` registers `list_session_artifacts`,
-  `read_session_artifact`, `write_session_artifact`, `delete_session_artifact`
-  (the write/delete tools are guarded by `--confirm-tools` and omitted in
+  `read_session_artifact`, `write_session_artifact`, `edit_session_artifact`, `delete_session_artifact`
+  (the write/edit/delete tools are guarded by `--confirm-tools` and omitted in
   `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`.
   All returned content is labeled `UNTRUSTED DATA`; history search reads bounded
   checkpoint/event metadata and snapshot filenames only, never rehydrating full

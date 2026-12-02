@@ -31,6 +31,7 @@ public class AgentFactoryArtifactToolsTests
         Assert.Contains(SessionArtifactTools.ListToolName, fake.ToolNames);
         Assert.Contains(SessionArtifactTools.ReadToolName, fake.ToolNames);
         Assert.Contains(SessionArtifactTools.WriteToolName, fake.ToolNames);
+        Assert.Contains(SessionArtifactTools.EditToolName, fake.ToolNames);
         Assert.Contains(SessionArtifactTools.DeleteToolName, fake.ToolNames);
         Assert.Contains(SessionArtifactTools.SearchToolName, fake.ToolNames);
         var prompt = fake.Requests[0][0].Text ?? string.Empty;
@@ -65,6 +66,7 @@ public class AgentFactoryArtifactToolsTests
         Assert.Contains(SessionArtifactTools.ReadToolName, fake.ToolNames);
         Assert.Contains(SessionArtifactTools.SearchToolName, fake.ToolNames);
         Assert.DoesNotContain(SessionArtifactTools.WriteToolName, fake.ToolNames);
+        Assert.DoesNotContain(SessionArtifactTools.EditToolName, fake.ToolNames);
         Assert.DoesNotContain(SessionArtifactTools.DeleteToolName, fake.ToolNames);
     }
 
@@ -92,6 +94,7 @@ public class AgentFactoryArtifactToolsTests
                      SessionArtifactTools.ListToolName,
                      SessionArtifactTools.ReadToolName,
                      SessionArtifactTools.WriteToolName,
+                     SessionArtifactTools.EditToolName,
                      SessionArtifactTools.DeleteToolName,
                      SessionArtifactTools.SearchToolName,
                  })
@@ -188,6 +191,43 @@ public class AgentFactoryArtifactToolsTests
         await agent.ExecuteAsync(session, "delete an artifact", TestContext.Current.CancellationToken);
 
         Assert.True(File.Exists(file));
+        Assert.Equal(1, prompter.AskCount);
+        Assert.Contains("declined this tool call", string.Join(" | ", client.ToolResults), StringComparison.Ordinal);
+        Assert.Contains("was not executed", string.Join(" | ", client.ToolResults), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CreateAsync_DeniedArtifactEdit_DoesNotEditAndModelSeesRefusal()
+    {
+        await using var harness = await Harness.CreateAsync(
+            TestContext.Current.CancellationToken,
+            namedSource: true,
+            confirmTools: ToolConfirmationMode.Always);
+        var file = Path.Combine(harness.Active.ArtifactsDirectory!, "plan.md");
+        await File.WriteAllTextAsync(file, "keep me", TestContext.Current.CancellationToken);
+        var prompter = new DenyingPrompter();
+        var client = new ToolCallClient(
+            SessionArtifactTools.EditToolName,
+            new Dictionary<string, object?>
+            {
+                ["path"] = "plan.md",
+                ["oldString"] = "keep me",
+                ["newString"] = "changed",
+            });
+        await using var factory = new AgentFactory(
+            harness.Options,
+            new ConsoleUi(),
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => client,
+            prompter)
+        {
+            ArtifactTools = harness.Artifacts,
+        };
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+
+        await agent.ExecuteAsync(session, "edit an artifact", TestContext.Current.CancellationToken);
+
+        Assert.Equal("keep me", await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken));
         Assert.Equal(1, prompter.AskCount);
         Assert.Contains("declined this tool call", string.Join(" | ", client.ToolResults), StringComparison.Ordinal);
         Assert.Contains("was not executed", string.Join(" | ", client.ToolResults), StringComparison.Ordinal);

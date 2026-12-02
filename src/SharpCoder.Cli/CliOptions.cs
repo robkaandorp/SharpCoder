@@ -304,10 +304,10 @@ public sealed class CliOptions
                 --no-web-tools        Disable web_search/web_fetch even when OLLAMA_API_KEY is set.
                 --confirm-tools <mode>
                                       Consent for write_file, edit_file, write_session_artifact,
-                                      delete_session_artifact, execute_bash_command and the web
-                                      tools: auto (default — prompt on a terminal, auto-allow when
-                                      piped), always (prompt even when piped; EOF denies), never
-                                      (allow all).
+                                      edit_session_artifact, delete_session_artifact,
+                                      execute_bash_command and the web tools: auto (default — prompt on
+                                      a terminal, auto-allow when piped), always (prompt even when
+                                      piped; EOF denies), never (allow all).
                 -y, --yes             Alias for --confirm-tools never (CI / trusted batches).
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
@@ -384,13 +384,13 @@ public sealed class CliOptions
             fork-source and pending snapshots are protected; pruning never removes latest.json or
             session.json and rewrites checkpoint/event metadata atomically with deleted files.
             The agent also gets bounded, CLI-only tools: list_session_artifacts,
-            read_session_artifact, write_session_artifact, delete_session_artifact and
-            search_session_history. They are confined to <session>/artifacts/ and session-history
-            metadata; all returned content is untrusted data. Only relative .md/.txt/.json paths
-            are allowed, writes and deletes are guarded by --confirm-tools and omitted in
-            --read-only, deletion removes one regular file only, and history search never
-            rehydrates full transcripts into context. These tools are disabled in
-            --no-session-history.
+            read_session_artifact, write_session_artifact, edit_session_artifact,
+            delete_session_artifact and search_session_history. They are confined to
+            <session>/artifacts/ and session-history metadata; all returned content is
+            untrusted data. Only relative .md/.txt/.json paths are allowed, writes, edits and
+            deletes are guarded by --confirm-tools and omitted in --read-only, deletion removes
+            one regular file only, and history search never rehydrates full transcripts into
+            context. These tools are disabled in --no-session-history.
             --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
             and a single-word task immediately after it is read as the optional name — prefer
             --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --fork [name] /

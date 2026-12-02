@@ -68,6 +68,7 @@ public class ToolAuthorizationPolicyTests
     [InlineData("write_file")]
     [InlineData("edit_file")]
     [InlineData("write_session_artifact")]
+    [InlineData("edit_session_artifact")]
     [InlineData("delete_session_artifact")]
     [InlineData("execute_bash_command")]
     [InlineData("web_search")]

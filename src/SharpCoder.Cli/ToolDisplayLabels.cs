@@ -21,6 +21,7 @@ internal static class ToolDisplayLabels
         "list_session_artifacts" => "Artifacts",
         "read_session_artifact" => "Artifact Read",
         "write_session_artifact" => "Artifact Write",
+        "edit_session_artifact" => "Artifact Edit",
         "delete_session_artifact" => "Artifact Delete",
         "search_session_history" => "History Search",
         "git_commit" => "Git Commit",

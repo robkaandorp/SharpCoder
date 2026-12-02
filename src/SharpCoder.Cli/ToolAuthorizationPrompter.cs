@@ -64,6 +64,7 @@ internal sealed class ToolAuthorizationPolicy
         "write_file",
         "edit_file",
         "write_session_artifact",
+        "edit_session_artifact",
         "delete_session_artifact",
         "execute_bash_command",
         "web_search",

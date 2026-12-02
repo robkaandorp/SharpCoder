@@ -324,6 +324,7 @@ public class CliOptionsLifecycleTests
         Assert.Contains("list_session_artifacts", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("read_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("write_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("edit_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("delete_session_artifact", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("search_session_history", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("/session artifacts", CliOptions.HelpText, StringComparison.Ordinal);
