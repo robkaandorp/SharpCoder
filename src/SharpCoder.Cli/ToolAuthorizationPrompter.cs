@@ -68,6 +68,23 @@ internal sealed class ToolAuthorizationPolicy
         "execute_bash_command",
         "web_search",
         "web_fetch",
+        "git_commit",
+        "git_push",
+        "git_fetch",
+        "git_pull",
+    };
+
+    /// <summary>
+    /// High-trust host tools that ALWAYS require interactive one-time confirmation (<c>y</c>/<c>n</c>)
+    /// on every invocation — even when <c>--confirm-tools never</c> / <c>-y</c> is set or after an
+    /// earlier <c>always</c> answer for other tools. Non-interactive runs fail closed.
+    /// </summary>
+    internal static readonly HashSet<string> AlwaysPromptTools = new(StringComparer.Ordinal)
+    {
+        "git_commit",
+        "git_push",
+        "git_fetch",
+        "git_pull",
     };
 
     private readonly IToolConfirmationPrompter _prompter;
@@ -103,12 +120,14 @@ internal sealed class ToolAuthorizationPolicy
     {
         ct.ThrowIfCancellationRequested();
 
+        var alwaysPrompt = AlwaysPromptTools.Contains(toolName);
+
         // Local reads never need consent — prompting for every read_file/glob/grep would make the
         // REPL unusable. Only workspace changes, shell execution and network-facing web tools are
-        // guarded.
-        if (!SensitiveTools.Contains(toolName))
+        // guarded. Always-prompt host Git tools never bypass confirmation via mode=Never.
+        if (!alwaysPrompt && !SensitiveTools.Contains(toolName))
             return ToolAuthorizationDecision.Allow;
-        if (_mode == ToolConfirmationMode.Never)
+        if (!alwaysPrompt && _mode == ToolConfirmationMode.Never)
             return ToolAuthorizationDecision.Allow;
 
         // Serialize both the prompt and the state transition: two concurrent "always" answers
@@ -117,7 +136,7 @@ internal sealed class ToolAuthorizationPolicy
         try
         {
             ct.ThrowIfCancellationRequested();
-            if (_allowAll)
+            if (!alwaysPrompt && _allowAll)
                 return ToolAuthorizationDecision.Allow;
             if (_denyAll)
                 return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
@@ -125,7 +144,7 @@ internal sealed class ToolAuthorizationPolicy
             var answer = promptContext is null
                 ? ToolConfirmationAnswer.No // fail closed when there is nothing to show/ask
                 : await _prompter.AskAsync(promptContext, ct).ConfigureAwait(false);
-            return Apply(answer);
+            return Apply(answer, alwaysPrompt);
         }
         finally
         {
@@ -145,14 +164,15 @@ internal sealed class ToolAuthorizationPolicy
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (!SensitiveTools.Contains(toolName)) return ToolAuthorizationDecision.Allow;
-        if (_mode == ToolConfirmationMode.Never) return ToolAuthorizationDecision.Allow;
+        var alwaysPrompt = AlwaysPromptTools.Contains(toolName);
+        if (!alwaysPrompt && !SensitiveTools.Contains(toolName)) return ToolAuthorizationDecision.Allow;
+        if (!alwaysPrompt && _mode == ToolConfirmationMode.Never) return ToolAuthorizationDecision.Allow;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_allowAll) return ToolAuthorizationDecision.Allow;
+            if (!alwaysPrompt && _allowAll) return ToolAuthorizationDecision.Allow;
             if (_denyAll) return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
-            return Apply(answer);
+            return Apply(answer, alwaysPrompt);
         }
         finally
         {
@@ -162,14 +182,17 @@ internal sealed class ToolAuthorizationPolicy
 
     private const string NoFurtherCallsReason = "The user declined all further tool calls in this session.";
 
-    private ToolAuthorizationDecision Apply(ToolConfirmationAnswer answer)
+    private ToolAuthorizationDecision Apply(ToolConfirmationAnswer answer, bool alwaysPrompt)
     {
         switch (answer)
         {
             case ToolConfirmationAnswer.Yes:
                 return ToolAuthorizationDecision.Allow;
             case ToolConfirmationAnswer.Always:
-                _allowAll = true;
+                // Always-prompt tools (host Git operations) can never grant blanket session approval;
+                // treat an Always answer as a single-call Yes without toggling _allowAll.
+                if (!alwaysPrompt)
+                    _allowAll = true;
                 return ToolAuthorizationDecision.Allow;
             case ToolConfirmationAnswer.Never:
                 _denyAll = true;
@@ -244,12 +267,17 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         SpectreWidgets.WriteBlankLine(_console);
 
         // Read a single key so no Enter is needed. EOF / non-interactive input fails closed.
-        SpectreWidgets.WriteMarkup(_console, "[bold]Allow?[/] [dim][[y]]es  [[n]]o  [[a]]lways  [[s]]top-all  (default: no)[/] ");
+        // Always-prompt tools (host Git operations) omit [a]lways so each call is explicitly confirmed.
+        var alwaysPrompt = ToolAuthorizationPolicy.AlwaysPromptTools.Contains(context.ToolName);
+        var promptLine = alwaysPrompt
+            ? "[bold]Allow host Git action?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] "
+            : "[bold]Allow?[/] [dim][[y]]es  [[n]]o  [[a]]lways  [[s]]top-all  (default: no)[/] ";
+        SpectreWidgets.WriteMarkup(_console, promptLine);
         var key = await _readKey(ct).ConfigureAwait(false);
         var answer = key switch
         {
             'y' or 'Y' => ToolConfirmationAnswer.Yes,
-            'a' or 'A' => ToolConfirmationAnswer.Always,
+            'a' or 'A' when !alwaysPrompt => ToolConfirmationAnswer.Always,
             's' or 'S' => ToolConfirmationAnswer.Never,
             _ => ToolConfirmationAnswer.No,
         };
@@ -277,7 +305,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         var isBash = context.ToolName == "execute_bash_command";
         foreach (var (name, value) in context.Arguments)
         {
-            var text = value?.ToString() ?? "(null)";
+            var text = FormatArgumentValue(value);
             if (text.Length > 600) text = text[..599] + "…";
             var contentLines = text.Replace("\r\n", "\n").Split('\n');
             lines.Add($"  [dim]{Markup.Escape(name)}:[/]");
@@ -292,6 +320,14 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
             lines.Add("  [dim](no arguments)[/]");
         return lines;
     }
+
+    private static string FormatArgumentValue(object? value) => value switch
+    {
+        null => "(null)",
+        string s => s,
+        IEnumerable<string> items => "[" + string.Join(", ", items) + "]",
+        _ => value.ToString() ?? "(null)",
+    };
 
     /// <summary>
     /// Production adapter around Spectre.Console's asynchronous

@@ -545,6 +545,14 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         args.Add("--mount");
         args.Add(mountSpec);
 
+        // Defense-in-depth for host-side Git tools: when the workspace is mounted read-write and has
+        // a normal .git directory, overlay .git/hooks and .git/config as read-only inside the
+        // container so containerized commands cannot tamper with repo hooks or config overrides.
+        if (!readOnly)
+        {
+            AppendProtectedGitMounts(args, fullWorkDir, workspaceFolder);
+        }
+
         args.Add("-w");
         args.Add(workspaceFolder);
 
@@ -569,6 +577,40 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         args.Add("trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done");
 
         return args;
+    }
+
+    private static void AppendProtectedGitMounts(List<string> args, string fullWorkDir, string workspaceFolder)
+    {
+        var gitDir = Path.Combine(fullWorkDir, ".git");
+        if (!Directory.Exists(gitDir) || IsReparsePoint(gitDir))
+            return;
+
+        var posixRoot = workspaceFolder.TrimEnd('/');
+        var hooksDir = Path.Combine(gitDir, "hooks");
+        if (Directory.Exists(hooksDir) && !IsReparsePoint(hooksDir))
+        {
+            args.Add("--mount");
+            args.Add($"type=bind,source={hooksDir},target={posixRoot}/.git/hooks,readonly");
+        }
+
+        var configFile = Path.Combine(gitDir, "config");
+        if (File.Exists(configFile) && !IsReparsePoint(configFile))
+        {
+            args.Add("--mount");
+            args.Add($"type=bind,source={configFile},target={posixRoot}/.git/config,readonly");
+        }
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return true;
+        }
     }
 
     internal static IReadOnlyList<string> BuildDockerfileArgs(DevContainerBuildSpec build, string tag)

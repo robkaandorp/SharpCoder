@@ -29,7 +29,9 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _baseCustomInstructions;
     private string? _resolvedShell;
     private ContainerSandbox? _sandbox;
+    private HostGitTools? _hostGitTools;
     private readonly IContainerProcessRunner? _containerProcessRunner;
+    private readonly IHostGitRunner? _hostGitRunner;
 
     /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
@@ -75,7 +77,8 @@ public sealed class AgentFactory : IAsyncDisposable
         Func<string?>? webCredentialAccessor = null,
         HttpMessageHandler? webHandler = null,
         string? webBaseUrl = null,
-        IContainerProcessRunner? containerProcessRunner = null)
+        IContainerProcessRunner? containerProcessRunner = null,
+        IHostGitRunner? hostGitRunner = null)
     {
         _options = options;
         _ui = ui;
@@ -91,6 +94,7 @@ public sealed class AgentFactory : IAsyncDisposable
         _webHandler = webHandler;
         _webBaseUrl = webBaseUrl;
         _containerProcessRunner = containerProcessRunner;
+        _hostGitRunner = hostGitRunner;
     }
 
     /// <summary>Creates the chat client and agent with a fresh, in-memory session.</summary>
@@ -124,6 +128,14 @@ public sealed class AgentFactory : IAsyncDisposable
 
         _client = _clientFactory(_options.Model);
 
+        // Host-side guarded Git tools are enabled only when a container sandbox is active on a
+        // writable Git workspace. Inside the sandbox the container has no host credentials or PGP
+        // keys; these tools run git on the host using ~/.gitconfig while always requiring one-time
+        // interactive consent and disabling repo-local hooks.
+        var enableHostGitTools = _sandbox is not null
+            && !_options.ReadOnly
+            && HostGitTools.IsGitWorkspace(_options.WorkDirectory);
+
         // The digest is appended under CodingAgent's "Custom Instructions" heading. It is built
         // before construction, with a placeholder token for the shell; the token is substituted
         // from CodingAgent.ResolvedBashShell afterwards. BuildSystemPrompt reads these options live
@@ -134,7 +146,8 @@ public sealed class AgentFactory : IAsyncDisposable
                 _options,
                 EnvironmentDigest.ShellPlaceholder,
                 _sandbox?.Info,
-                containerProbe: _sandbox is null ? null : (cmd, ct) => _sandbox.RunProbeSync(cmd, 5_000, ct));
+                containerProbe: _sandbox is null ? null : (cmd, ct) => _sandbox.RunProbeSync(cmd, 5_000, ct),
+                hostGitToolsEnabled: enableHostGitTools);
         var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
@@ -190,6 +203,19 @@ public sealed class AgentFactory : IAsyncDisposable
         if (ArtifactTools is not null)
         {
             foreach (var tool in ArtifactTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
+        // Guarded host-side Git tools (commit/push/fetch/pull) for sandboxed Git workspaces.
+        if (enableHostGitTools)
+        {
+            _hostGitTools = new HostGitTools(
+                _options.WorkDirectory,
+                _sandbox?.WorkspaceFolder,
+                _hostGitRunner,
+                _ui.BeginInteractivePromptAction,
+                _ui.EndInteractivePromptAction);
+            foreach (var tool in _hostGitTools.Tools)
                 agentOptions.CustomTools.Add(tool);
         }
 
@@ -299,6 +325,7 @@ public sealed class AgentFactory : IAsyncDisposable
             await _sandbox.DisposeAsync().ConfigureAwait(false);
         if (_client is IDisposable disposable)
             disposable.Dispose();
+        _hostGitTools?.Dispose();
         _webTools?.Dispose();
     }
 }

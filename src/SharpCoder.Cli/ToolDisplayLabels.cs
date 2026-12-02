@@ -23,6 +23,10 @@ internal static class ToolDisplayLabels
         "write_session_artifact" => "Artifact Write",
         "delete_session_artifact" => "Artifact Delete",
         "search_session_history" => "History Search",
+        "git_commit" => "Git Commit",
+        "git_push" => "Git Push",
+        "git_fetch" => "Git Fetch",
+        "git_pull" => "Git Pull",
         _ => name,
     };
 

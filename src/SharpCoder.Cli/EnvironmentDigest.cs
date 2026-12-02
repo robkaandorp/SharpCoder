@@ -77,7 +77,8 @@ internal sealed class EnvironmentDigest
         string shellDescription,
         ContainerSandboxInfo? sandbox,
         CancellationToken ct = default,
-        Func<string, CancellationToken, string?>? containerProbe = null)
+        Func<string, CancellationToken, string?>? containerProbe = null,
+        bool hostGitToolsEnabled = false)
     {
         var workDirectory = options.WorkDirectory;
         var sb = new StringBuilder();
@@ -136,6 +137,8 @@ internal sealed class EnvironmentDigest
         if (options.EnableBash)
             sb.AppendLine("  Home guard: on ($HOME assignment and destructive home paths are refused before the shell starts)");
         sb.AppendLine($"  File tools: read_file, glob, grep{(options.ReadOnly ? string.Empty : ", write_file, edit_file")} ({(options.ReadOnly ? "read-only" : "writes enabled")}{(sandbox is not null ? $"; {sandbox.WorkspaceFolder} paths mapped automatically" : string.Empty)})");
+        if (hostGitToolsEnabled)
+            sb.AppendLine("  Host Git tools: git_commit, git_push, git_fetch, git_pull (run on host using developer's ~/.gitconfig for PGP signing & credentials; repo hooks disabled; always require one-time user confirmation)");
         sb.AppendLine("  Skills: enabled (list_skills, load_skill)");
         sb.AppendLine($"  Web tools: {WebToolsDescription(options)}");
         sb.AppendLine($"  Max steps: {options.MaxSteps}");
