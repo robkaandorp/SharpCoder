@@ -562,6 +562,149 @@ internal sealed class HostGitTools : IDisposable
     }
 
     // ------------------------------------------------------------------
+    // Interactive authorization preview (read-only, bounded, best-effort)
+    // ------------------------------------------------------------------
+
+    private const int PreviewTimeoutMs = 4_000;
+    private const int MaxPreviewLines = 15;
+
+    /// <summary>
+    /// Builds extra read-only preview lines for the interactive tool-authorization panel before the
+    /// developer approves <c>git_commit</c> or <c>git_push</c>. Returns empty on any error or when
+    /// local <c>.git/config</c> fails the security audit (never spawns git on an untrusted config).
+    /// </summary>
+    internal async Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildAuthorizationPreviewAsync(
+        ToolAuthorizationContext context,
+        CancellationToken ct)
+    {
+        if (context.ToolName is not ("git_commit" or "git_push"))
+            return [];
+
+        if (AuditLocalGitConfig(_workDirectory) is not null)
+            return [];
+
+        try
+        {
+            return context.ToolName switch
+            {
+                "git_commit" => await BuildCommitPreviewAsync(ct).ConfigureAwait(false),
+                "git_push" => await BuildPushPreviewAsync(context, ct).ConfigureAwait(false),
+                _ => [],
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return [];
+        }
+    }
+
+    private async Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildCommitPreviewAsync(CancellationToken ct)
+    {
+        var status = await RunHardenedGitAsync(["status", "--short", "--branch"], PreviewTimeoutMs, ct).ConfigureAwait(false);
+        if (status.TimedOut || status.ExitCode != 0 || string.IsNullOrWhiteSpace(status.StandardOutput))
+            return [];
+
+        var allLines = status.StandardOutput
+            .Replace("\r\n", "\n")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.TrimEnd())
+            .Where(l => l.Length > 0)
+            .ToList();
+
+        if (allLines.Count == 0)
+            return [];
+
+        var preview = allLines.Take(MaxPreviewLines).ToList();
+        if (allLines.Count > MaxPreviewLines)
+            preview.Add($"… ({allLines.Count - MaxPreviewLines} more)");
+
+        return [("workspace status (git status --short --branch)", preview)];
+    }
+
+    private async Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildPushPreviewAsync(
+        ToolAuthorizationContext context,
+        CancellationToken ct)
+    {
+        var remote = GetStringArg(context, "remote");
+        var effectiveRemote = string.IsNullOrWhiteSpace(remote) ? "origin" : remote.Trim();
+        if (!IsValidRemoteName(effectiveRemote))
+            return [];
+
+        var branch = GetStringArg(context, "branch");
+        string? effectiveBranch = null;
+        if (!string.IsNullOrWhiteSpace(branch))
+        {
+            effectiveBranch = branch.Trim();
+        }
+        else
+        {
+            var head = await RunHardenedGitAsync(["symbolic-ref", "--quiet", "--short", "HEAD"], PreviewTimeoutMs, ct).ConfigureAwait(false);
+            if (!head.TimedOut && head.ExitCode == 0 && !string.IsNullOrWhiteSpace(head.StandardOutput))
+                effectiveBranch = head.StandardOutput.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(effectiveBranch) || !IsValidBranchName(effectiveBranch))
+            return [];
+
+        var sections = new List<(string Label, IReadOnlyList<string> Lines)>
+        {
+            ("target", [$"{effectiveRemote} → refs/heads/{effectiveBranch}"]),
+        };
+
+        // Try commits ahead of the remote tracking ref first (`<remote>/<branch>..refs/heads/<branch>`),
+        // falling back to `@{u}..HEAD`, and finally recent local commits if pushing a brand-new branch.
+        var range = $"refs/remotes/{effectiveRemote}/{effectiveBranch}..refs/heads/{effectiveBranch}";
+        var log = await RunHardenedGitAsync(["log", "--oneline", "--max-count=16", range], PreviewTimeoutMs, ct).ConfigureAwait(false);
+        var label = $"commits to push ({effectiveRemote}/{effectiveBranch}..{effectiveBranch})";
+
+        if (log.TimedOut || log.ExitCode != 0)
+        {
+            log = await RunHardenedGitAsync(["log", "--oneline", "--max-count=16", "@{u}..HEAD"], PreviewTimeoutMs, ct).ConfigureAwait(false);
+            label = "commits to push (@{u}..HEAD)";
+        }
+
+        if (log.TimedOut || log.ExitCode != 0)
+        {
+            log = await RunHardenedGitAsync(["log", "--oneline", "--max-count=5", $"refs/heads/{effectiveBranch}"], PreviewTimeoutMs, ct).ConfigureAwait(false);
+            label = $"new remote branch — recent commits on {effectiveBranch}";
+        }
+
+        if (!log.TimedOut && log.ExitCode == 0)
+        {
+            var commitLines = log.StandardOutput
+                .Replace("\r\n", "\n")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.TrimEnd())
+                .Where(l => l.Length > 0)
+                .ToList();
+
+            if (commitLines.Count == 0)
+            {
+                sections.Add((label, ["(up to date — no unpushed commits)"]));
+            }
+            else if (commitLines.Count > MaxPreviewLines)
+            {
+                var truncated = commitLines.Take(MaxPreviewLines).ToList();
+                truncated.Add("… (more commits)");
+                sections.Add((label, truncated));
+            }
+            else
+            {
+                sections.Add((label, commitLines));
+            }
+        }
+
+        return sections;
+    }
+
+    private static string? GetStringArg(ToolAuthorizationContext context, string name) =>
+        context.Arguments.TryGetValue(name, out var value) ? value?.ToString() : null;
+
+    // ------------------------------------------------------------------
     // Security validation & hardened git invocation
     // ------------------------------------------------------------------
 
@@ -787,7 +930,10 @@ internal sealed class HostGitTools : IDisposable
         return true;
     }
 
-    private Task<HostGitProcessResult> RunHardenedGitAsync(IReadOnlyList<string> gitSubCommandArgs, CancellationToken ct)
+    private Task<HostGitProcessResult> RunHardenedGitAsync(IReadOnlyList<string> gitSubCommandArgs, CancellationToken ct) =>
+        RunHardenedGitAsync(gitSubCommandArgs, DefaultTimeoutMs, ct);
+
+    private Task<HostGitProcessResult> RunHardenedGitAsync(IReadOnlyList<string> gitSubCommandArgs, int timeoutMs, CancellationToken ct)
     {
         var args = new List<string>(gitSubCommandArgs.Count + 6)
         {
@@ -796,7 +942,7 @@ internal sealed class HostGitTools : IDisposable
             "-c", "core.untrackedCache=false",
         };
         args.AddRange(gitSubCommandArgs);
-        return _runner.RunAsync(_workDirectory, args, DefaultTimeoutMs, ct);
+        return _runner.RunAsync(_workDirectory, args, timeoutMs, ct);
     }
 
     private async Task<string> RunWithPausedUiAsync(Func<Task<string>> action)

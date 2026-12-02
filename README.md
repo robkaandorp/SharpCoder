@@ -15,7 +15,7 @@ SharpCoder gives any `IChatClient` (OpenAI, Ollama, Azure, Anthropic, etc.) the 
 - **Persistent sessions** — multi-turn conversations with save/load to JSON
 - **Streaming** — `IAsyncEnumerable<StreamingUpdate>` for real-time token delivery
 - **Auto-compaction** — summarizes old context to stay within token limits
-- **Security by default** — path traversal protection, bash disabled by default, home-directory guard for shell commands
+- **Security by default** — path traversal & symlink-escape protection, bash disabled by default, home-directory guard for shell commands, optional Docker/Podman container sandbox in the CLI with host-side guarded Git tools and read-only NuGet auth proxy
 - **Workspace-aware** — auto-loads `AGENTS.md` and `.github/copilot-instructions.md`
 - **Rich results and usage accounting** — per-call token usage, tool call count, full message history, diagnostics
 - **XML documentation** — shipped with both packages for IntelliSense
@@ -384,7 +384,11 @@ var options = new AgentOptions
     {
         Console.WriteLine($"{checkpoint.Phase}: {checkpoint.Messages.Count} messages ({checkpoint.Reason})");
         return ValueTask.CompletedTask;
-    }
+    },
+
+    // Optional: delegate execute_bash_command to an isolated container or custom runner
+    BashCommandExecutor = myCommandExecutor,
+    VirtualWorkDirectory = "/workspace", // maps /workspace/... in FileTools back to WorkDirectory
 };
 ```
 
@@ -587,6 +591,12 @@ The current startup folder always remains the workdir and is deliberately **not*
 | `markdown` | `--markdown <mode>` | `auto`, `live`, `full`, or `raw`. |
 | `verbose` | `--verbose` | Full tool-call panels. Override with `--no-verbose`/`--compact`. |
 | `bash` | `--bash` | Enables the bash tool. Override with `--no-bash`. |
+| `sandbox` | `--sandbox <mode>` | Container sandbox for bash: `off`, `container` (Docker or Podman), `docker`, or `podman`. |
+| `sandbox-image` | `--sandbox-image <img>` | Default container image when no workspace `devcontainer.json` is used (CLI flag overrides `devcontainer.json`). |
+| `sandbox-memory` | `--sandbox-memory <sz>` | Container memory ceiling (default `4g`; e.g. `2g`, `8g`, `512m`). |
+| `no-devcontainer` | `--no-devcontainer` | Ignores workspace `.devcontainer/devcontainer.json`. Override with `--devcontainer`. |
+| `sandbox-nuget-auth` | `--sandbox-nuget-auth` | Starts a host-side read-only NuGet auth proxy for private Azure DevOps / GitHub Packages feeds. Override with `--no-sandbox-nuget-auth`. |
+| `sandbox-nuget-cache` | `--sandbox-nuget-cache` | Mounts host `~/.nuget/packages` read-only as a fallback package folder. Override with `--no-sandbox-nuget-cache`. |
 | `read-only` | `--read-only` / `--no-writes` | Removes write/edit tools. Override with `--writes`. |
 | `shell` | `--shell <shell>` | `auto`, `pwsh`, `powershell`, `cmd`, or `bash`. |
 | `bash-timeout` | `--bash-timeout <ms>` | Default whole-capture bash timeout. |
@@ -625,6 +635,25 @@ SharpCoder.Cli --config work.yaml chat
 ```
 
 When saving to another config directory, the `env` entry is rewritten as a path relative to that target directory.
+
+#### Container sandbox (Docker / Podman)
+
+When `--bash` is enabled, `--sandbox <container|docker|podman>` runs `execute_bash_command` inside a hardened, session-scoped Linux container while keeping the control plane (LLM API keys, managed sessions, `FileTools` with symlink-escape protection and `/workspace` path mapping, and interactive confirmations) on the host:
+
+```bash
+# Auto-detect Docker or Podman, using workspace .devcontainer/devcontainer.json (or --sandbox-image)
+SharpCoder.Cli --bash --sandbox container chat
+
+# Explicit image + read-only host NuGet auth proxy and cache mount
+SharpCoder.Cli --bash --sandbox docker --sandbox-image mcr.microsoft.com/dotnet/sdk:11.0 \
+    --sandbox-nuget-auth --sandbox-nuget-cache "run the tests"
+```
+
+- **Fail-closed:** Explicit `container`, `docker`, or `podman` modes fail fast at startup if no healthy container runtime is available — they never silently fall back to host shell execution.
+- **Hardened isolation:** Only `--workdir` is bind-mounted (read-only under `--read-only`); host `$HOME`, `~/.sharpcoder`, `~/.ssh`, `~/.gnupg`, and provider API keys are never mounted or forwarded. Containers run with `--rm`, `--init`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=2048`, `--memory` (default `4g`), ephemeral `HOME=/tmp/sharpcoder-home`, and Linux UID/GID or rootless Podman `--userns=keep-id` ownership mapping. Multiple concurrent sessions across different repos run side by side with strictly scoped per-container cleanup.
+- **Safe `devcontainer.json` subset:** Discovers `.devcontainer/devcontainer.json` or `.devcontainer.json` (JSONC comments and trailing commas supported) and allows `name`, `image`, `build` (`dockerfile`, `context`, `target`, `args` confined strictly inside `--workdir`), `workspaceFolder`, `remoteUser`/`containerUser`, `containerEnv`/`remoteEnv` (with `${localEnv:...}` blocked), and `postCreateCommand` (skipped under `--read-only`). Host-escaping fields (`initializeCommand`, `mounts`, `runArgs`, `privileged`, `capAdd`, `securityOpt`, `features`, `dockerComposeFile`) are blocked with a warning. Use `--no-devcontainer` to ignore workspace devcontainer files.
+- **Host-side guarded Git tools:** Inside a writable sandboxed Git workspace, the CLI registers `git_commit`, `git_push`, `git_fetch`, and `git_pull` on the host so the agent can create PGP-signed commits (relying on your host `~/.gitconfig`) and sync with remotes without placing GPG/SSH keys or credentials into the container. Every call **always** requires one-time interactive confirmation (`y`/`n`/`s`; `[a]lways`, `-y`/`--confirm-tools never`, and non-interactive runs cannot bypass it), previews `git status` (for `git_commit`) or target branch + commits ahead (for `git_push`), overlays `.git/hooks` and `.git/config` read-only inside the container, audits local `.git/config` for execution-bearing/include keys, disables repo hooks and `core.fsmonitor`, blocks force-push/ref deletion, and returns conflicted files without auto-aborting on `git_pull`.
+- **Host-side read-only NuGet auth proxy & cache mount:** Both `--sandbox-nuget-auth` and `--sandbox-nuget-cache` are strictly host-controlled opt-ins (CLI flags or `config.yaml`, never controllable from `devcontainer.json`). `--sandbox-nuget-auth` merges host user and workspace `NuGet.Config` files (preserving `<packageSourceMapping>`), starts an ephemeral `GET`/`HEAD`-only proxy on the host with a random per-session secret, resolves credentials on the host for Azure DevOps Artifacts (`VSS_NUGET_EXTERNAL_FEED_ENDPOINTS` → `CredentialProvider.Microsoft` reusing Visual Studio / Windows sign-in → `az` → host `NuGet.Config`) and GitHub Packages (`GH_TOKEN`/`GITHUB_TOKEN` → host `NuGet.Config` → `gh auth token`), strips `Authorization` on cross-origin CDN/blob redirects, and mounts only a generated read-only `NuGet.Config` into the container via `RestoreConfigFile`. `--sandbox-nuget-cache` mounts host `~/.nuget/packages` (or `NUGET_PACKAGES`) read-only as a fallback package folder (`RestoreAdditionalProjectFallbackFolders`).
 
 #### Managed sessions
 
@@ -761,7 +790,7 @@ By default the CLI asks for consent before `write_file`, `edit_file`, `write_ses
 | `always` | Prompt even when redirected; EOF / no answer denies (fail closed) |
 | `never` | Allow all guarded calls without asking — for CI and trusted batches |
 
-`-y` / `--yes` is an alias for `never`. The startup configuration table shows the effective mode. Note that `--read-only` and `--no-writes` remove the workspace and session-artifact write/delete tools entirely, which is a stronger guarantee than prompting.
+`-y` / `--yes` is an alias for `never`. The startup configuration table shows the effective mode. Note that `--read-only` and `--no-writes` remove the workspace and session-artifact write/delete tools entirely, which is a stronger guarantee than prompting. When running inside `--sandbox`, the host-side Git tools (`git_commit`, `git_push`, `git_fetch`, `git_pull`) belong to a stricter always-prompt tier: they always require one-time `y`/`n`/`s` consent (omitting `[a]lways`), ignore `--confirm-tools never` / `-y` and earlier `always` answers, fail closed when non-interactive, and include a read-only `git status` / commits-to-push preview inside the panel.
 
 ### Startup environment context
 
@@ -793,7 +822,7 @@ The source build produces a `SharpCoder.Cli` binary; the published .NET tool is 
 - **Web tools require a credential and guarded egress** — the CLI registers `web_search`/`web_fetch` only when `OLLAMA_API_KEY` is non-blank (in the process environment or `--env`), uses HTTPS with redirects disabled, and asks for consent under `--confirm-tools`; use `--no-web-tools` to remove them. Remote results are sanitized but remain untrusted data subject to prompt-injection policy.
 - **File writes are enabled by default, but confirmed interactively** — the CLI registers `write_file`/`edit_file`/`write_session_artifact`/`delete_session_artifact` and asks for consent via `AuthorizeTool` on an interactive terminal (see [Tool confirmation](#tool-confirmation)). In redirected/scripted runs `auto` mode allows them without prompting, so use `--confirm-tools always`, `-y`/`--yes` deliberately, or `--read-only`/`--no-writes` (which removes the workspace and session-artifact write/delete tools entirely). The library itself has no confirmation prompt: hosts must set `AgentOptions.AuthorizeTool` or `EnableFileWrites = false` themselves. The CLI's startup configuration table shows the effective settings. Only enable writes in trusted or sandboxed environments.
 - **Home-directory guard for bash (best-effort, not a sandbox)** — `execute_bash_command` refuses a command *before launching the shell* if it assigns `$HOME` (or `$env:USERPROFILE`, `$env:HOMEDRIVE`, `$env:HOMEPATH`, `$env:HOME`, `$PSHOME`) or combines a delete/clear/format verb with a home path (`$HOME`, `~`, `%USERPROFILE%`, the literal profile path or its parent). PowerShell's `$HOME` is read-only and AllScope: `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error while `$HOME` still resolves to the real user profile, so a following `Remove-Item -Recurse -Force $HOME` can erase the entire profile (SSH/PGP keys, credentials, documents). The refusal is returned to the model as a tool result so it can rewrite the command with an explicit workspace-relative path. Enabled by default through `AgentOptions.BashHomeGuard`; the CLI never disables it, so it still applies with `--confirm-tools never`/`-y`. The same rules are in the system prompt and tool description. This is a conservative text-level check, **not** a sandbox: dynamically built variable names, `Invoke-Expression` and other indirection can get past it.
-- **No sandboxing for bash** — apart from the guard above, when enabled the agent has full shell access with the process's privileges. Only enable in trusted environments (containers, CI runners)
+- **Optional container sandbox for bash (CLI)** — by default `--bash` runs directly on the host with the process's privileges (protected only by the home-directory guard above). Pass `--sandbox container|docker|podman` in `SharpCoder.Cli` to isolate `execute_bash_command` inside a hardened Linux container with only `--workdir` mounted and zero host secrets or `$HOME` exposure; add `--sandbox-nuget-auth` / `--sandbox-nuget-cache` when restoring from private Azure DevOps or GitHub Packages feeds. In the library, wire `AgentOptions.BashCommandExecutor` and `VirtualWorkDirectory` to supply your own sandboxed executor.
 
 ## License
 

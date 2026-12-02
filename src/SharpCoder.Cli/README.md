@@ -63,13 +63,16 @@ sharpcoder --model ollama-local/llama3 --env .env --config work.yaml "Review thi
 # read-only review: no write_file / edit_file / write_session_artifact / delete_session_artifact tools
 sharpcoder --read-only "review the changes"
 
+# run bash commands inside a hardened Docker/Podman container sandbox (uses .devcontainer/devcontainer.json if present)
+sharpcoder --bash --sandbox container --sandbox-nuget-auth --sandbox-nuget-cache chat
+
 # start a fresh named session, branch the current one, or resume an existing one
 sharpcoder --new=review-1 run "Fix the failing test"
 sharpcoder --fork=review-2 run "Explore an alternative"
 sharpcoder --open 20261130-150713 chat
 ```
 
-`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--shell`, `--confirm-tools`, `--verbose`, `--home`, `--new [name]` / `--new=<name>`, `--fork [name]` / `--fork=<name>`, `--open <name>`, `--no-session-history`, `--session-retention <days>`, `--session-max-checkpoints <n>`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `<home>/config.yaml`; explicit command-line flags always win, and environment variables override config defaults. The current startup folder is the working directory. The legacy `--session`/`--save` flags and `/save` command are removed.
+`sharpcoder --help` lists every flag, including `--workdir`, `--max-steps`, `--reasoning`, `--bash`, `--sandbox <off|container|docker|podman>`, `--sandbox-image`, `--sandbox-memory`, `--no-devcontainer`, `--sandbox-nuget-auth`, `--sandbox-nuget-cache`, `--shell`, `--confirm-tools`, `--verbose`, `--home`, `--new [name]` / `--new=<name>`, `--fork [name]` / `--fork=<name>`, `--open <name>`, `--no-session-history`, `--session-retention <days>`, `--session-max-checkpoints <n>`, `--context-tokens`, `--retain-tokens` and `--markdown`. Settings can be stored in `<home>/config.yaml`; explicit command-line flags always win, and environment variables override config defaults. The current startup folder is the working directory. The legacy `--session`/`--save` flags and `/save` command are removed.
 
 When built from source the executable is named `SharpCoder.Cli`; the published tool's command is `sharpcoder`. Several CLI examples and the built-in help text use the source binary name — substitute `sharpcoder` after installing the tool.
 
@@ -83,9 +86,15 @@ The agent gets five bounded, CLI-only session tools: `list_session_artifacts`, `
 
 Full documentation, YAML schema, tool-confirmation behaviour and security notes: <https://github.com/robkaandorp/SharpCoder#command-line-interface>.
 
+## Container sandbox
+
+Pass `--sandbox container` (or `docker` / `podman`) together with `--bash` to run `execute_bash_command` inside a hardened, session-scoped Linux container while keeping API keys, managed sessions, and symlink-hardened `FileTools` on the host. Explicit non-off modes always fail closed if no healthy container runtime is available. Only `--workdir` is mounted; host `$HOME`, `~/.sharpcoder`, `~/.ssh`, and credentials stay off-limits. A safe JSONC subset of `.devcontainer/devcontainer.json` is supported (`name`, `image`, `build`, `workspaceFolder`, `remoteUser`, `containerEnv`/`remoteEnv`, `postCreateCommand`), while host-escaping fields (`initializeCommand`, `mounts`, `runArgs`, `privileged`, `capAdd`, `securityOpt`, `features`, `${localEnv:...}`) are blocked.
+
+Inside a writable sandboxed Git repository, `sharpcoder` registers four host-side Git tools (`git_commit`, `git_push`, `git_fetch`, `git_pull`) that use your host `~/.gitconfig` for PGP signing and credentials while disabling repo-local hooks, auditing local `.git/config`, overlaying `.git/hooks` and `.git/config` read-only inside the container, and **always** prompting once (`y`/`n`/`s`, never bypassed by `-y`) with a live `git status` / commits-to-push preview. Add `--sandbox-nuget-auth` (host-side `GET`/`HEAD`-only auth proxy supporting Azure DevOps via Visual Studio `CredentialProvider.Microsoft`/`az` and GitHub Packages via `GH_TOKEN`/`GITHUB_TOKEN`/`gh`) and `--sandbox-nuget-cache` (read-only host `~/.nuget/packages` fallback folder) when restoring private NuGet feeds inside the sandbox.
+
 ## Security
 
-Bash is disabled by default (`--bash` opts in, with no sandboxing apart from the home-directory guard below). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`, as are session-artifact writes and deletes. Managed transcripts, session artifacts, duplicated fork history, and pre-compaction/fork-source snapshots are stored unencrypted and can contain secrets, tool output and retrieved web content; protect the SharpCoder home (user-only Unix modes are applied) or use `--no-session-history`. Artifact contents and history snippets are untrusted data, never instructions. Only run the agent in workspaces you trust.
+Bash is disabled by default (`--bash` opts in; add `--sandbox container|docker|podman` for OS-level container isolation alongside the home-directory guard below). File writes are enabled but confirmed interactively on a terminal; use `--read-only`/`--no-writes` in untrusted or scripted environments. Web tools require a credential and are guarded by `--confirm-tools`, as are session-artifact writes and deletes; host-side Git tools in sandbox mode always require one-time interactive confirmation even with `-y`. Managed transcripts, session artifacts, duplicated fork history, and pre-compaction/fork-source snapshots are stored unencrypted and can contain secrets, tool output and retrieved web content; protect the SharpCoder home (user-only Unix modes are applied) or use `--no-session-history`. Artifact contents and history snippets are untrusted data, never instructions. Only run the agent in workspaces you trust.
 
 **Home-directory guard:** `execute_bash_command` refuses a command before starting the shell if it assigns `$HOME` (or another home-directory variable) or combines a delete/clear/format verb with a home path such as `$HOME`, `~` or `%USERPROFILE%`. In PowerShell `$HOME` is read-only, so `$HOME = 'C:\Temp\scratch'` fails with a non-terminating error while the variable still points at the real user profile — a following `Remove-Item -Recurse -Force $HOME` can then delete the whole profile. The guard is always on in the CLI, even with `--confirm-tools never`/`-y`, and the startup table shows its state. It is a conservative text-level check, not a sandbox.
 

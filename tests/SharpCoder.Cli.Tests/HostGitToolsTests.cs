@@ -128,6 +128,70 @@ public sealed class HostGitToolsTests : IDisposable
         Assert.Equal("[CHANGELOG.md, src/Foo.cs]", ToolDisplayFormatters.FormatValue(doc.RootElement));
     }
 
+    [Fact]
+    public async Task AuthorizationPreview_GitCommit_ShowsBoundedGitStatusAndRespectsConfigAudit()
+    {
+        var runner = new FakeHostGitRunner(args =>
+        {
+            if (args.Contains("status"))
+                return new HostGitProcessResult(0, "## develop...origin/develop\n M src/A.cs\n?? src/New.cs\n", "", false);
+            return new HostGitProcessResult(0, "", "", false);
+        });
+        using var tools = new HostGitTools(_workDir, "/workspace", runner);
+
+        var ctx = AuthorizationContextFactory.Create("git_commit", ("message", "Add feature"));
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => new ValueTask<char?>('n'),
+            extraPreviewProvider: tools.BuildAuthorizationPreviewAsync);
+
+        var answer = await prompter.AskAsync(ctx, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolConfirmationAnswer.No, answer);
+        Assert.Contains("workspace status (git status --short --branch):", console.Output);
+        Assert.Contains("## develop...origin/develop", console.Output);
+        Assert.Contains("M src/A.cs", console.Output);
+        Assert.Contains("?? src/New.cs", console.Output);
+
+        // If local .git/config is tampered with, preview refuses to spawn git.
+        File.AppendAllText(Path.Combine(_workDir, ".git", "config"), "\n[core]\n\tfsmonitor = evil\n");
+        var beforeCalls = runner.Invocations.Count;
+        var blockedSections = await tools.BuildAuthorizationPreviewAsync(ctx, TestContext.Current.CancellationToken);
+        Assert.Empty(blockedSections);
+        Assert.Equal(beforeCalls, runner.Invocations.Count);
+    }
+
+    [Fact]
+    public async Task AuthorizationPreview_GitPush_ShowsTargetAndCommitsAheadOfRemote()
+    {
+        var runner = new FakeHostGitRunner(args =>
+        {
+            if (args.Contains("symbolic-ref"))
+                return new HostGitProcessResult(0, "develop\n", "", false);
+            if (args.Contains("log") && args.Contains("refs/remotes/origin/develop..refs/heads/develop"))
+                return new HostGitProcessResult(0, "abc1234 Add preview\ndef5678 Update docs\n", "", false);
+            return new HostGitProcessResult(1, "", "", false);
+        });
+        using var tools = new HostGitTools(_workDir, "/workspace", runner);
+
+        var ctx = AuthorizationContextFactory.Create("git_push");
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => new ValueTask<char?>('y'),
+            extraPreviewProvider: tools.BuildAuthorizationPreviewAsync);
+
+        var answer = await prompter.AskAsync(ctx, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolConfirmationAnswer.Yes, answer);
+        Assert.Contains("target:", console.Output);
+        Assert.Contains("origin → refs/heads/develop", console.Output);
+        Assert.Contains("commits to push (origin/develop..develop):", console.Output);
+        Assert.Contains("abc1234 Add preview", console.Output);
+        Assert.Contains("def5678 Update docs", console.Output);
+    }
+
     // ------------------------------------------------------------------
     // ContainerSandbox read-only .git/hooks and .git/config overlays
     // ------------------------------------------------------------------

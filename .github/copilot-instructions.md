@@ -111,7 +111,7 @@ description in sync; never expose a model-controlled bypass.
   parameters to `CodingAgent`; add a property to `AgentOptions` with a sensible
   default that preserves existing behavior (backward compat is a stated goal of
   every minor release — see `CHANGELOG.md`).
-- **Shell safety is a hard invariant.** `AgentOptions.BashHomeGuard` defaults to
+- **Shell safety & container sandbox invariants.** `AgentOptions.BashHomeGuard` defaults to
   `true`, sub-agents inherit the parent's value, and `SharpCoder.Cli` never
   disables it (not even with `--confirm-tools never`/`-y`). The agent must never
   assign `$HOME`/`$home` in PowerShell scripts — `$HOME` is read-only and
@@ -119,6 +119,19 @@ description in sync; never expose a model-controlled bypass.
   resolves to the real user profile, and a following recursive delete can erase
   the whole home directory. Destructive commands must use explicit, verified
   paths inside the workdir. Do not weaken the guard or add an opt-out to the CLI.
+  For `SharpCoder.Cli` container sandboxes (`src/SharpCoder.Cli/Sandbox/`):
+  explicit non-off `--sandbox` modes (`container`/`docker`/`podman`) must always
+  fail closed if no healthy runtime is available; `AgentOptions.BashCommandExecutor`
+  and `VirtualWorkDirectory` are inherited immutably by `SubAgentManager`;
+  `PathSafety` must keep rejecting escaping symlinks/reparse points; workspace
+  `devcontainer.json` must never enable host mounts, host commands, or
+  `--sandbox-nuget-auth`/`--sandbox-nuget-cache`; `HostGitTools`
+  (`git_commit`/`git_push`/`git_fetch`/`git_pull`) must always stay in
+  `ToolAuthorizationPolicy.AlwaysPromptTools` (never bypassed by `-y`,
+  `--confirm-tools never`, or `"always"`, fail-closed when non-interactive) with
+  local `.git/config` auditing and disabled repo hooks; and `NuGetAuthProxy`
+  must stay strictly `GET`/`HEAD`-only with domain-scoped host credentials and
+  cross-origin redirect `Authorization` stripping.
 - **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
   `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
   Keep the public API source-compatible where practical, but the package now

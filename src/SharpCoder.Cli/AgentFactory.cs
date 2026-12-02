@@ -88,7 +88,8 @@ public sealed class AgentFactory : IAsyncDisposable
             ?? new SpectreToolConfirmationPrompter(
                 ui.RenderConsole,
                 ui.BeginInteractivePromptAction,
-                ui.EndInteractivePromptAction);
+                ui.EndInteractivePromptAction,
+                BuildToolAuthorizationPreviewAsync);
         _webCredentialAccessor = webCredentialAccessor
             ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
         _webHandler = webHandler;
@@ -230,6 +231,13 @@ public sealed class AgentFactory : IAsyncDisposable
 
         return (_agent, session);
     }
+
+    private Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildToolAuthorizationPreviewAsync(
+        ToolAuthorizationContext context,
+        CancellationToken ct) =>
+        _hostGitTools is null
+            ? Task.FromResult<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>([])
+            : _hostGitTools.BuildAuthorizationPreviewAsync(context, ct);
 
     private string? ComposeCustomInstructions(string? baseInstructions)
     {

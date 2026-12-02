@@ -211,23 +211,30 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     private readonly Func<CancellationToken, ValueTask<char?>> _readKey;
     private readonly Action? _pauseStatus;
     private readonly Action? _resumeStatus;
+    private readonly Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? _extraPreviewProvider;
 
-    public SpectreToolConfirmationPrompter(IAnsiConsole console, Action? pauseStatus = null, Action? resumeStatus = null)
-        : this(console, ct => ReadKeyAsync(console, ct), pauseStatus, resumeStatus)
+    public SpectreToolConfirmationPrompter(
+        IAnsiConsole console,
+        Action? pauseStatus = null,
+        Action? resumeStatus = null,
+        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null)
+        : this(console, ct => ReadKeyAsync(console, ct), pauseStatus, resumeStatus, extraPreviewProvider)
     {
     }
 
-    /// <summary>Composition seam: supplies an asynchronous key reader and status callbacks.</summary>
+    /// <summary>Composition seam: supplies an asynchronous key reader, status callbacks, and optional extra preview provider.</summary>
     internal SpectreToolConfirmationPrompter(
         IAnsiConsole console,
         Func<CancellationToken, ValueTask<char?>> readKey,
         Action? pauseStatus = null,
-        Action? resumeStatus = null)
+        Action? resumeStatus = null,
+        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null)
     {
         _console = console;
         _readKey = readKey;
         _pauseStatus = pauseStatus;
         _resumeStatus = resumeStatus;
+        _extraPreviewProvider = extraPreviewProvider;
     }
 
     public async Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct)
@@ -250,9 +257,13 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
 
     private async Task<ToolConfirmationAnswer> AskCoreAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
+        var extraSections = _extraPreviewProvider is null
+            ? Array.Empty<(string Label, IReadOnlyList<string> Lines)>()
+            : await SafeGetExtraPreviewAsync(context, ct).ConfigureAwait(false);
+
         SpectreWidgets.WriteBlankLine(_console);
         var friendly = ToolDisplayLabels.Plain(context.ToolName);
-        var panel = new Panel(new Rows(Describe(context).Select(line => new Markup(line))))
+        var panel = new Panel(new Rows(Describe(context, extraSections).Select(line => new Markup(line))))
         {
             Header = new PanelHeader(
                 $" \uD83D\uDD27 [cyan]{Markup.Escape(friendly)}[/]  " +
@@ -292,6 +303,24 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         return answer;
     }
 
+    private async Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> SafeGetExtraPreviewAsync(
+        ToolAuthorizationContext context,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await _extraPreviewProvider!(context, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return [];
+        }
+    }
+
     /// <summary>
     /// Returns already-escaped markup lines describing the tool arguments. Bash commands get simple
     /// shell syntax highlighting; other values stay escaped and verbatim so brackets and Spectre
@@ -299,7 +328,9 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     /// the block, so no markdown-style code fences are emitted: Spectre renders <c>Markup</c>
     /// widgets, not markdown, and a literal <c>```</c> line would be printed as visible text.
     /// </summary>
-    private static IReadOnlyList<string> Describe(ToolAuthorizationContext context)
+    private static IReadOnlyList<string> Describe(
+        ToolAuthorizationContext context,
+        IReadOnlyList<(string Label, IReadOnlyList<string> Lines)> extraSections)
     {
         var lines = new List<string>();
         var isBash = context.ToolName == "execute_bash_command";
@@ -316,8 +347,20 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
             if (contentLines.Length > 20)
                 lines.Add("  [dim]…[/]");
         }
-        if (context.Arguments.Count == 0)
+        if (context.Arguments.Count == 0 && extraSections.Count == 0)
             lines.Add("  [dim](no arguments)[/]");
+
+        foreach (var (label, sectionLines) in extraSections)
+        {
+            if (sectionLines.Count == 0)
+                continue;
+            lines.Add($"  [dim]{Markup.Escape(label)}:[/]");
+            foreach (var sectionLine in sectionLines.Take(20))
+            {
+                var clipped = sectionLine.Length > 200 ? sectionLine[..199] + "…" : sectionLine;
+                lines.Add("  " + Markup.Escape(clipped));
+            }
+        }
         return lines;
     }
 
