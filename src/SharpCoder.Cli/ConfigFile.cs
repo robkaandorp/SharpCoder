@@ -77,6 +77,14 @@ internal sealed class ConfigFile
     [YamlMember(Alias = "no-devcontainer", Order = 17)]
     public bool? NoDevContainer { get; set; }
 
+    /// <summary>When true, start a host-side read-only NuGet auth proxy in sandbox mode.</summary>
+    [YamlMember(Alias = "sandbox-nuget-auth", Order = 18)]
+    public bool? SandboxNuGetAuth { get; set; }
+
+    /// <summary>When true, mount host ~/.nuget/packages read-only into the sandbox container.</summary>
+    [YamlMember(Alias = "sandbox-nuget-cache", Order = 19)]
+    public bool? SandboxNuGetCache { get; set; }
+
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
 
@@ -281,6 +289,8 @@ internal sealed class ConfigFile
         if (!string.IsNullOrWhiteSpace(Sandbox)) Add("--sandbox", Sandbox);
         if (!string.IsNullOrWhiteSpace(SandboxMemory)) Add("--sandbox-memory", SandboxMemory);
         if (NoDevContainer == true) args.Add("--no-devcontainer");
+        if (SandboxNuGetAuth == true) args.Add("--sandbox-nuget-auth");
+        if (SandboxNuGetCache == true) args.Add("--sandbox-nuget-cache");
         return args;
     }
 
@@ -313,6 +323,8 @@ internal sealed class ConfigFile
         if (!string.IsNullOrWhiteSpace(SandboxImage)) keys.Add("sandbox-image");
         if (!string.IsNullOrWhiteSpace(SandboxMemory)) keys.Add("sandbox-memory");
         if (NoDevContainer is not null) keys.Add("no-devcontainer");
+        if (SandboxNuGetAuth is not null) keys.Add("sandbox-nuget-auth");
+        if (SandboxNuGetCache is not null) keys.Add("sandbox-nuget-cache");
         return keys;
     }
 

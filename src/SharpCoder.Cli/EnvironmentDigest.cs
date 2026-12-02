@@ -132,7 +132,18 @@ internal sealed class EnvironmentDigest
         sb.AppendLine("Configured capabilities:");
         sb.AppendLine($"  Bash tool: {(options.EnableBash ? $"enabled (shell: {shellDescription})" : "disabled")}");
         if (sandbox is not null)
+        {
             sb.AppendLine($"  Container sandbox: {sandbox.RuntimeName} (isolated Linux container; host home and secrets are not mounted)");
+            if (sandbox.NuGetAuthProxyFeedCount > 0 || sandbox.NuGetCacheMounted)
+            {
+                var nugetFeatures = new List<string>();
+                if (sandbox.NuGetAuthProxyFeedCount > 0)
+                    nugetFeatures.Add($"read-only host auth proxy active for {sandbox.NuGetAuthProxyFeedCount} private feed(s)");
+                if (sandbox.NuGetCacheMounted)
+                    nugetFeatures.Add("host NuGet cache mounted read-only as fallback folder");
+                sb.AppendLine($"  Sandbox NuGet: {string.Join("; ", nugetFeatures)} (dotnet restore works transparently; host credentials stay on host)");
+            }
+        }
         // The CLI never turns AgentOptions.BashHomeGuard off, so this is unconditional when bash is on.
         if (options.EnableBash)
             sb.AppendLine("  Home guard: on ($HOME assignment and destructive home paths are refused before the shell starts)");

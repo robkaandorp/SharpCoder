@@ -29,7 +29,9 @@ public sealed record ContainerSandboxInfo(
     string ResolvedShell,
     string? DevContainerName,
     bool ReadOnlyWorkspace,
-    string MemoryLimit);
+    string MemoryLimit,
+    int NuGetAuthProxyFeedCount = 0,
+    bool NuGetCacheMounted = false);
 
 /// <summary>
 /// Session-scoped Docker/Podman container sandbox implementing <see cref="ICommandExecutor"/>.
@@ -46,6 +48,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
     private const int PostCreateTimeoutMs = 300_000;
     private const int CleanupTimeoutMs = 5_000;
     private const string ContainerHomeDir = "/tmp/sharpcoder-home";
+    internal const string ContainerNuGetConfigPath = "/tmp/sharpcoder-nuget/NuGet.Config";
+    internal const string ContainerNuGetCachePath = "/tmp/sharpcoder-nuget-cache";
 
     private readonly ContainerRuntimeProfile _runtime;
     private readonly IContainerProcessRunner _runner;
@@ -57,6 +61,9 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
     private readonly string? _devContainerName;
     private readonly bool _readOnlyWorkspace;
     private readonly string _memoryLimit;
+    private readonly NuGetAuthProxy? _nugetProxy;
+    private readonly string? _nugetTempDir;
+    private readonly bool _nugetCacheMounted;
     private int _disposed;
 
     private ContainerSandbox(
@@ -68,7 +75,10 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         string imageDisplay,
         string? devContainerName,
         bool readOnlyWorkspace,
-        string memoryLimit)
+        string memoryLimit,
+        NuGetAuthProxy? nugetProxy,
+        string? nugetTempDir,
+        bool nugetCacheMounted)
     {
         _runtime = runtime;
         _runner = runner;
@@ -79,6 +89,9 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         _devContainerName = devContainerName;
         _readOnlyWorkspace = readOnlyWorkspace;
         _memoryLimit = memoryLimit;
+        _nugetProxy = nugetProxy;
+        _nugetTempDir = nugetTempDir;
+        _nugetCacheMounted = nugetCacheMounted;
         _shellDescription = $"{shellPath} ({runtime.RuntimeName}: {imageDisplay})";
     }
 
@@ -97,7 +110,9 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         _shellPath,
         _devContainerName,
         _readOnlyWorkspace,
-        _memoryLimit);
+        _memoryLimit,
+        _nugetProxy?.Feeds.Count ?? 0,
+        _nugetCacheMounted);
 
     /// <summary>
     /// Probes Docker/Podman, resolves the image or <c>devcontainer.json</c> spec, prepares the image,
@@ -188,6 +203,73 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             }
         }
 
+        // 3b. Optional host-side read-only NuGet cache & read-only NuGet auth proxy.
+        string? hostNuGetCacheDir = null;
+        if (options.SandboxNuGetCache)
+        {
+            hostNuGetCacheDir = NuGetConfigMerger.ResolveHostPackagesDirectory();
+            if (hostNuGetCacheDir is null)
+                onWarning?.Invoke("--sandbox-nuget-cache was requested, but host ~/.nuget/packages directory was not found.");
+            else if (IsReparsePoint(hostNuGetCacheDir))
+            {
+                onWarning?.Invoke("--sandbox-nuget-cache skipped because host NuGet packages path is a symlink/reparse point.");
+                hostNuGetCacheDir = null;
+            }
+        }
+
+        NuGetAuthProxy? nugetProxy = null;
+        string? nugetTempDir = null;
+        string? generatedNuGetConfigHostPath = null;
+        if (options.SandboxNuGetAuth)
+        {
+            var hostUserNuGetConfig = NuGetConfigMerger.GetDefaultHostUserConfigPath();
+            var merged = NuGetConfigMerger.LoadAndMerge(
+                options.WorkDirectory,
+                workspaceFolder,
+                hostUserNuGetConfig,
+                Environment.GetEnvironmentVariable("VSS_NUGET_EXTERNAL_FEED_ENDPOINTS"));
+
+            foreach (var warning in merged.Warnings)
+                onWarning?.Invoke(warning);
+
+            var privateSources = merged.Sources
+                .Where(s => NuGetConfigMerger.RequiresAuthProxy(s.Kind))
+                .ToList();
+
+            if (privateSources.Count == 0)
+            {
+                onStatus?.Invoke("NuGet auth proxy: no private Azure DevOps, GitHub Packages, or host-credentialed feeds found in NuGet.Config.");
+            }
+            else
+            {
+                var bindAll = runtime.IsLinuxHost;
+                nugetProxy = NuGetAuthProxy.Start(
+                    privateSources,
+                    new NuGetCredentialResolver(processRunner),
+                    bindAllInterfaces: bindAll);
+
+                var containerHostAddr = runtime.IsPodman ? "host.containers.internal" : "host.docker.internal";
+                var proxiedUrls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var feed in nugetProxy.Feeds)
+                    proxiedUrls[feed.Source.Key] = nugetProxy.GetContainerFeedUrl(feed, containerHostAddr);
+
+                var configXml = NuGetConfigMerger.GenerateContainerNuGetConfig(
+                    merged,
+                    proxiedUrls,
+                    NuGetAuthProxy.ProxyUsername,
+                    nugetProxy.ProxySecret,
+                    hostNuGetCacheDir is not null ? ContainerNuGetCachePath : null);
+
+                nugetTempDir = Path.Combine(Path.GetTempPath(), $"sharpcoder-nuget-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(nugetTempDir);
+                generatedNuGetConfigHostPath = Path.Combine(nugetTempDir, "NuGet.Config");
+                File.WriteAllText(generatedNuGetConfigHostPath, configXml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+                var feedNames = string.Join(", ", nugetProxy.Feeds.Select(f => f.Source.Key));
+                onStatus?.Invoke($"Started host read-only NuGet auth proxy on port {nugetProxy.Port} for {nugetProxy.Feeds.Count} feed(s): {feedNames}");
+            }
+        }
+
         // 4. Start one long-lived session container with hardened defaults.
         onStatus?.Invoke($"Starting {runtime.RuntimeName} sandbox container ({imageDisplay})...");
         var runArgs = BuildRunArguments(
@@ -197,16 +279,29 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             imageToRun!,
             memoryLimit,
             options.ReadOnly,
-            devContainerSpec);
+            devContainerSpec,
+            nugetConfigHostPath: generatedNuGetConfigHostPath,
+            nugetCacheHostDir: hostNuGetCacheDir,
+            enableHostGateway: nugetProxy is not null);
 
-        var runResult = await processRunner.RunAsync(
-            runtime.Executable,
-            runArgs,
-            ProbeTimeoutMs * 3,
-            ct).ConfigureAwait(false);
+        ContainerProcessResult runResult;
+        try
+        {
+            runResult = await processRunner.RunAsync(
+                runtime.Executable,
+                runArgs,
+                ProbeTimeoutMs * 3,
+                ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
+            throw;
+        }
 
         if (runResult.TimedOut || runResult.ExitCode != 0)
         {
+            await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
             var detail = FirstNonEmpty(runResult.StandardError, runResult.StandardOutput, "container start failed");
             throw new InvalidOperationException(
                 $"Failed to start {runtime.RuntimeName} sandbox container: {TruncateError(detail)}");
@@ -215,6 +310,7 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         var containerId = ExtractContainerId(runResult.StandardOutput);
         if (string.IsNullOrEmpty(containerId))
         {
+            await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
             throw new InvalidOperationException(
                 $"Failed to start {runtime.RuntimeName} sandbox container: runtime did not return a container ID.");
         }
@@ -281,6 +377,7 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         catch
         {
             await TryRemoveContainerAsync(processRunner, runtime.Executable, containerId).ConfigureAwait(false);
+            await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
             throw;
         }
 
@@ -293,7 +390,10 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             imageDisplay,
             devContainerSpec?.Name,
             options.ReadOnly,
-            memoryLimit);
+            memoryLimit,
+            nugetProxy,
+            nugetTempDir,
+            hostNuGetCacheDir is not null);
     }
 
     /// <inheritdoc />
@@ -395,6 +495,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         _runner.TryRunSync(_runtime.Executable, ["rm", "-f", _containerId], CleanupTimeoutMs);
+        _nugetProxy?.DisposeSyncBestEffort();
+        TryDeleteDirectory(_nugetTempDir);
     }
 
     /// <inheritdoc />
@@ -403,6 +505,30 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         await TryRemoveContainerAsync(_runner, _runtime.Executable, _containerId).ConfigureAwait(false);
+        await CleanupNuGetResourcesAsync(_nugetProxy, _nugetTempDir).ConfigureAwait(false);
+    }
+
+    private static async Task CleanupNuGetResourcesAsync(NuGetAuthProxy? proxy, string? tempDir)
+    {
+        if (proxy is not null)
+        {
+            try { await proxy.DisposeAsync().ConfigureAwait(false); } catch (Exception) { }
+        }
+        TryDeleteDirectory(tempDir);
+    }
+
+    private static void TryDeleteDirectory(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir))
+            return;
+        try
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     // ------------------------------------------------------------------
@@ -507,7 +633,10 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         string image,
         string memoryLimit,
         bool readOnly,
-        DevContainerSpec? devContainer)
+        DevContainerSpec? devContainer,
+        string? nugetConfigHostPath = null,
+        string? nugetCacheHostDir = null,
+        bool enableHostGateway = false)
     {
         var fullWorkDir = Path.GetFullPath(hostWorkDirectory);
         var workspaceHash = ComputeShortHash(fullWorkDir);
@@ -537,6 +666,28 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
                 args.Add("-e");
                 args.Add($"{kv.Key}={kv.Value}");
             }
+        }
+
+        // Host-only opt-in: read-only NuGet auth proxy config and/or read-only host NuGet cache.
+        if (enableHostGateway && runtime.IsLinuxHost && !runtime.IsPodman)
+        {
+            args.Add("--add-host=host.docker.internal:host-gateway");
+        }
+
+        if (!string.IsNullOrWhiteSpace(nugetConfigHostPath))
+        {
+            args.Add("--mount");
+            args.Add($"type=bind,source={Path.GetFullPath(nugetConfigHostPath)},target={ContainerNuGetConfigPath},readonly");
+            args.Add("-e");
+            args.Add($"RestoreConfigFile={ContainerNuGetConfigPath}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(nugetCacheHostDir))
+        {
+            args.Add("--mount");
+            args.Add($"type=bind,source={Path.GetFullPath(nugetCacheHostDir)},target={ContainerNuGetCachePath},readonly");
+            args.Add("-e");
+            args.Add($"RestoreAdditionalProjectFallbackFolders={ContainerNuGetCachePath}");
         }
 
         var mountSpec = $"type=bind,source={fullWorkDir},target={workspaceFolder}";

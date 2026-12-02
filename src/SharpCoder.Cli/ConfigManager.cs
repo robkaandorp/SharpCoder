@@ -85,6 +85,8 @@ internal sealed class ConfigManager
             ? Markup.Escape(sandboxMem)
             : $"[dim]{ContainerSandbox.DefaultMemoryLimit} (default)[/]", "sandbox-memory");
         AddSetting(table, "no-devcontainer", _options.NoDevContainer ? "on" : "[dim]off[/]", "no-devcontainer");
+        AddSetting(table, "sandbox-nuget-auth", _options.SandboxNuGetAuth ? "on" : "[dim]off[/]", "sandbox-nuget-auth");
+        AddSetting(table, "sandbox-nuget-cache", _options.SandboxNuGetCache ? "on" : "[dim]off[/]", "sandbox-nuget-cache");
         AddSetting(table, "read-only", _options.ReadOnly ? "on" : "[dim]off[/]", "read-only");
         AddSetting(table, "shell", _options.Shell.ToString().ToLowerInvariant(), "shell");
         AddSetting(table, "bash-timeout", _options.BashTimeoutMs is { } timeout
@@ -180,6 +182,10 @@ internal sealed class ConfigManager
             file.SandboxMemory = _options.SandboxMemory;
         if (_options.NoDevContainer)
             file.NoDevContainer = true;
+        if (_options.SandboxNuGetAuth)
+            file.SandboxNuGetAuth = true;
+        if (_options.SandboxNuGetCache)
+            file.SandboxNuGetCache = true;
         if (_options.ReadOnly)
             file.ReadOnly = true;
         if (_options.Shell != SharpCoder.ShellPreference.Auto)
@@ -444,6 +450,8 @@ internal sealed class ConfigManager
             "--verbose" or "--no-verbose" or "--compact" => "verbose",
             "--bash" or "--no-bash" => "bash",
             "--no-devcontainer" or "--devcontainer" => "no-devcontainer",
+            "--sandbox-nuget-auth" or "--no-sandbox-nuget-auth" => "sandbox-nuget-auth",
+            "--sandbox-nuget-cache" or "--no-sandbox-nuget-cache" => "sandbox-nuget-cache",
             "--read-only" or "--no-writes" or "--writes" => "read-only",
             "--no-env-context" or "--env-context" => "no-env-context",
             "--no-web-tools" or "--web-tools" => "no-web-tools",

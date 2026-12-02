@@ -242,7 +242,7 @@ public sealed class ConsoleUi
                 : $"[{Warn}]enabled[/] [dim](the agent can run arbitrary shell commands)[/]"
             : "[dim]disabled[/]");
         table.AddRow("Sandbox", sandbox is not null
-            ? $"[green]{Markup.Escape(sandbox.RuntimeName)}[/] [dim]({Markup.Escape(sandbox.Image)} → {Markup.Escape(sandbox.WorkspaceFolder)}{(sandbox.ReadOnlyWorkspace ? ", ro" : string.Empty)}, mem {Markup.Escape(sandbox.MemoryLimit)})[/]"
+            ? FormatSandboxConfigurationRow(sandbox)
             : "[dim]off (host execution)[/]");
         var effectiveTimeout = bashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs;
         table.AddRow("Bash timeout",
@@ -323,6 +323,20 @@ public sealed class ConsoleUi
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[{Good}]✓[/] {verb} session [dim]{name}[/] — " +
             $"id [dim]{Markup.Escape(session.SessionId)}[/], folder [dim]{folder}[/]");
+    }
+
+    private static string FormatSandboxConfigurationRow(ContainerSandboxInfo sandbox)
+    {
+        var details = new List<string>
+        {
+            $"{sandbox.Image} → {sandbox.WorkspaceFolder}{(sandbox.ReadOnlyWorkspace ? ", ro" : string.Empty)}",
+            $"mem {sandbox.MemoryLimit}",
+        };
+        if (sandbox.NuGetAuthProxyFeedCount > 0)
+            details.Add($"nuget-auth proxy ({sandbox.NuGetAuthProxyFeedCount} feed{(sandbox.NuGetAuthProxyFeedCount == 1 ? string.Empty : "s")}, ro)");
+        if (sandbox.NuGetCacheMounted)
+            details.Add("nuget-cache:ro");
+        return $"[green]{Markup.Escape(sandbox.RuntimeName)}[/] [dim]({Markup.Escape(string.Join(", ", details))})[/]";
     }
 
     /// <summary>Reports a new fork, its source, new identity and folder through widgets.</summary>

@@ -79,6 +79,19 @@ public sealed class CliOptions
     public bool NoDevContainer { get; init; }
 
     /// <summary>
+    /// When true in sandbox mode, starts a host-side read-only NuGet authentication proxy for private
+    /// Azure DevOps Artifacts, GitHub Packages, and host-credentialed feeds without exposing host
+    /// credentials inside the container.
+    /// </summary>
+    public bool SandboxNuGetAuth { get; init; }
+
+    /// <summary>
+    /// When true in sandbox mode, mounts the host's NuGet global package cache (<c>~/.nuget/packages</c>
+    /// or <c>NUGET_PACKAGES</c>) read-only into the container as a fallback folder.
+    /// </summary>
+    public bool SandboxNuGetCache { get; init; }
+
+    /// <summary>
     /// When <see langword="true"/>, the agent can only read and search files: <c>write_file</c> and
     /// <c>edit_file</c> are not registered. Set by <c>--read-only</c> / <c>--no-writes</c>.
     /// Defaults to <see langword="false"/> (file writes are enabled without confirmation).
@@ -268,6 +281,15 @@ public sealed class CliOptions
                 --sandbox-memory <sz> Container memory ceiling (default: 4g; e.g. 2g, 8g, 512m).
                 --no-devcontainer     Ignore workspace .devcontainer/devcontainer.json in sandbox mode.
                 --devcontainer        Override a config file's no-devcontainer: true.
+                --sandbox-nuget-auth  Start a host-side read-only NuGet auth proxy for private Azure DevOps
+                                      (Visual Studio / CredentialProvider.Microsoft / az) and GitHub Packages
+                                      (GH_TOKEN / GITHUB_TOKEN / gh) feeds without putting tokens in the container.
+                --no-sandbox-nuget-auth
+                                      Override a config file's sandbox-nuget-auth: true.
+                --sandbox-nuget-cache Mount host ~/.nuget/packages read-only into the container as a fallback
+                                      package folder for faster restores without modifying the host cache.
+                --no-sandbox-nuget-cache
+                                      Override a config file's sandbox-nuget-cache: true.
                 --read-only, --no-writes
                                       Disable write_file/edit_file; the agent can only read and
                                       search files. Off by default — file writes are enabled
@@ -495,6 +517,8 @@ public sealed class CliOptions
         var sandboxImageFromCli = false;
         string? sandboxMemory = null;
         var noDevContainer = false;
+        var sandboxNuGetAuth = false;
+        var sandboxNuGetCache = false;
         var readOnly = false;
         var shell = SharpCoder.ShellPreference.Auto;
         ReasoningEffortLevel? reasoning = null;
@@ -606,6 +630,18 @@ public sealed class CliOptions
                     break;
                 case "--devcontainer":
                     noDevContainer = false;
+                    break;
+                case "--sandbox-nuget-auth":
+                    sandboxNuGetAuth = true;
+                    break;
+                case "--no-sandbox-nuget-auth":
+                    sandboxNuGetAuth = false;
+                    break;
+                case "--sandbox-nuget-cache":
+                    sandboxNuGetCache = true;
+                    break;
+                case "--no-sandbox-nuget-cache":
+                    sandboxNuGetCache = false;
                     break;
                 case "--read-only":
                 case "--no-writes":
@@ -819,6 +855,8 @@ public sealed class CliOptions
             SandboxImageFromCli = sandboxImageFromCli,
             SandboxMemory = sandboxMemory,
             NoDevContainer = noDevContainer,
+            SandboxNuGetAuth = sandboxNuGetAuth,
+            SandboxNuGetCache = sandboxNuGetCache,
             ReadOnly = readOnly,
             Shell = shell,
             ReasoningEffort = reasoning,
