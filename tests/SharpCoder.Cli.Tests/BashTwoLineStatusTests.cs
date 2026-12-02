@@ -144,7 +144,9 @@ public class BashTwoLineStatusTests
         renderer.Finished(BashFinished());
 
         var final = console.Output[initial.Length..];
-        Assert.Contains(new string(' ', 40), final); // both transient rows were erased
+        Assert.Equal(2, CountOccurrences(final, "\x1b[2K")); // both transient rows erased without padding
+        Assert.Contains("\x1b[1B", final);
+        Assert.Contains("\x1b[1A", final);
         Assert.Equal(1, CountOccurrences(final, "✓"));
         Assert.Equal(1, CountOccurrences(final, "exit 0"));
         Assert.Equal(1, CountOccurrences(final, "1.4s"));
@@ -170,7 +172,11 @@ public class BashTwoLineStatusTests
             status.Tick();
         }
 
-        Assert.Contains(new string(' ', 40), pausedOutput[beforePause..]);
+        var pauseClear = pausedOutput[beforePause..];
+        Assert.Equal(2, CountOccurrences(pauseClear, "\x1b[2K"));
+        Assert.Contains("\x1b[1B", pauseClear);
+        Assert.Contains("\x1b[1A", pauseClear);
+        Assert.DoesNotContain(new string(' ', 20), pauseClear);
         Assert.Equal(pausedOutput, console.Output);
 
         status.EndPromptPause();
@@ -246,7 +252,8 @@ public class BashTwoLineStatusTests
         var cleared = console.Output[initial..];
 
         Assert.DoesNotContain('\n', cleared);
-        Assert.Contains(new string(' ', 40), cleared);
+        Assert.Equal(2, CountOccurrences(cleared, "\x1b[2K"));
+        Assert.DoesNotContain(new string(' ', 20), cleared);
         Assert.Contains("\x1b[1B", cleared);
         Assert.Contains("\x1b[1A", cleared);
     }

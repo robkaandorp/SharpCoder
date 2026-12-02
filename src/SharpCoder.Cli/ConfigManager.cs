@@ -5,7 +5,7 @@ namespace SharpCoder.Cli;
 
 /// <summary>
 /// Owns the REPL's view of effective CLI settings: loaded config values, explicit command-line
-/// overrides, defaults, and live <c>/markdown</c> / <c>/verbose</c> changes. It renders <c>/config</c>
+/// overrides, defaults, and live <c>/markdown</c> / <c>/verbose</c> / <c>/statusbar</c> changes. It renders <c>/config</c>
 /// and writes only non-default, non-secret values for <c>/config save</c>.
 /// </summary>
 internal sealed class ConfigManager
@@ -47,6 +47,14 @@ internal sealed class ConfigManager
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
     public void MarkLive(string key) => _liveKeys.Add(key);
+
+    /// <summary>
+    /// Uses the parsed option unless <c>/statusbar</c> changed the live UI setting. This keeps
+    /// recording hosts that never enable terminal styling from accidentally persisting a false.
+    /// </summary>
+    private bool EffectiveStatusBarEnabled => _liveKeys.Contains("status-bar")
+        ? _ui.StatusBarEnabled
+        : _options.ShowStatusBar;
 
     /// <summary>Renders the effective, non-secret configuration with source labels.</summary>
     public void Show()
@@ -96,6 +104,7 @@ internal sealed class ConfigManager
         AddSetting(table, "no-web-tools", _options.NoWebTools ? "on" : "[dim]off[/]", "no-web-tools");
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
+        AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
         AddRetentionSetting(table, "session-retention-days", _options.SessionRetentionDays,
             SharpCoderHome.SessionRetentionDaysVariable);
         AddRetentionSetting(table, "session-max-checkpoints", _options.SessionMaxCheckpoints,
@@ -200,6 +209,14 @@ internal sealed class ConfigManager
             file.ConfirmTools = _options.ConfirmTools.ToString().ToLowerInvariant();
         if (!_options.HideCursor)
             file.ShowCursor = true;
+        var effectiveStatusBar = EffectiveStatusBarEnabled;
+        if (effectiveStatusBar != true ||
+            _liveKeys.Contains("status-bar") ||
+            _cliKeys.Contains("status-bar") ||
+            _configKeys.Contains("status-bar"))
+        {
+            file.StatusBar = effectiveStatusBar;
+        }
         if (_options.EnvFilePath is { } envPath)
         {
             var relative = Path.GetRelativePath(targetDirectory, envPath);
@@ -457,6 +474,7 @@ internal sealed class ConfigManager
             "--no-web-tools" or "--web-tools" => "no-web-tools",
             "-y" or "--yes" => "confirm-tools",
             "--show-cursor" or "--hide-cursor" => "show-cursor",
+            "--status-bar" or "--no-status-bar" => "status-bar",
             "--no-session-history" or "--session-history" => "no-session-history",
             _ => string.Empty,
         };

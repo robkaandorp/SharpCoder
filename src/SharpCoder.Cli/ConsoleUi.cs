@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -36,6 +37,9 @@ public sealed class ConsoleUi
     private const string ReplInputPromptForeground = "\x1b[92m";
     private const string ReplInputTextForeground = "\x1b[97m";
     private const string AnsiReset = "\x1b[0m";
+    private const string EraseEntireLine = "\u001b[2K";
+    private const string MoveUpOneRow = "\u001b[1A";
+    private const string MoveDownOneRow = "\u001b[1B";
     // Erase from the cursor to the end of the row. After Enter the cursor is at column zero,
     // so this clears the terminal's newly created line with the default background.
     private const string EraseToEndOfLine = "\x1b[0K";
@@ -115,6 +119,28 @@ public sealed class ConsoleUi
     /// <summary>Overrides terminal detection for deterministic transient cursor painting.</summary>
     internal bool? StatusInteractiveOverride { get; init; }
 
+    /// <summary>
+    /// User preference for the inline status bar. Production sets this from the parsed CLI/config
+    /// option; capability checks still disable the bar in raw, redirected or plain terminals.
+    /// </summary>
+    internal bool StatusBarEnabled
+    {
+        get => _statusBarEnabled;
+        set => _statusBarEnabled = value;
+    }
+
+    /// <summary>
+    /// Supplies a fresh, CLI-owned snapshot on each repaint so session switches and token changes
+    /// are reflected without exposing rendering hooks in the core library.
+    /// </summary>
+    internal Func<StatusBarSnapshot?>? StatusBarSnapshotProvider { get; set; }
+
+    /// <summary>
+    /// Optional callback invoked on compaction completion so a cached status-bar baseline can
+    /// reflect <see cref="CompactionResult.TokensAfter"/> without enumerating live history.
+    /// </summary>
+    internal Action<long>? OnCompactedSnapshotUpdate { get; set; }
+
     /// <summary>Receives raw-mode diagnostics; production uses stderr.</summary>
     internal TextWriter? StatusErrorWriter { get; init; }
 
@@ -142,7 +168,9 @@ public sealed class ConsoleUi
         _cursorVisibility ??= new TerminalCursorVisibilityScope(RenderConsole, CursorVisibilityOverride);
 
     private TerminalCursorVisibilityScope? _cursorVisibility;
+    private volatile bool _statusBarEnabled;
     private bool _replInputStyled;
+    private bool _replPromptHasStatusBar;
     private int _compactionStartCount;
 
     /// <summary>True when the most recent <see cref="RenderStandaloneCompactionAsync"/> invoked <see cref="Compacting"/>.</summary>
@@ -165,6 +193,7 @@ public sealed class ConsoleUi
         RecordedStatusAllowed = () => EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw,
         WriteStartNotice = WriteCompactionStartNotice,
         WriteToolNotice = WriteToolStartNotice,
+        StatusBarLine = BuildStatusBarAnsi,
     };
 
     private void WriteToolStartNotice(string label)
@@ -225,7 +254,8 @@ public sealed class ConsoleUi
         bool configFileLoaded = false,
         ManagedSessionInfo? managedSession = null,
         bool bashHomeGuard = true,
-        ContainerSandboxInfo? sandbox = null)
+        ContainerSandboxInfo? sandbox = null,
+        bool statusBar = true)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -292,6 +322,9 @@ public sealed class ConsoleUi
         table.AddRow("Cursor", EnableCursorVisibility
             ? "[dim]hidden while rendering, shown for input[/]"
             : "[dim]always visible (--show-cursor)[/]");
+        table.AddRow("Status bar", statusBar
+            ? "[green]on[/] [dim](interactive ANSI terminals)[/]"
+            : "[dim]off[/]");
         if (managedSession is not null)
         {
             table.AddRow("Session home",
@@ -376,6 +409,7 @@ public sealed class ConsoleUi
     /// </summary>
     public void Compacted(CompactionResult result)
     {
+        OnCompactedSnapshotUpdate?.Invoke(result.TokensAfter);
         lock (_turnOutputGate)
             Status.EndCompaction();
         WriteCompactionSummary(
@@ -449,11 +483,11 @@ public sealed class ConsoleUi
         IAsyncEnumerable<StreamingUpdate> updates, CancellationToken ct)
     {
         var status = Status;
-        status.ResetForTurn(CurrentStatusTime());
+        status.ResetForTurn(CurrentStatusTime(), showStatusBarImmediately: true);
         var writer = new StreamingMarkdownWriter(
             RenderConsole,
             MarkdownMode,
-            () => PauseStatus(status, restartIdle: true));
+            () => PauseStatus(status, restartIdle: false));
         var toolRenderer = new StructuredToolCallRenderer(
             RenderConsole,
             ToolDisplay,
@@ -483,12 +517,19 @@ public sealed class ConsoleUi
         finally
         {
             // Stop ticks before the final clear/flush, so no background frame can be painted
-            // after the turn has completed.
-            await heartbeat.DisposeAsync().ConfigureAwait(false);
-            PauseStatus(status);
-            writer.Flush();
-            if (dispatcher.ReceivedText && rawMode)
-                SpectreWidgets.WriteBlankLine(RenderConsole);
+            // after the turn has completed. Keep terminal cleanup in an inner finally so a
+            // heartbeat fault can never leave a transient region or buffered markdown behind.
+            try
+            {
+                await heartbeat.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                PauseStatus(status);
+                writer.Flush();
+                if (dispatcher.ReceivedText && rawMode)
+                    SpectreWidgets.WriteBlankLine(RenderConsole);
+            }
         }
 
         return dispatcher.Result;
@@ -531,14 +572,20 @@ public sealed class ConsoleUi
         }
         finally
         {
-            await heartbeat.DisposeAsync().ConfigureAwait(false);
-            lock (_turnOutputGate)
+            try
             {
-                LastStandaloneCompactionAttempted = _compactionStartCount != startCountBefore;
-                status.EndCompaction();
-                status.Clear();
+                await heartbeat.DisposeAsync().ConfigureAwait(false);
             }
-            EndCursorHiddenTurn(hideCursor);
+            finally
+            {
+                lock (_turnOutputGate)
+                {
+                    LastStandaloneCompactionAttempted = _compactionStartCount != startCountBefore;
+                    status.EndCompaction();
+                    status.Clear();
+                }
+                EndCursorHiddenTurn(hideCursor);
+            }
         }
 
         ValueTask OnHeartbeatTick(CancellationToken _)
@@ -617,6 +664,7 @@ public sealed class ConsoleUi
         table.AddRow("/session prune", "Apply configured session retention after confirmation");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
+        table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
         table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");
@@ -870,20 +918,34 @@ public sealed class ConsoleUi
 
     /// <summary>
     /// Writes the REPL prompt on a dark-navy input row. The background and bright-white text
-    /// colour stay active while <c>Console.ReadLine</c> echoes the user's input. After Enter,
-    /// <see cref="EndReplInput"/> resets those colours, clears the newly created row with the
-    /// default background, and writes one blank line before following output. Raw/redirected,
-    /// non-interactive, non-ANSI, and no-color consoles get a plain prompt.
+    /// colour stay active while <c>Console.ReadLine</c> echoes the user's input. An eligible
+    /// status bar is painted on the row above the prompt so typed or pasted input wraps downward
+    /// without overwriting the bar; <see cref="EndReplInput"/> blanks that bar row on Enter/EOF,
+    /// with one blank line before following output after a submitted line. Raw/redirected,
+    /// non-interactive, non-ANSI, no-color, narrow, and opted-out consoles get the plain or
+    /// legacy styled prompt without a bar.
     /// </summary>
     internal void WriteReplPrompt()
     {
         lock (_turnOutputGate)
         {
+            ClearIdleStatusBarForNextPromptCore();
             ResetReplInputStyleCore(clearSubmittedLine: false);
             if (!CanStyleReplInput)
             {
                 SpectreWidgets.WriteText(RenderConsole, "❯ ");
                 return;
+            }
+
+            var bar = CanShowStatusBar ? BuildStatusBarAnsi("idle", null) : null;
+            if (bar is not null)
+            {
+                // Paint the idle bar on the row above the input row so wrapped user input always
+                // flows downward and never collides with the status bar. Uses only relative cursor
+                // movement and leaves no scroll-region state.
+                TerminalStatusWriter.WriteRaw(RenderConsole,
+                    "\r" + EraseEntireLine + bar + "\n\r");
+                _replPromptHasStatusBar = true;
             }
 
             var background = ReplInputBackground(RenderConsole.Profile.Capabilities.ColorSystem);
@@ -903,20 +965,111 @@ public sealed class ConsoleUi
 
     /// <summary>
     /// Clears the live input style. A submitted line also erases the terminal's newly created row
-    /// to the default background and can add one blank separator line; shutdown restoration does
-    /// not erase a partially typed line.
+    /// to the default background, blanks the idle status-bar row above the submitted prompt when
+    /// it is still inside the viewport, and can add one blank separator line. Abnormal shutdown
+    /// restoration resets styling without moving up or erasing partially typed input.
     /// </summary>
-    private void ResetReplInputStyleCore(bool clearSubmittedLine, bool addBlankLine = false)
+    private void ResetReplInputStyleCore(
+        bool clearSubmittedLine,
+        bool addBlankLine = false,
+        bool lineSubmitted = true,
+        string? submittedLine = null,
+        bool endedWithNewline = true)
     {
-        if (!_replInputStyled)
+        if (!_replInputStyled && !_replPromptHasStatusBar)
             return;
+
         var payload = clearSubmittedLine
             ? AnsiReset + EraseToEndOfLine
             : AnsiReset;
+
+        if (_replPromptHasStatusBar && clearSubmittedLine)
+        {
+            var viewportHeight = RenderConsole.Profile.Height;
+            if (lineSubmitted && endedWithNewline)
+            {
+                // Enter moved the cursor to the row immediately below the (possibly wrapped) input.
+                // Blank the bar row above the input when it has not scrolled out of the viewport.
+                var rowsAbove = MeasureReplInputRows(submittedLine, RenderConsole.Profile.Width) + 1;
+                if (viewportHeight <= 0 || rowsAbove < viewportHeight)
+                    payload += $"\u001b[{rowsAbove}A\r{EraseEntireLine}\u001b[{rowsAbove}B";
+            }
+            else if (!lineSubmitted && submittedLine is null && (viewportHeight <= 0 || viewportHeight > 1))
+            {
+                // EOF at an empty prompt keeps the cursor on the input row right below the bar.
+                payload += MoveUpOneRow + "\r" + EraseEntireLine + MoveDownOneRow + "\r";
+            }
+            // Pending input flushed by EOF/Ctrl+D without a trailing newline (lineSubmitted &&
+            // !endedWithNewline) leaves the cursor on the prompt row and may also echo ^D, so
+            // avoid upward erasure that could destroy the output row above the status bar.
+        }
+
         if (addBlankLine)
             payload += ReplInputBlankLine;
+
         TerminalStatusWriter.WriteRaw(RenderConsole, payload);
         _replInputStyled = false;
+        _replPromptHasStatusBar = false;
+    }
+
+    /// <summary>Removes a stale idle bar above the current prompt row.</summary>
+    private void ClearIdleStatusBarForNextPromptCore()
+    {
+        if (!_replPromptHasStatusBar)
+            return;
+
+        TerminalStatusWriter.WriteRaw(RenderConsole,
+            AnsiReset + MoveUpOneRow + "\r" + EraseEntireLine + MoveDownOneRow + "\r");
+        _replPromptHasStatusBar = false;
+    }
+
+    /// <summary>
+    /// Computes how many terminal rows <c>"❯ " + submittedLine</c> occupied on a console of
+    /// <paramref name="consoleWidth"/> columns, accounting for Spectre cell widths, 8-column tabs,
+    /// wide characters wrapping at the right edge, and VT100 pending-wrap on exact full rows.
+    /// </summary>
+    internal static int MeasureReplInputRows(string? submittedLine, int consoleWidth)
+    {
+        var width = Math.Max(1, consoleWidth);
+        var rows = 1;
+        var col = 0;
+
+        AdvanceWrappedText("❯ ", width, ref rows, ref col);
+        if (!string.IsNullOrEmpty(submittedLine))
+            AdvanceWrappedText(submittedLine, width, ref rows, ref col);
+
+        return rows;
+    }
+
+    private static void AdvanceWrappedText(string text, int width, ref int rows, ref int col)
+    {
+        var elements = StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext())
+        {
+            var element = elements.GetTextElement();
+            if (element == "\t")
+            {
+                if (col >= width)
+                {
+                    rows++;
+                    col = 0;
+                }
+                col = Math.Min(width - 1, ((col / 8) + 1) * 8);
+                continue;
+            }
+
+            var cellWidth = ToolDisplayFormatters.CellWidth(element);
+            if (cellWidth <= 0)
+                continue;
+
+            if (col >= width || (col > 0 && col + cellWidth > width))
+            {
+                rows++;
+                col = 0;
+            }
+
+            col += cellWidth;
+        }
     }
 
     /// <summary>Shows the terminal cursor before the REPL reads a line of user input.</summary>
@@ -930,21 +1083,51 @@ public sealed class ConsoleUi
 
     /// <summary>
     /// Ends one REPL input focus: resets the input background, clears the row created by Enter's
-    /// echo back to the default background, optionally writes one blank separator line, and hides
-    /// the cursor through any following slash-command or agent output.
-    /// <see cref="EndCursorHiddenTurn"/> restores the cursor once that output is complete.
+    /// echo back to the default background, blanks any idle status bar above the prompt,
+    /// optionally writes one blank separator line, and hides the cursor through any following
+    /// slash-command or agent output. <see cref="EndCursorHiddenTurn"/> restores the cursor once
+    /// that output is complete.
     /// </summary>
     /// <param name="lineSubmitted">
-    /// True when <c>Console.ReadLine</c> returned a line (Enter was pressed). EOF and exceptions
-    /// still restore the terminal style but do not add a blank line.
+    /// True when the REPL reader returned a line. EOF at an empty prompt (<c>false</c>) restores
+    /// styling and blanks the idle bar without adding a blank line.
     /// </param>
-    internal void EndReplInput(bool lineSubmitted = true)
+    /// <param name="submittedLine">
+    /// The exact line returned by the REPL reader, used to compute wrapped row count so an
+    /// above-prompt idle status bar is blanked on the right row without touching user input.
+    /// </param>
+    /// <param name="endedWithNewline">
+    /// True when the line ended with Enter (<c>\n</c>/<c>\r</c>) and the terminal echoed a new row.
+    /// False when pending input was flushed by EOF/Ctrl+D without a newline, in which case cleanup
+    /// stays non-destructive and never moves upward over prior output.
+    /// </param>
+    internal void EndReplInput(
+        bool lineSubmitted = true,
+        string? submittedLine = null,
+        bool endedWithNewline = true)
     {
         lock (_turnOutputGate)
         {
             ResetReplInputStyleCore(
                 clearSubmittedLine: true,
-                addBlankLine: lineSubmitted);
+                addBlankLine: lineSubmitted,
+                lineSubmitted: lineSubmitted,
+                submittedLine: submittedLine,
+                endedWithNewline: endedWithNewline);
+            if (CanControlCursor)
+                CursorVisibility.HideAfterInput(force: true);
+        }
+    }
+
+    /// <summary>
+    /// Non-destructive REPL input cleanup used when reading input fails with an exception and the
+    /// cursor position relative to the idle status bar is unknown.
+    /// </summary>
+    internal void EndReplInputNonDestructively()
+    {
+        lock (_turnOutputGate)
+        {
+            ResetReplInputStyleCore(clearSubmittedLine: false, lineSubmitted: false);
             if (CanControlCursor)
                 CursorVisibility.HideAfterInput(force: true);
         }
@@ -979,6 +1162,42 @@ public sealed class ConsoleUi
         RenderConsole.Profile.Capabilities.Ansi &&
         RenderConsole.Profile.Capabilities.ColorSystem != ColorSystem.NoColors;
 
+    /// <summary>
+    /// True when the inline status bar is enabled and the console supports rendering it (excluding
+    /// transient width checks so a narrow interactive terminal can widen mid-turn and still have
+    /// a valid baseline). Disabled, raw/redirected, non-interactive, non-ANSI and no-color runs
+    /// return <c>false</c> and skip snapshot history scans completely.
+    /// </summary>
+    internal bool IsStatusBarActive =>
+        StatusBarEnabled &&
+        StatusBarSnapshotProvider is not null &&
+        EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw &&
+        (StatusInteractiveOverride ?? RenderConsole.Profile.Capabilities.Interactive) &&
+        RenderConsole.Profile.Capabilities.Ansi &&
+        RenderConsole.Profile.Capabilities.ColorSystem != ColorSystem.NoColors;
+
+    /// <summary>
+    /// True when the inline status bar can emit raw ANSI through the injected console. Interactive
+    /// detection honors the deterministic test override used by the shared transient status channel.
+    /// </summary>
+    private bool CanShowStatusBar =>
+        IsStatusBarActive &&
+        RenderConsole.Profile.Width >= InlineStatusBarFormatter.MinimumWidth;
+
+    /// <summary>Formats one live status-bar row from a fresh CLI-owned snapshot.</summary>
+    private string? BuildStatusBarAnsi(string activity, TimeSpan? elapsed)
+    {
+        if (!CanShowStatusBar)
+            return null;
+        var snapshot = StatusBarSnapshotProvider?.Invoke();
+        return snapshot is null
+            ? null
+            : InlineStatusBarFormatter.Format(
+                snapshot.WithActivity(activity, elapsed),
+                RenderConsole.Profile.Width,
+                RenderConsole.Profile.Capabilities.ColorSystem);
+    }
+
     private bool CanControlCursor =>
         EnableCursorVisibility &&
         CursorVisibility.Enabled &&
@@ -993,7 +1212,7 @@ public sealed class ConsoleUi
     {
         lock (_turnOutputGate)
         {
-            ResetReplInputStyleCore(clearSubmittedLine: false);
+            ResetReplInputStyleCore(clearSubmittedLine: false, lineSubmitted: false);
             if (EnableCursorVisibility && CursorVisibility.Enabled)
                 CursorVisibility.Restore();
         }

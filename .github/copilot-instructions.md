@@ -162,9 +162,11 @@ description in sync; never expose a model-controlled bypass.
   `--session-retention` / `--session-max-checkpoints` flags override both.
   Config values become CLI defaults; for retention they are read directly by
   `CliOptions.Parse` rather than converted to generated CLI args, so env vars
-  can still win. A command-line `--env` must continue to win. Resolve
-  `SharpCoderHome` before default config loading; bare config filenames belong
-  under the effective home.
+  can still win. `status-bar` is a CLI-only YAML key: `--status-bar` /
+  `--no-status-bar` override the file, `/statusbar on|off` changes the live
+  REPL setting, and `/config save` can persist it. A command-line `--env` must
+  continue to win. Resolve `SharpCoderHome` before default config loading;
+  bare config filenames belong under the effective home.
 - **CLI managed sessions are folder-backed:** `SharpCoderHome`, `WorkspacePaths`,
   `SessionNaming`, `SessionModels`, `SessionLock`, `AtomicFile`,
   `SessionPermissions`, `ManagedSession` and `SessionManager` own the home layout,
@@ -265,8 +267,33 @@ description in sync; never expose a model-controlled bypass.
   High-level `AnsiConsole.Ask`/`Confirm`/`Prompt` helpers are intentionally not
   used: they redraw prompts, reprompt on invalid answers, and cannot preserve
   piped stdin/EOF or the custom REPL input row. Single-key confirmations use
-  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; the REPL line reader stays
-  `Console.ReadLine`.
+  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; the REPL line reader uses
+  `Program.ReadReplLine(Console.In)` so canonical line editing and piped
+  stdin/EOF are preserved while distinguishing Enter-terminated lines from
+  pending input flushed by Ctrl+D. The inline status bar is CLI-only:
+  `StatusBarSnapshot`, `StatusBarSnapshotCache`, and `InlineStatusBarFormatter`
+  own pure state/width formatting and dirty-tracked thread-safe baseline caching
+  (80 ms heartbeat repaints read the cached baseline plus
+  `LastKnownContextTokens` without enumerating `MessageHistory`, and disabled,
+  raw, or redirected runs skip history scans completely). `AgentFactory.ResolvedModel`
+  derives the active model from explicit `--model` or `IChatClient`'s
+  `ChatClientMetadata` without duplicating provider defaults. `ConsoleUi` paints
+  the idle row above the prompt (blanking it on Enter or empty-prompt EOF when
+  still in the viewport, while keeping pending-input Ctrl+D and abnormal exit
+  non-destructive) and supplies live activity (`idle`, `thinking`, `tool: …`,
+  `compacting`) through `TurnStatusIndicator` (replacing the separate
+  `⠋ thinking…` spinner with a solid 1-row `thinking` bar at 1 s cadence when
+  active, while preserving the 2 s delayed spinner when disabled), while
+  `Program` refreshes the cache only at dirty session-owning boundaries when
+  `ConsoleUi.IsStatusBarActive`.
+  Keep status-bar N-row transient regions synchronized under `_turnOutputGate`,
+  use padding-free ANSI erase on all ANSI consoles, fit every transient fallback
+  frame to the current cell width on each repaint, clear whenever row count or
+  bar state changes (even with the bar disabled) and before permanent
+  widgets/prompts, keep terminal cleanup resilient to heartbeat disposal faults,
+  and disable in raw/redirected/non-interactive/non-ANSI/no-color/narrow
+  terminals. Never use `DECSTBM` scroll regions or add status-bar hooks to the
+  core library.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.

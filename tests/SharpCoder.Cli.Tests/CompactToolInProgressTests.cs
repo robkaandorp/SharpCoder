@@ -112,7 +112,7 @@ public class CompactToolInProgressTests
         });
 
         var final = console.Output[initialLength..];
-        Assert.Contains(new string(' ', 40), final); // transient row erased
+        Assert.Contains("\x1b[2K", final); // transient row erased via ANSI
         Assert.Equal(1, CountOccurrences(final, "✓"));
         Assert.Equal(1, CountOccurrences(final, "Read"));
         Assert.DoesNotContain("running", final);

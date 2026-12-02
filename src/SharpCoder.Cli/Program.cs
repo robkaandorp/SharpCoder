@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Spectre.Console;
@@ -84,6 +86,7 @@ internal static class Program
             VerboseToolResults = options.VerboseToolResults,
             DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
             EnableCursorVisibility = options.HideCursor,
+            StatusBarEnabled = options.ShowStatusBar,
             // Only the outer composition owns real time: each turn gets a PeriodicTimer port.
             HeartbeatFactory = new PeriodicTimerHeartbeatFactory(TurnStatusIndicator.SpinnerFrameInterval),
         };
@@ -101,6 +104,12 @@ internal static class Program
             WarningSink = ui.Warning,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
+        // Publish immutable baselines on the session-owning thread so 80 ms heartbeat repaints
+        // never enumerate AgentSession.MessageHistory; live LastKnownContextTokens updates and
+        // compaction summaries are folded in without locking the session.
+        var statusBarCache = new StatusBarSnapshotCache();
+        ui.StatusBarSnapshotProvider = statusBarCache.Current;
+        ui.OnCompactedSnapshotUpdate = statusBarCache.UpdateAfterCompaction;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         await using var factory = new AgentFactory(options, ui)
         {
@@ -165,8 +174,8 @@ internal static class Program
         try
         {
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(agent, options, ui, sessions, factory).ConfigureAwait(false)
-                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory)
+                ? await RunOnceAsync(agent, options, ui, sessions, factory, statusBarCache).ConfigureAwait(false)
+                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory, statusBarCache)
                     .ConfigureAwait(false);
         }
         finally
@@ -188,13 +197,16 @@ internal static class Program
         CliOptions options,
         ConsoleUi ui,
         SessionManager sessions,
-        AgentFactory factory)
+        AgentFactory factory,
+        StatusBarSnapshotCache statusBarCache)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
         try
         {
             factory.RefreshCustomInstructions();
+            statusBarCache.RefreshIfEligible(
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
             exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
@@ -214,7 +226,8 @@ internal static class Program
         ConfigManager config,
         SessionManager sessions,
         SessionCommandHandler sessionCommands,
-        AgentFactory factory)
+        AgentFactory factory,
+        StatusBarSnapshotCache statusBarCache)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -223,7 +236,10 @@ internal static class Program
             try
             {
                 factory.RefreshCustomInstructions();
+                statusBarCache.RefreshIfEligible(
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                statusBarCache.MarkDirty();
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
             finally
@@ -237,20 +253,31 @@ internal static class Program
 
         while (true)
         {
+            statusBarCache.RefreshIfEligible(
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
             ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line = null;
+            var endedWithNewline = false;
+            var readSucceeded = false;
             try
             {
                 // High-level Spectre prompts repaint their own prompt line and reprompt on
                 // invalid input; the REPL needs piped stdin/EOF and the custom ANSI input row.
-                // Single-key prompts use IAnsiConsoleInput.ReadKey in their own adapters.
-                line = Console.ReadLine();
+                // Reading through Console.In preserves canonical line editing while distinguishing
+                // Enter-terminated lines from pending input flushed by Ctrl+D/EOF without a newline.
+                (line, endedWithNewline) = ReadReplLine(Console.In);
+                readSucceeded = true;
             }
             finally
             {
-                // Only Enter creates a new echoed row; EOF should not add a blank separator.
-                ui.EndReplInput(line is not null);
+                // Only Enter creates a new echoed row; EOF at an empty prompt blanks the bar 1 row
+                // above without a blank separator, while EOF after pending text stays non-destructive
+                // so upward erasure can never delete the preceding output row.
+                if (readSucceeded)
+                    ui.EndReplInput(line is not null, line, endedWithNewline);
+                else
+                    ui.EndReplInputNonDestructively();
             }
             if (line is null) // Ctrl+D / end of redirected input
             {
@@ -270,13 +297,18 @@ internal static class Program
                     if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
                             .ConfigureAwait(false))
                         break;
+                    if (SlashCommandMayAffectStatusBar(input))
+                        statusBarCache.MarkDirty();
                     continue;
                 }
 
                 // Session switches replace the active AgentSession and artifact folder; refresh
                 // both before the next model turn.
                 factory.RefreshCustomInstructions();
+                statusBarCache.RefreshIfEligible(
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
                 await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                statusBarCache.MarkDirty();
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
                 await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
             }
@@ -394,6 +426,9 @@ internal static class Program
             case "/verbose":
                 return HandleVerboseCommand(arg, ui, config);
 
+            case "/statusbar":
+                return HandleStatusBarCommand(arg, ui, config);
+
             case "/save":
                 ui.Error("/save was removed — managed sessions are saved automatically; see /session");
                 return false;
@@ -486,6 +521,110 @@ internal static class Program
         config.MarkLive("verbose");
         ui.Info($"tool display: {(ui.VerboseToolResults ? "verbose (full panels)" : "compact (one line)")}");
         return false;
+    }
+
+    /// <summary>Handles /statusbar [on|off]: the inline status bar toggle.</summary>
+    private static bool HandleStatusBarCommand(string? arg, ConsoleUi ui, ConfigManager? config)
+    {
+        if (string.IsNullOrWhiteSpace(arg))
+        {
+            ui.Info($"status bar: {(ui.StatusBarEnabled ? "on" : "off")} (on|off)");
+            return false;
+        }
+
+        switch (arg.Trim().ToLowerInvariant())
+        {
+            case "on" or "true" or "yes":
+                ui.StatusBarEnabled = true;
+                break;
+            case "off" or "false" or "no":
+                ui.StatusBarEnabled = false;
+                break;
+            default:
+                ui.Error($"unknown status bar setting '{arg}' — use on or off");
+                return false;
+        }
+
+        config?.MarkLive("status-bar");
+        ui.Info($"status bar: {(ui.StatusBarEnabled ? "on" : "off")} (interactive ANSI terminals only)");
+        return false;
+    }
+
+    /// <summary>
+    /// Reads one line from <paramref name="reader"/> while distinguishing Enter-terminated lines
+    /// (<c>\n</c>, <c>\r\n</c>, or <c>\r</c>) from pending input flushed by EOF/Ctrl+D without a
+    /// trailing newline.
+    /// </summary>
+    internal static (string? Line, bool EndedWithNewline) ReadReplLine(TextReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        StringBuilder? sb = null;
+        while (true)
+        {
+            var ch = reader.Read();
+            if (ch == -1)
+                return sb is null ? (null, false) : (sb.ToString(), false);
+
+            if (ch == '\n')
+                return (sb?.ToString() ?? string.Empty, true);
+
+            if (ch == '\r')
+            {
+                if (reader.Peek() == '\n')
+                    reader.Read();
+                return (sb?.ToString() ?? string.Empty, true);
+            }
+
+            sb ??= new StringBuilder();
+            sb.Append((char)ch);
+        }
+    }
+
+    private static bool SlashCommandMayAffectStatusBar(string input)
+    {
+        var space = input.IndexOf(' ');
+        var cmd = (space < 0 ? input : input[..space]).ToLowerInvariant();
+        return cmd is "/new" or "/fork" or "/compact" or "/session" or "/statusbar" or "/markdown";
+    }
+
+    /// <summary>Builds a fresh CLI-only snapshot for the inline status bar.</summary>
+    internal static StatusBarSnapshot BuildStatusBarSnapshot(
+        CliOptions options,
+        AgentSession? session,
+        ManagedSessionInfo? info,
+        string? resolvedModel = null)
+    {
+        var contextTokens = session is null
+            ? 0
+            : Math.Max(session.LastKnownContextTokens, session.EstimatedContextTokens);
+        return BuildStatusBarSnapshot(options, session, info, contextTokens, resolvedModel);
+    }
+
+    /// <summary>Builds a fresh CLI-only snapshot using a precomputed context token count.</summary>
+    internal static StatusBarSnapshot BuildStatusBarSnapshot(
+        CliOptions options,
+        AgentSession? session,
+        ManagedSessionInfo? info,
+        long contextTokens,
+        string? resolvedModel = null)
+    {
+        _ = session;
+        var provider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
+        var model = !string.IsNullOrWhiteSpace(resolvedModel)
+            ? resolvedModel.Trim()
+            : !string.IsNullOrWhiteSpace(options.Model)
+                ? options.Model.Trim()
+                : string.IsNullOrWhiteSpace(provider) ? "default" : provider.Trim() + "/default";
+        var sessionName = info?.HistoryEnabled == true
+            ? info?.Name ?? "session"
+            : "ephemeral";
+        return new StatusBarSnapshot(
+            model,
+            options.ReasoningEffort?.ToString().ToLowerInvariant(),
+            sessionName,
+            Math.Max(0, contextTokens),
+            options.ContextTokens ?? CliOptions.DefaultContextTokens,
+            ConsoleUi.DefaultCompactionThreshold);
     }
 
     /// <summary>

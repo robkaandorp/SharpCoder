@@ -242,6 +242,13 @@ public sealed class CliOptions
     /// </summary>
     public bool HideCursor { get; init; } = true;
 
+    /// <summary>
+    /// Show the inline status bar in eligible interactive ANSI terminals. Set by
+    /// <c>--status-bar</c>/<c>--no-status-bar</c>, YAML <c>status-bar</c>, or <c>/statusbar</c>.
+    /// Defaults to on; raw/redirected/plain terminals still disable it automatically.
+    /// </summary>
+    public bool ShowStatusBar { get; init; } = true;
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -312,6 +319,9 @@ public sealed class CliOptions
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
                                       rendering an interactive turn.
+                --no-status-bar       Disable the inline status bar above the REPL prompt and
+                                      at the bottom of active transient status regions.
+                --status-bar          Override config.yaml status-bar: false.
                 --home <dir>          SharpCoder home for config, sessions and workspaces.json.
                                       Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
                 --new [name]          Start a fresh managed session instead of resuming; the
@@ -418,8 +428,10 @@ public sealed class CliOptions
 
             Bare --config and /config save filenames resolve under <home>; paths with
             separators and ~/... resolve as written. Explicit CLI flags override config values;
-            the --no-* / --writes / --web-tools / --env-context / --hide-cursor options above
-            turn config settings back off. Token counts accept plain numbers or k/m suffixes.
+            the --no-* / --writes / --web-tools / --env-context / --hide-cursor / --status-bar
+            options above turn config settings back off or on. status-bar accepts true/false;
+            /statusbar on|off changes it for the current REPL and /config save can persist it.
+            Token counts accept plain numbers or k/m suffixes.
 
             Example (only non-default values are needed):
                 env: .env
@@ -430,6 +442,7 @@ public sealed class CliOptions
                   context-tokens: 200k
                   retain-tokens: 8k
                 markdown: raw
+                status-bar: false
                 bash: true
                 shell: pwsh
                 session-retention-days: 30
@@ -557,6 +570,7 @@ public sealed class CliOptions
         var confirmTools = ToolConfirmationMode.Auto;
         var showVersion = false;
         var hideCursor = true;
+        var showStatusBar = true;
         var noWebTools = false;
         var positionals = new List<string>();
 
@@ -683,6 +697,12 @@ public sealed class CliOptions
                     break;
                 case "--hide-cursor":
                     hideCursor = true;
+                    break;
+                case "--status-bar":
+                    showStatusBar = true;
+                    break;
+                case "--no-status-bar":
+                    showStatusBar = false;
                     break;
                 case "--home":
                     SetHomePath(ref homePath, RequireValue(args, ref i, arg), arg);
@@ -865,6 +885,7 @@ public sealed class CliOptions
             NoEnvContext = noEnvContext,
             ConfirmTools = confirmTools,
             HideCursor = hideCursor,
+            ShowStatusBar = showStatusBar,
             NoWebTools = noWebTools,
             WebToolsEnabled = !noWebTools && !string.IsNullOrWhiteSpace(ollamaApiKey),
             ContextTokens = contextTokens,

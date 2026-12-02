@@ -85,6 +85,10 @@ internal sealed class ConfigFile
     [YamlMember(Alias = "sandbox-nuget-cache", Order = 19)]
     public bool? SandboxNuGetCache { get; set; }
 
+    /// <summary>Show the inline status bar in eligible interactive ANSI terminals.</summary>
+    [YamlMember(Alias = "status-bar", Order = 20)]
+    public bool? StatusBar { get; set; }
+
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
 
@@ -286,6 +290,8 @@ internal sealed class ConfigFile
         if (NoWebTools == true) args.Add("--no-web-tools");
         if (!string.IsNullOrWhiteSpace(ConfirmTools)) Add("--confirm-tools", ConfirmTools);
         if (ShowCursor == true) args.Add("--show-cursor");
+        if (StatusBar == true) args.Add("--status-bar");
+        if (StatusBar == false) args.Add("--no-status-bar");
         if (!string.IsNullOrWhiteSpace(Sandbox)) Add("--sandbox", Sandbox);
         if (!string.IsNullOrWhiteSpace(SandboxMemory)) Add("--sandbox-memory", SandboxMemory);
         if (NoDevContainer == true) args.Add("--no-devcontainer");
@@ -317,6 +323,7 @@ internal sealed class ConfigFile
         if (NoWebTools is not null) keys.Add("no-web-tools");
         if (!string.IsNullOrWhiteSpace(ConfirmTools)) keys.Add("confirm-tools");
         if (ShowCursor is not null) keys.Add("show-cursor");
+        if (StatusBar is not null) keys.Add("status-bar");
         if (SessionRetentionDays is not null) keys.Add("session-retention-days");
         if (SessionMaxCheckpoints is not null) keys.Add("session-max-checkpoints");
         if (!string.IsNullOrWhiteSpace(Sandbox)) keys.Add("sandbox");

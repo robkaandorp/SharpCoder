@@ -28,10 +28,18 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _webBackend;
     private string? _baseCustomInstructions;
     private string? _resolvedShell;
+    private string? _resolvedModel;
     private ContainerSandbox? _sandbox;
     private HostGitTools? _hostGitTools;
     private readonly IContainerProcessRunner? _containerProcessRunner;
     private readonly IHostGitRunner? _hostGitRunner;
+
+    /// <summary>
+    /// Active model identity resolved from explicit CLI configuration or the constructed
+    /// <see cref="IChatClient"/>'s <see cref="ChatClientMetadata"/>, without duplicating provider
+    /// defaults in the CLI.
+    /// </summary>
+    internal string? ResolvedModel => _resolvedModel;
 
     /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
@@ -141,6 +149,7 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         _client = _clientFactory(_options.Model);
+        _resolvedModel = ResolveClientModel(_client, _options.Model);
 
         // Host-side guarded Git tools are enabled only when a container sandbox is active on a
         // writable Git workspace. Inside the sandbox the container has no host credentials or PGP
@@ -311,6 +320,36 @@ public sealed class AgentFactory : IAsyncDisposable
         return "https://" + host + port;
     }
 
+    /// <summary>
+    /// Derives the active model display label from an explicit <paramref name="configuredModel"/>
+    /// or the constructed client's <see cref="ChatClientMetadata.DefaultModelId"/> combined with
+    /// the provider parsed by <see cref="ChatClientFactory.ParseProviderAndModel"/>.
+    /// </summary>
+    internal static string? ResolveClientModel(IChatClient? client, string? configuredModel)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredModel))
+            return configuredModel.Trim();
+
+        string? clientModel = null;
+        try
+        {
+            clientModel = (client?.GetService(typeof(ChatClientMetadata)) as ChatClientMetadata)?.DefaultModelId;
+        }
+        catch
+        {
+            // Best-effort metadata lookup only; fall back cleanly if a custom client faults.
+        }
+
+        if (string.IsNullOrWhiteSpace(clientModel))
+            return null;
+
+        var (provider, _) = ChatClientFactory.ParseProviderAndModel(configuredModel);
+        var trimmedModel = clientModel.Trim();
+        return trimmedModel.StartsWith(provider + "/", StringComparison.OrdinalIgnoreCase)
+            ? trimmedModel
+            : $"{provider}/{trimmedModel}";
+    }
+
     /// <summary>Prints the resolved configuration table, including managed-session details.</summary>
     public void ShowConfiguration(ManagedSessionInfo? managedSession = null) =>
         _ui.Configuration(
@@ -336,7 +375,8 @@ public sealed class AgentFactory : IAsyncDisposable
             envFileSkippedVariables: _options.EnvFileSkippedVariables,
             configPath: _options.ConfigPath,
             configFileLoaded: _options.ConfigFileLoaded,
-            sandbox: _sandbox?.Info);
+            sandbox: _sandbox?.Info,
+            statusBar: _options.ShowStatusBar);
 
     public async ValueTask DisposeAsync()
     {

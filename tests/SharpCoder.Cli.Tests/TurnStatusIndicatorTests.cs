@@ -269,7 +269,11 @@ public class TurnStatusIndicatorTests
         var frames = console.Output.Split('\r', StringSplitOptions.RemoveEmptyEntries);
         Assert.NotEmpty(frames);
         Assert.All(frames.Where(f => f.Contains("execute_bash_command", StringComparison.Ordinal)),
-            frame => Assert.True(frame.Length < console.Profile.Width));
+            frame =>
+            {
+                var visible = System.Text.RegularExpressions.Regex.Replace(frame, "\x1b\\[[0-9;]*[A-Za-z]", string.Empty);
+                Assert.True(ToolDisplayFormatters.CellWidth(visible) < console.Profile.Width);
+            });
         Assert.DoesNotContain('\n', console.Output);
     }
 
@@ -333,11 +337,24 @@ public class TurnStatusIndicatorTests
         status.EndCompaction();
 
         var output = console.Output;
-        // Raw status frames use literal carriage returns, including when clearing the line.
+        // Raw status frames use literal carriage returns and padding-free ANSI erase on ANSI consoles.
         Assert.DoesNotContain('\n', output);
         Assert.Contains("↻ compacting context… 0ms", output);
         Assert.Contains("↻ compacting context… 2s", output);
-        Assert.Contains(new string(' ', 24), output);
+        Assert.Contains("\x1b[0m\x1b[2K", output);
+
+        // Non-ANSI consoles still fall back to clamped space overwriting.
+        var plainConsole = TestConsoleFactory.Create();
+        plainConsole.Profile.Capabilities.Interactive = true;
+        plainConsole.Profile.Capabilities.Ansi = false;
+        var plainStatus = new TurnStatusIndicator(plainConsole, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+        plainStatus.BeginCompaction();
+        plainStatus.EndCompaction();
+        Assert.DoesNotContain('\n', plainConsole.Output);
+        Assert.Contains(new string(' ', 24), plainConsole.Output);
     }
 
     [Fact]
