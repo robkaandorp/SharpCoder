@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -335,12 +336,37 @@ public sealed class FileTools
         }
     }
 
+    private static readonly HashSet<string> GrepExcludedDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bin",
+        "obj",
+        ".git",
+        ".vs",
+        ".scratch",
+        "node_modules",
+    };
+
+    /// <summary>Maximum number of matching lines returned by <see cref="grep"/> before truncating.</summary>
+    internal const int MaxGrepMatches = 100;
+
+    /// <summary>Maximum characters retained per matched line in <see cref="grep"/> output (roughly 125 tokens).</summary>
+    internal const int MaxGrepLineChars = 500;
+
+    /// <summary>Maximum total characters returned by <see cref="grep"/> before truncating (roughly 12.5k tokens).</summary>
+    internal const int MaxGrepOutputChars = 50_000;
+
+    /// <summary>Maximum file size (in bytes) inspected by <see cref="grep"/>; larger files are skipped.</summary>
+    internal const long MaxGrepFileBytes = 10L * 1024 * 1024;
+
+    /// <summary>Number of leading bytes sampled to detect binary files (NUL byte check) in <see cref="grep"/>.</summary>
+    internal const int BinarySniffBytes = 8192;
+
     /// <summary>Searches files under the working directory for lines matching a regular expression.</summary>
     /// <param name="pattern">Regular expression applied separately to each line.</param>
     /// <param name="include">Optional file-name pattern; brace extensions such as <c>*.{ts,tsx}</c> are also supported.</param>
     /// <param name="ct">Token used to cancel enumeration and reads.</param>
     /// <returns>Matching paths and numbered lines, a no-results message, or an error message.</returns>
-    [Description("Searches file contents using regular expressions.")]
+    [Description("Searches file contents using regular expressions. Skips binary files and common build/VCS directories, and caps individual line length and total output size.")]
     public async Task<string> grep(
         [Description("The regex pattern to search for in file contents")] string pattern,
         [Description("File pattern to include in the search (e.g. '*.cs', '*.{ts,tsx}')")] string? include = null,
@@ -352,7 +378,9 @@ public sealed class FileTools
             try
             {
                 regex = new System.Text.RegularExpressions.Regex(
-                    pattern, System.Text.RegularExpressions.RegexOptions.Compiled);
+                    pattern,
+                    System.Text.RegularExpressions.RegexOptions.Compiled,
+                    TimeSpan.FromSeconds(5));
             }
             catch (ArgumentException regexEx)
             {
@@ -360,13 +388,22 @@ public sealed class FileTools
             }
 
             // Fallback simplistic grep for cross-platform (not as robust as ripgrep but works natively)
-            var searchPattern = string.IsNullOrEmpty(include) || include.Contains("{") ? "*.*" : include;
-            var files = EnumerateSafeFiles(_workingDirectory, searchPattern, SearchOption.AllDirectories);
-            
-            // Filter out common binaries/obj/bin
-            files = files.Where(f => !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar) &&
-                                     !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) &&
-                                     !f.Contains(Path.DirectorySeparatorChar + ".git" + Path.DirectorySeparatorChar)).ToArray();
+            var searchPattern = string.IsNullOrEmpty(include) || include.Contains("{") ? "*" : include;
+            var files = EnumerateSafeFiles(
+                _workingDirectory,
+                searchPattern,
+                SearchOption.AllDirectories,
+                GrepExcludedDirectoryNames);
+
+            string[]? braceExtensions = null;
+            if (!string.IsNullOrEmpty(include) && include.Contains("{"))
+            {
+                braceExtensions = include
+                    .Replace("*.", "")
+                    .Replace("{", "")
+                    .Replace("}", "")
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            }
 
             var sb = new StringBuilder();
             int matchCount = 0;
@@ -375,45 +412,88 @@ public sealed class FileTools
             foreach (var file in files)
             {
                 ct.ThrowIfCancellationRequested();
-                var relPath = Path.GetRelativePath(_workingDirectory, file);
-                
+
                 // Very rudimentary include pattern filtering for multiple extensions if passed like "*.{ts,tsx}"
-                if (!string.IsNullOrEmpty(include) && include.Contains("{"))
+                if (braceExtensions is not null &&
+                    !braceExtensions.Any(ext => file.EndsWith("." + ext, StringComparison.OrdinalIgnoreCase)))
                 {
-                    var extensions = include.Replace("*.", "").Replace("{", "").Replace("}", "").Split(',');
-                    if (!extensions.Any(ext => file.EndsWith("." + ext.Trim()))) continue;
+                    continue;
                 }
+
+                var relPath = Path.GetRelativePath(_workingDirectory, file);
 
                 try
                 {
-                    var lines = await File.ReadAllLinesAsync(file, ct);
+                    var fileInfo = new FileInfo(file);
+                    if (!fileInfo.Exists || fileInfo.Length > MaxGrepFileBytes)
+                        continue;
+
+                    if (await IsLikelyBinaryFileAsync(file, ct))
+                        continue;
+
                     bool fileHeaderAdded = false;
-                    for (int i = 0; i < lines.Length; i++)
+                    using var stream = new FileStream(
+                        file,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite,
+                        bufferSize: 4096,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+
+                    int lineNumber = 0;
+                    string? line;
+                    while ((line = await reader.ReadLineAsync(ct)) is not null)
                     {
-                        if (regex.IsMatch(lines[i]))
+                        lineNumber++;
+                        bool isMatch;
+                        try
                         {
-                            if (!fileHeaderAdded)
-                            {
-                                sb.AppendLine($"\n{relPath}:");
-                                fileHeaderAdded = true;
-                                fileCount++;
-                            }
-                            sb.AppendLine($"{i + 1}: {lines[i].Trim()}");
-                            matchCount++;
-                            
-                            if (matchCount > 100)
-                            {
-                                sb.AppendLine("... too many matches, truncating.");
-                                ToolCallMetrics.Publish(new ToolCallFacts { MatchCount = matchCount, FileCount = fileCount });
-                                return sb.ToString();
-                            }
+                            isMatch = regex.IsMatch(line);
+                        }
+                        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+                        {
+                            continue;
+                        }
+
+                        if (!isMatch)
+                            continue;
+
+                        var formattedLine = $"{lineNumber}: {TruncateGrepLine(line.Trim())}";
+                        var header = fileHeaderAdded ? string.Empty : $"\n{relPath}:{Environment.NewLine}";
+                        var projectedLength = sb.Length + header.Length + formattedLine.Length + Environment.NewLine.Length;
+
+                        // Enforce the total character cap before appending so a single grep result
+                        // can never flood the model's context window (keep at least one match if empty).
+                        if (matchCount > 0 && projectedLength > MaxGrepOutputChars)
+                        {
+                            sb.AppendLine("... output size limit reached, truncating. Narrow the pattern or 'include' filter.");
+                            ToolCallMetrics.Publish(new ToolCallFacts { MatchCount = matchCount, FileCount = fileCount });
+                            return sb.ToString();
+                        }
+
+                        if (!fileHeaderAdded)
+                        {
+                            sb.Append(header);
+                            fileHeaderAdded = true;
+                            fileCount++;
+                        }
+
+                        sb.AppendLine(formattedLine);
+                        matchCount++;
+
+                        if (matchCount >= MaxGrepMatches)
+                        {
+                            sb.AppendLine("... too many matches, truncating.");
+                            ToolCallMetrics.Publish(new ToolCallFacts { MatchCount = matchCount, FileCount = fileCount });
+                            return sb.ToString();
                         }
                     }
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception)
                 {
-                    // Ignore binary files or unreadable files
+                    // Ignore unreadable files
                 }
             }
 
@@ -432,9 +512,66 @@ public sealed class FileTools
         }
     }
 
+    /// <summary>
+    /// Truncates a single trimmed grep match line to at most <see cref="MaxGrepLineChars"/> characters
+    /// without splitting a UTF-16 surrogate pair.
+    /// </summary>
+    internal static string TruncateGrepLine(string line)
+    {
+        if (line.Length <= MaxGrepLineChars)
+            return line;
+
+        var cut = MaxGrepLineChars;
+        if (char.IsHighSurrogate(line[cut - 1]) && char.IsLowSurrogate(line[cut]))
+            cut--;
+
+        var omitted = line.Length - cut;
+        return $"{line.Substring(0, cut)}… (+{omitted} chars truncated)";
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the leading <see cref="BinarySniffBytes"/> bytes of
+    /// <paramref name="fullPath"/> contain a NUL byte (excluding UTF-16/UTF-32 BOM text files),
+    /// matching standard git/ripgrep binary detection.
+    /// </summary>
+    internal static async Task<bool> IsLikelyBinaryFileAsync(string fullPath, CancellationToken ct)
+    {
+        var buffer = new byte[BinarySniffBytes];
+        using var stream = new FileStream(
+            fullPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            bufferSize: BinarySniffBytes,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+        var bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+        if (bytesRead == 0)
+            return false;
+
+        // Allow UTF-16/UTF-32 BOM-marked text files even though they contain NUL bytes.
+        if (bytesRead >= 2 &&
+            ((buffer[0] == 0xFF && buffer[1] == 0xFE) || (buffer[0] == 0xFE && buffer[1] == 0xFF)))
+        {
+            return false;
+        }
+        if (bytesRead >= 4 &&
+            ((buffer[0] == 0x00 && buffer[1] == 0x00 && buffer[2] == 0xFE && buffer[3] == 0xFF) ||
+             (buffer[0] == 0xFF && buffer[1] == 0xFE && buffer[2] == 0x00 && buffer[3] == 0x00)))
+        {
+            return false;
+        }
+
+        return buffer.AsSpan(0, bytesRead).IndexOf((byte)0) >= 0;
+    }
+
     // ---------- Safe directory enumeration ----------
 
-    private string[] EnumerateSafeFiles(string root, string searchPattern, SearchOption searchOption)
+    private string[] EnumerateSafeFiles(
+        string root,
+        string searchPattern,
+        SearchOption searchOption,
+        HashSet<string>? excludedDirectoryNames = null)
     {
         var results = new System.Collections.Generic.List<string>();
         var pending = new System.Collections.Generic.Stack<string>();
@@ -453,6 +590,7 @@ public sealed class FileTools
                 continue;
             }
 
+            Array.Sort(dirFiles, StringComparer.Ordinal);
             foreach (var file in dirFiles)
             {
                 if (!PathSafety.IsEscapingReparsePoint(_workingDirectory, file))
@@ -476,8 +614,15 @@ public sealed class FileTools
             Array.Sort(subDirs, StringComparer.Ordinal);
             for (var i = subDirs.Length - 1; i >= 0; i--)
             {
-                if (!PathSafety.IsEscapingReparsePoint(_workingDirectory, subDirs[i]))
-                    pending.Push(subDirs[i]);
+                var subDir = subDirs[i];
+                if (excludedDirectoryNames is not null &&
+                    excludedDirectoryNames.Contains(Path.GetFileName(subDir)))
+                {
+                    continue;
+                }
+
+                if (!PathSafety.IsEscapingReparsePoint(_workingDirectory, subDir))
+                    pending.Push(subDir);
             }
         }
 
