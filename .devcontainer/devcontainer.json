@@ -1,6 +1,9 @@
 {
   "name": "SharpCoder (.NET 11)",
-  "image": "mcr.microsoft.com/dotnet/sdk:11.0",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
   "workspaceFolder": "/workspace",
   "remoteUser": "app",
   "containerEnv": {
