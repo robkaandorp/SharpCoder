@@ -57,7 +57,8 @@ internal sealed class StatusBarSnapshotCache
         CliOptions options,
         AgentSession? session,
         ManagedSessionInfo? info,
-        string? resolvedModel = null)
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
     {
         if (!eligible)
             return null;
@@ -66,7 +67,7 @@ internal sealed class StatusBarSnapshotCache
         if (!_dirty && current is not null && ReferenceEquals(current.Session, session))
             return current.Baseline;
 
-        return Refresh(options, session, info, resolvedModel);
+        return Refresh(options, session, info, resolvedModel, settings);
     }
 
     /// <summary>
@@ -76,7 +77,8 @@ internal sealed class StatusBarSnapshotCache
         CliOptions options,
         AgentSession? session,
         ManagedSessionInfo? info,
-        string? resolvedModel = null)
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
     {
         var estimated = session?.EstimatedContextTokens ?? 0;
         var lastKnown = session?.LastKnownContextTokens ?? 0;
@@ -85,7 +87,8 @@ internal sealed class StatusBarSnapshotCache
             session,
             info,
             Math.Max(lastKnown, estimated),
-            resolvedModel);
+            resolvedModel,
+            settings);
         _entry = new Entry(snapshot, session, estimated);
         _dirty = false;
         return snapshot;

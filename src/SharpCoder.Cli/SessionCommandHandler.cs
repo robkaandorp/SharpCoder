@@ -13,11 +13,13 @@ internal sealed class SessionCommandHandler(
     SessionArtifactTools artifactTools,
     Func<char?>? readPruneKey = null,
     Func<bool>? canPromptInteractively = null,
-    Func<AgentSession, CancellationToken, Task<bool>>? compactSession = null)
+    Func<AgentSession, CancellationToken, Task<bool>>? compactSession = null,
+    RuntimeModelSettings? settings = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
     private readonly int? _contextTokens = contextTokens;
+    private readonly RuntimeModelSettings? _settings = settings;
     private readonly SessionArtifactTools _artifactTools = artifactTools;
     private readonly Func<char?> _readPruneKey = readPruneKey ?? (() => ReadPruneKey(ui));
     private readonly Func<bool> _canPromptInteractively = canPromptInteractively ??
@@ -143,11 +145,14 @@ internal sealed class SessionCommandHandler(
                     _ui.Error("there is no active managed session.");
                     return;
                 }
+                var live = _settings?.Current;
                 _ui.ShowSessionStats(
                     active.Session,
-                    _contextTokens,
+                    live is { ContextTokensIsDefault: false } ? live.MaxContextTokens : _contextTokens,
                     ConsoleUi.DefaultCompactionThreshold,
-                    active.Info);
+                    active.Info,
+                    model: live?.DisplayModel,
+                    reasoning: live is null ? null : RuntimeModelSettings.FormatReasoning(live.Reasoning));
                 return;
 
             case "open":

@@ -42,6 +42,99 @@ public sealed class AgentFactory : IAsyncDisposable
     internal string? ResolvedModel => _resolvedModel;
 
     /// <summary>
+    /// Live model settings shared with the REPL commands, <c>/config</c> and the status
+    /// bar. Program sets this before <see cref="CreateAsync(AgentSession?)"/>; the factory
+    /// publishes the resolved model and every later <c>/model</c> switch into it.
+    /// </summary>
+    internal RuntimeModelSettings? ModelSettings { get; set; }
+
+    /// <summary>
+    /// The current agent. Reads it before every turn so a <c>/model</c> switch (which
+    /// rebuilds the agent) is never followed by a turn on a disposed instance.
+    /// </summary>
+    internal CodingAgent Agent => _agent ?? throw new InvalidOperationException("Agent has not been created yet.");
+
+    /// <summary>Verbatim-tail token budget of the active agent options (0 before creation).</summary>
+    internal int CompactionRetainTokens => _agentOptions?.CompactionRetainTokens ?? 0;
+
+    /// <summary>Compaction threshold fraction of the active agent options.</summary>
+    internal double CompactionThreshold => _agentOptions?.CompactionThreshold ?? ConsoleUi.DefaultCompactionThreshold;
+
+    /// <summary>
+    /// Switches the model for the rest of the process. The new client is built first so an
+    /// unknown provider or missing credentials fail before anything changes; the agent is
+    /// then rebuilt over the same <see cref="AgentOptions"/>, so tools, sandbox, custom
+    /// instructions and callbacks are preserved. The model name itself is accepted as given:
+    /// a model id the provider rejects surfaces as a provider error on the next turn.
+    /// Returns <see langword="false"/> when the resolved model is already active and
+    /// nothing was rebuilt.
+    /// </summary>
+    internal async Task<bool> SwitchModelAsync(string? model, CancellationToken ct = default)
+    {
+        _ = ct;
+        if (_agent is null || _agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+
+        var requested = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        var newClient = _clientFactory(requested);
+        string? resolved;
+        try
+        {
+            resolved = ResolveClientModel(newClient, requested);
+        }
+        catch
+        {
+            (newClient as IDisposable)?.Dispose();
+            throw;
+        }
+
+        var sameModel = string.Equals(resolved, _resolvedModel, StringComparison.Ordinal);
+        if (sameModel)
+        {
+            (newClient as IDisposable)?.Dispose();
+            return false;
+        }
+
+        // Build the replacement before disposing the current pair: nothing after this line
+        // can fail, so the REPL is never left without a usable agent.
+        var newAgent = new CodingAgent(newClient, _agentOptions);
+        var previousAgent = _agent;
+        var previousClient = _client;
+
+        _client = newClient;
+        _agent = newAgent;
+        _resolvedModel = resolved;
+        _resolvedShell = newAgent.ResolvedBashShell ?? _options.Shell.ToString();
+        RefreshCustomInstructions();
+        ModelSettings?.SetModel(requested, resolved);
+
+        await previousAgent.DisposeAsync().ConfigureAwait(false);
+        if (previousClient is IDisposable disposable && !ReferenceEquals(disposable, newClient))
+            disposable.Dispose();
+        return true;
+    }
+
+    /// <summary>Sets the reasoning effort for the next turn; <see langword="null"/> is the provider default.</summary>
+    internal void SetReasoning(ReasoningEffort? level)
+    {
+        if (_agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        _agentOptions.ReasoningEffort = level;
+        ModelSettings?.SetReasoning(level);
+    }
+
+    /// <summary>Sets the context window used by the next compaction check.</summary>
+    internal void SetContextWindow(int tokens)
+    {
+        if (tokens <= 0)
+            throw new ArgumentOutOfRangeException(nameof(tokens));
+        if (_agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        _agentOptions.MaxContextTokens = tokens;
+        ModelSettings?.SetContextWindow(tokens);
+    }
+
+    /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
     /// composition sets this to <c>SessionManager.WriteCompactionCheckpointAsync</c> so compaction
     /// checkpoints are written under the active session's lock.
@@ -150,6 +243,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
         _client = _clientFactory(_options.Model);
         _resolvedModel = ResolveClientModel(_client, _options.Model);
+        ModelSettings?.SetModel(_options.Model, _resolvedModel);
 
         // Host-side guarded Git tools are enabled only when a container sandbox is active on a
         // writable Git workspace. Inside the sandbox the container has no host credentials or PGP

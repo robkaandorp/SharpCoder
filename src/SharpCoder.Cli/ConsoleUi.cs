@@ -663,6 +663,9 @@ public sealed class ConsoleUi
         table.AddRow("/new [[name]]", "Finalize the current session and start a new managed session");
         table.AddRow("/fork [[name]]", "Copy the current session into a new fork with its own identity");
         table.AddRow("/compact", "Compact the active session history now");
+        table.AddRow("/model [[name]] [[reasoning]]", "Show or switch the model for this process (optionally setting reasoning too)");
+        table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
+        table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
         table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/session open [[name]]", "Switch to an existing managed session");
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");
@@ -686,12 +689,18 @@ public sealed class ConsoleUi
             "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · multiline paste supported[/]");
     }
 
-    /// <summary>Prints active managed-session details and session statistics.</summary>
+    /// <summary>
+    /// Prints active managed-session details and session statistics. <paramref name="model"/>
+    /// and <paramref name="reasoning"/> are the live REPL model settings; a row is shown
+    /// only for a value that was supplied.
+    /// </summary>
     public void ShowSessionStats(
         AgentSession session,
         int? contextTokens = null,
         double? compactionThreshold = null,
-        ManagedSessionInfo? managedSession = null)
+        ManagedSessionInfo? managedSession = null,
+        string? model = null,
+        string? reasoning = null)
     {
         var threshold = compactionThreshold ?? DefaultCompactionThreshold;
         var effectiveContext = contextTokens ?? CliOptions.DefaultContextTokens;
@@ -706,6 +715,10 @@ public sealed class ConsoleUi
                 table.AddRow("Warning", $"[{Warn}]{Markup.Escape(managedSession.Warning)}[/]");
         }
         table.AddRow("Session id", Markup.Escape(session.SessionId));
+        if (model is not null)
+            table.AddRow("Model", Markup.Escape(model));
+        if (reasoning is not null)
+            table.AddRow("Reasoning", Markup.Escape(reasoning));
         table.AddRow("Messages", session.MessageHistory.Count.ToString());
         table.AddRow("Tool calls", session.TotalToolCalls.ToString());
         table.AddRow("Tokens in / out", $"{session.InputTokensUsed:n0} / {session.OutputTokensUsed:n0}");

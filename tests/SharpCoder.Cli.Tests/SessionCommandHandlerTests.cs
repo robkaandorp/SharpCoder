@@ -101,6 +101,7 @@ public class SessionCommandHandlerTests
             harness.Ui,
             null!,
             harness.Handler,
+            null,
         ])!;
 
         Assert.False(await task);

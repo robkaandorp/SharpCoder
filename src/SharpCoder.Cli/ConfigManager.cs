@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.AI;
 using Spectre.Console;
 
 namespace SharpCoder.Cli;
@@ -19,9 +20,15 @@ internal sealed class ConfigManager
     private readonly Func<string, bool> _confirmCreateFolder;
     private readonly Func<bool> _canPromptInteractively;
     private readonly Func<char?> _readCreateFolderKey;
+    private readonly RuntimeModelSettings? _settings;
     private string _activePath;
     private bool _configFileLoaded;
 
+    /// <param name="settings">
+    /// Live model settings changed by <c>/model</c>, <c>/reasoning</c> and
+    /// <c>/context-window</c>. When supplied, <c>/config</c> and <c>/config save</c> use its
+    /// values instead of the startup <see cref="CliOptions"/>; otherwise they are unchanged.
+    /// </param>
     public ConfigManager(
         CliOptions options,
         ConsoleUi ui,
@@ -30,10 +37,12 @@ internal sealed class ConfigManager
         Func<string?, string>? resolveSavePath = null,
         Func<string, bool>? confirmCreateFolder = null,
         Func<bool>? canPromptInteractively = null,
-        Func<char?>? readCreateFolderKey = null)
+        Func<char?>? readCreateFolderKey = null,
+        RuntimeModelSettings? settings = null)
     {
         _options = options;
         _ui = ui;
+        _settings = settings;
         _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
@@ -47,6 +56,17 @@ internal sealed class ConfigManager
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
     public void MarkLive(string key) => _liveKeys.Add(key);
+
+    /// <summary>Model name from the live settings when present, else from the startup options.</summary>
+    private string? LiveModelName => _settings?.Current.ConfiguredModel ?? _options.Model;
+
+    /// <summary>Reasoning level from the live settings when present, else from the startup options.</summary>
+    private ReasoningEffort? LiveReasoning => _settings?.Current.Reasoning ?? _options.ReasoningEffort;
+
+    /// <summary>Context window to show: the startup value without live settings, else null while the default is in effect.</summary>
+    private int? DisplayContextTokens => _settings is null
+        ? _options.ContextTokens
+        : _settings.Current.ContextTokensIsDefault ? null : _settings.Current.MaxContextTokens;
 
     /// <summary>
     /// Uses the parsed option unless <c>/statusbar</c> changed the live UI setting. This keeps
@@ -69,14 +89,17 @@ internal sealed class ConfigManager
         AddSetting(table, "env", _options.EnvFilePath is { } env
             ? Markup.Escape(env)
             : "[dim]none[/]", "env");
-        AddSetting(table, "model.name", _options.Model is { } model
+        AddSetting(table, "model.name", LiveModelName is { } model
             ? Markup.Escape(model)
             : $"[dim]default ($LLM_PROVIDER → {Markup.Escape(Environment.GetEnvironmentVariable("LLM_PROVIDER") ?? "copilot")})[/]", "model.name");
-        AddSetting(table, "model.reasoning", _options.ReasoningEffort?.ToString() ?? "[dim]provider default[/]", "model.reasoning");
+        AddSetting(table, "model.reasoning", LiveReasoning is { } liveReasoning
+            ? Markup.Escape(RuntimeModelSettings.FormatReasoning(liveReasoning))
+            : "[dim]provider default[/]", "model.reasoning");
         AddSetting(table, "model.max-steps", _options.MaxSteps.ToString(), "model.max-steps");
-        AddSetting(table, "model.context-tokens", _options.ContextTokens is { } context
-            ? context.ToString("n0")
-            : $"[dim]{CliOptions.DefaultContextTokens:n0} (default)[/]", "model.context-tokens");
+        var liveContext = DisplayContextTokens;
+        AddSetting(table, "model.context-tokens", liveContext is null
+            ? $"[dim]{CliOptions.DefaultContextTokens:n0} (default)[/]"
+            : liveContext.Value.ToString("n0"), "model.context-tokens");
         AddSetting(table, "model.retain-tokens", _options.RetainTokens is { } retain
             ? retain.ToString("n0")
             : "[dim]library default[/]", "model.retain-tokens");
@@ -162,13 +185,14 @@ internal sealed class ConfigManager
         var file = new ConfigFile();
         var model = new ModelConfig();
 
-        if (!string.IsNullOrWhiteSpace(_options.Model))
-            model.Name = _options.Model;
-        if (_options.ReasoningEffort is { } reasoning)
-            model.Reasoning = reasoning.ToString().ToLowerInvariant();
+        if (LiveModelName is { } modelName)
+            model.Name = modelName;
+        if (LiveReasoning is { } reasoning)
+            model.Reasoning = RuntimeModelSettings.FormatReasoning(reasoning);
         if (_options.MaxSteps != 25)
             model.MaxSteps = _options.MaxSteps;
-        if (_options.ContextTokens is { } context && context != CliOptions.DefaultContextTokens)
+        var contextTokens = _settings?.Current.MaxContextTokens ?? _options.ContextTokens;
+        if (contextTokens is { } context && context != CliOptions.DefaultContextTokens)
             model.ContextTokens = context.ToString(CultureInfo.InvariantCulture);
         if (_options.RetainTokens is { } retain && retain != defaults.CompactionRetainTokens)
             model.RetainTokens = retain.ToString(CultureInfo.InvariantCulture);

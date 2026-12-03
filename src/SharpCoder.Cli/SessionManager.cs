@@ -32,6 +32,55 @@ internal sealed class SessionManager : IDisposable
     /// </summary>
     public Action<string>? WarningSink { get; set; }
 
+    /// <summary>
+    /// Supplies the model currently selected in the REPL (which <c>/model</c> may have
+    /// changed after startup). When null or it returns null, <see cref="CliOptions.Model"/>
+    /// is recorded for new sessions and forks instead.
+    /// </summary>
+    public Func<string?>? LiveModel { get; set; }
+
+    /// <summary>
+    /// Records one REPL model-settings change (<c>/model</c>, <c>/reasoning</c>,
+    /// <c>/context-window</c>) as a bounded <c>settings_changed</c> row in
+    /// <c>events.jsonl</c>. A model change also updates <c>session.json</c> so later
+    /// checkpoint rows and listings show the model that was actually active. No-op without
+    /// managed history; I/O failures only warn.
+    /// </summary>
+    public async Task RecordSettingsChangeAsync(
+        string setting, string? previous, string? current, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(setting);
+        var active = _active;
+        if (!HistoryEnabled || active?.Manifest is null || active.Info.Directory is null)
+            return;
+
+        await TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "settings_changed",
+            TimestampUtc = _utcNow(),
+            SessionId = active.Session.SessionId,
+            Name = active.Manifest.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{setting}: {previous ?? "default"} → {current ?? "default"}", SessionEventLog.MaxDetailChars),
+        }, active.EventsPath).ConfigureAwait(false);
+
+        if (string.Equals(setting, "model", StringComparison.Ordinal))
+        {
+            var manifest = active.Manifest;
+            manifest.Model = current;
+            manifest.UpdatedAt = _utcNow();
+            try
+            {
+                await AtomicFile.WriteJsonAsync(active.ManifestPath!, manifest, SessionJson.Options, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                TryWarn($"failed to record the session model: {ex.Message}");
+            }
+        }
+    }
+
     public SessionManager(
         SharpCoderHome home,
         CliOptions options,
@@ -394,7 +443,7 @@ internal sealed class SessionManager : IDisposable
             manifest.UpdatedAt = now;
             manifest.WorkDirectory = _workDirectory;
             manifest.WorkDirectoryKey = _workDirectoryKey;
-            manifest.Model = _options.Model;
+            manifest.Model = LiveModel?.Invoke() ?? _options.Model;
             manifest.CliVersion = _cliVersion;
             manifest.Latest = "latest.json";
             manifest.NextCheckpoint = checkpointNumber + 1;
@@ -1670,7 +1719,7 @@ internal sealed class SessionManager : IDisposable
                 UpdatedAt = now,
                 WorkDirectory = _workDirectory,
                 WorkDirectoryKey = _workDirectoryKey,
-                Model = _options.Model,
+                Model = LiveModel?.Invoke() ?? _options.Model,
                 CliVersion = _cliVersion,
                 Latest = "latest.json",
                 NextCheckpoint = 1,

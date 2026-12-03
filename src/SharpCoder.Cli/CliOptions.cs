@@ -441,6 +441,9 @@ public sealed class CliOptions
             the --no-* / --writes / --web-tools / --env-context / --hide-cursor / --status-bar
             options above turn config settings back off or on. status-bar accepts true/false;
             /statusbar on|off changes it for the current REPL and /config save can persist it.
+            In the REPL, /model <name> [reasoning], /reasoning <level> and /context-window
+            <tokens> change the model, reasoning effort and context window for the running
+            process; /config save can persist them.
             Token counts accept plain numbers or k/m suffixes.
 
             Example (only non-default values are needed):
@@ -1039,7 +1042,11 @@ public sealed class CliOptions
             throw new ArgumentException($"{source} expects a non-negative integer (0 disables pruning).");
     }
 
-    private static int ParseContextTokens(string value, string flagName)
+    /// <summary>
+    /// Parses a token count with optional <c>k</c>/<c>m</c> suffix. Shared by
+    /// <c>--context-tokens</c>, <c>--retain-tokens</c> and the REPL <c>/context-window</c> command.
+    /// </summary>
+    internal static int ParseContextTokens(string value, string flagName)
     {
         var text = value.Trim();
         long multiplier = 1;
@@ -1106,7 +1113,11 @@ public sealed class CliOptions
         return args[++i];
     }
 
-    private static ReasoningEffortLevel ParseReasoning(string value)
+    /// <summary>
+    /// Parses a reasoning effort level. Shared by <c>--reasoning</c> and the REPL
+    /// <c>/reasoning</c> and <c>/model</c> commands.
+    /// </summary>
+    internal static ReasoningEffortLevel ParseReasoning(string value)
     {
         var normalized = new string(value.Where(char.IsLetter).ToArray()).ToLowerInvariant();
         return normalized switch

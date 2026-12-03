@@ -111,6 +111,7 @@ public class StatusBarConfigurationTests
             ui,
             null!,
             null!,
+            null,
         ])!;
 
         Assert.False(await task);

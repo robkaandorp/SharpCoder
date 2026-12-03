@@ -94,15 +94,21 @@ internal static class Program
         AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);
 
+        // Live model settings for the whole process: startup values first, then whatever
+        // /model, /reasoning and /context-window change. Read by /config, the status bar and
+        // /session; never written to config.yaml unless the user runs /config save.
+        var modelSettings = new RuntimeModelSettings(options);
         var configManager = new ConfigManager(
             options,
             ui,
             config,
             args,
-            path => ConfigFile.ResolveConfigPath(path, home.Path));
+            path => ConfigFile.ResolveConfigPath(path, home.Path),
+            settings: modelSettings);
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
+            LiveModel = () => modelSettings.Current.ConfiguredModel,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
         // Publish immutable baselines on the session-owning thread so 80 ms heartbeat repaints
@@ -118,23 +124,37 @@ internal static class Program
             // never followed by a checkpoint written into the previous session's folder.
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
             ArtifactTools = artifactTools,
+            ModelSettings = modelSettings,
         };
         var sessionCommands = new SessionCommandHandler(
             sessions,
             ui,
             options.ContextTokens,
             artifactTools,
-            compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct));
+            compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
+            settings: modelSettings);
+        var modelCommands = new ModelCommandHandler(
+            ui,
+            modelSettings,
+            switchModel: factory.SwitchModelAsync,
+            setReasoning: factory.SetReasoning,
+            setContextWindow: factory.SetContextWindow,
+            currentContextTokens: () => sessions.Active?.Session is { } live
+                ? Math.Max(live.LastKnownContextTokens, live.EstimatedContextTokens)
+                : 0,
+            compactionThreshold: () => factory.CompactionThreshold,
+            retainTokens: () => factory.CompactionRetainTokens,
+            recordChange: sessions.RecordSettingsChangeAsync,
+            markLive: configManager.MarkLive);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
-        CodingAgent agent;
         AgentSession session;
         ManagedSession active;
         try
         {
             // Resolve managed state before any provider credentials or clients are touched.
             active = await sessions.LoadOrCreateAsync().ConfigureAwait(false);
-            (agent, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
+            (_, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -177,8 +197,8 @@ internal static class Program
         try
         {
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(agent, options, ui, sessions, factory, statusBarCache).ConfigureAwait(false)
-                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory, statusBarCache)
+                ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
+                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache)
                     .ConfigureAwait(false);
         }
         finally
@@ -196,11 +216,10 @@ internal static class Program
 
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
     private static async Task<int> RunOnceAsync(
-        CodingAgent agent,
+        AgentFactory factory,
         CliOptions options,
         ConsoleUi ui,
         SessionManager sessions,
-        AgentFactory factory,
         StatusBarSnapshotCache statusBarCache)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
@@ -209,8 +228,9 @@ internal static class Program
         {
             factory.RefreshCustomInstructions();
             statusBarCache.RefreshIfEligible(
-                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
-            exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                factory.ModelSettings);
+            exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
         }
@@ -223,13 +243,13 @@ internal static class Program
 
     /// <summary>The interactive REPL.</summary>
     private static async Task<int> ChatAsync(
-        CodingAgent agent,
+        AgentFactory factory,
         CliOptions options,
         ConsoleUi ui,
         ConfigManager config,
         SessionManager sessions,
         SessionCommandHandler sessionCommands,
-        AgentFactory factory,
+        ModelCommandHandler modelCommands,
         StatusBarSnapshotCache statusBarCache)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
@@ -240,8 +260,9 @@ internal static class Program
             {
                 factory.RefreshCustomInstructions();
                 statusBarCache.RefreshIfEligible(
-                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
-                await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                    factory.ModelSettings);
+                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
@@ -277,7 +298,8 @@ internal static class Program
         while (true)
         {
             statusBarCache.RefreshIfEligible(
-                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                factory.ModelSettings);
             ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line = null;
@@ -361,7 +383,7 @@ internal static class Program
                         continue;
                     }
 
-                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
+                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands)
                             .ConfigureAwait(false))
                         break;
                     if (SlashCommandMayAffectStatusBar(input))
@@ -370,11 +392,13 @@ internal static class Program
                 }
 
                 // Session switches replace the active AgentSession and artifact folder; refresh
-                // both before the next model turn.
+                // both before the next model turn. /model rebuilds the agent, so read the
+                // current one here rather than holding it for the whole REPL.
                 factory.RefreshCustomInstructions();
                 statusBarCache.RefreshIfEligible(
-                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel);
-                await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                    factory.ModelSettings);
+                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
                 await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
@@ -470,7 +494,8 @@ internal static class Program
         string input,
         ConsoleUi ui,
         ConfigManager config,
-        SessionCommandHandler sessionCommands)
+        SessionCommandHandler sessionCommands,
+        ModelCommandHandler? modelCommands = null)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -518,6 +543,21 @@ internal static class Program
                 await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
                 return false;
 
+            case "/model":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/model", (c, token) => c.HandleModelAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/reasoning":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/reasoning", (c, token) => c.HandleReasoningAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/context-window":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/context-window", (c, token) => c.HandleContextWindowAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
             case "/config":
                 return HandleConfigCommand(arg, ui, config);
 
@@ -537,6 +577,40 @@ internal static class Program
             default:
                 ui.Error($"unknown command '{cmd}' — /help lists available commands");
                 return false;
+        }
+    }
+
+    /// <summary>
+    /// Runs one model-settings command under the REPL's active-turn slot so Ctrl+C can
+    /// cancel it like a turn. Without a handler (not a REPL run) the command is reported
+    /// as unavailable.
+    /// </summary>
+    private static async Task DispatchModelCommandAsync(
+        ModelCommandHandler? handler,
+        ConsoleUi ui,
+        string command,
+        Func<ModelCommandHandler, CancellationToken, Task> invoke)
+    {
+        if (handler is null)
+        {
+            ui.Error($"{command} is not available in this session.");
+            return;
+        }
+
+        using var cts = new CancellationTokenSource();
+        _activeTurn = cts;
+        try
+        {
+            await invoke(handler, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+            ui.Info("cancelled.");
+        }
+        finally
+        {
+            _activeTurn = null;
         }
     }
 
@@ -685,7 +759,8 @@ internal static class Program
     {
         var space = input.IndexOf(' ');
         var cmd = (space < 0 ? input : input[..space]).ToLowerInvariant();
-        return cmd is "/new" or "/fork" or "/compact" or "/session" or "/statusbar" or "/markdown";
+        return cmd is "/new" or "/fork" or "/compact" or "/session" or "/statusbar" or "/markdown"
+            or "/model" or "/reasoning" or "/context-window";
     }
 
     /// <summary>Builds a fresh CLI-only snapshot for the inline status bar.</summary>
@@ -693,12 +768,13 @@ internal static class Program
         CliOptions options,
         AgentSession? session,
         ManagedSessionInfo? info,
-        string? resolvedModel = null)
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
     {
         var contextTokens = session is null
             ? 0
             : Math.Max(session.LastKnownContextTokens, session.EstimatedContextTokens);
-        return BuildStatusBarSnapshot(options, session, info, contextTokens, resolvedModel);
+        return BuildStatusBarSnapshot(options, session, info, contextTokens, resolvedModel, settings);
     }
 
     /// <summary>Builds a fresh CLI-only snapshot using a precomputed context token count.</summary>
@@ -707,7 +783,8 @@ internal static class Program
         AgentSession? session,
         ManagedSessionInfo? info,
         long contextTokens,
-        string? resolvedModel = null)
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
     {
         _ = session;
         var provider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
@@ -716,15 +793,24 @@ internal static class Program
             : !string.IsNullOrWhiteSpace(options.Model)
                 ? options.Model.Trim()
                 : string.IsNullOrWhiteSpace(provider) ? "default" : provider.Trim() + "/default";
+        // Live REPL settings (which /model, /reasoning and /context-window may have changed)
+        // win over the startup options.
+        var live = settings?.Current;
+        if (live?.DisplayModel is { } liveModel && !string.IsNullOrWhiteSpace(liveModel))
+            model = liveModel;
         var sessionName = info?.HistoryEnabled == true
             ? info?.Name ?? "session"
             : "ephemeral";
         return new StatusBarSnapshot(
             model,
-            options.ReasoningEffort?.ToString().ToLowerInvariant(),
+            // With live settings a null level means "provider default" (set by /reasoning
+            // default) and must win over the startup option.
+            live is null
+                ? options.ReasoningEffort?.ToString().ToLowerInvariant()
+                : live.Reasoning?.ToString().ToLowerInvariant(),
             sessionName,
             Math.Max(0, contextTokens),
-            options.ContextTokens ?? CliOptions.DefaultContextTokens,
+            live?.MaxContextTokens ?? options.ContextTokens ?? CliOptions.DefaultContextTokens,
             ConsoleUi.DefaultCompactionThreshold,
             // No bash tool means no container is ever started, so the bar reports host execution.
             options.EnableBash ? options.Sandbox : SandboxMode.Off);

@@ -234,6 +234,17 @@ description in sync; never expose a model-controlled bypass.
   statistics still work in memory). `Program` must read
   `SessionManager.Active!.Session` for every turn so a REPL switch is not
   followed by a save of the old transcript.
+- **Runtime model commands are CLI-only:** `/model <name> [reasoning]`, `/reasoning <level>`
+  and `/context-window <tokens>` (`ModelCommandHandler`) mutate one process-wide
+  `RuntimeModelSettings` snapshot that the status bar, `/config` and `/session` read instead
+  of the immutable `CliOptions`. `/model` goes through `AgentFactory.SwitchModelAsync`, which
+  builds the new `IChatClient` first (provider prefix + credential validation), then rebuilds
+  `CodingAgent` over the same `AgentOptions` and disposes the previous client; the model name
+  is accepted as given (no provider catalog check). `Program` must read `factory.Agent`
+  before every turn, never cache a `CodingAgent` across the REPL. Settings are never written
+  to `config.yaml` automatically (`/config save` only), apply to every session switched to,
+  and with managed history add one bounded `settings_changed` row via
+  `SessionManager.RecordSettingsChangeAsync`, which also updates `session.json`'s model.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only

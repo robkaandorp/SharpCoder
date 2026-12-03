@@ -43,6 +43,7 @@ public class ManualCompactionCommandTests
             ui,
             null!,
             handler,
+            null,
         ])!;
 
         Assert.False(await task);
