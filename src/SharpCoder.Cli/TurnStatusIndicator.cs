@@ -644,18 +644,27 @@ internal sealed class TurnStatusIndicator
     private void PaintOneLine(TimeSpan elapsed)
     {
         var maxCells = Math.Max(1, _console.Profile.Width - 1);
-        var label = FitTransientOneLineStatus(elapsed, maxCells);
-        var labelCells = ToolDisplayFormatters.CellWidth(label);
         var bar = BuildStatusBar(elapsed);
         if (bar is not null)
         {
-            PaintStatusBarRegion([label], bar, labelCells);
+            // The bar already reports `compacting · <elapsed>`, so compaction paints the bar alone
+            // instead of duplicating the same state in a `↻ compacting context…` row above it.
+            if (_kind == StatusKind.Compacting)
+            {
+                PaintStatusBarRegion([], bar, 0);
+                return;
+            }
+
+            var label = FitTransientOneLineStatus(elapsed, maxCells);
+            PaintStatusBarRegion([label], bar, ToolDisplayFormatters.CellWidth(label));
             return;
         }
 
+        var oneLine = FitTransientOneLineStatus(elapsed, maxCells);
+        var labelCells = ToolDisplayFormatters.CellWidth(oneLine);
         PrepareRegionTransition(targetRows: 1, targetStatusBar: false);
         // label contains only fixed text and invariant numbers — no markup injection surface.
-        TerminalStatusWriter.WriteFrame(_console, BuildOneLineFrame(label, labelCells, maxCells));
+        TerminalStatusWriter.WriteFrame(_console, BuildOneLineFrame(oneLine, labelCells, maxCells));
         _linePainted = true;
         _regionRows = 1;
         _statusBarRegion = false;

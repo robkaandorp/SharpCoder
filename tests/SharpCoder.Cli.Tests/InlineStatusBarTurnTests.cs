@@ -182,8 +182,10 @@ public class InlineStatusBarTurnTests
         var beforeCompaction = console.Output.Length;
         status.BeginCompaction();
         var compaction = console.Output[beforeCompaction..];
-        Assert.Equal(1, CountOccurrences(compaction, "\n")); // compaction line + bar
+        // The bar alone carries `compacting`; the separate `↻ compacting context…` row is suppressed.
+        Assert.Equal(0, CountOccurrences(compaction, "\n")); // bar only, one row
         Assert.Contains("compacting", compaction, StringComparison.Ordinal);
+        Assert.DoesNotContain("compacting context", compaction, StringComparison.Ordinal);
         Assert.Contains("ctx", compaction, StringComparison.Ordinal);
 
         var beforePause = console.Output.Length;
@@ -194,6 +196,54 @@ public class InlineStatusBarTurnTests
         Assert.DoesNotContain("ctx", paused, StringComparison.Ordinal);
         status.EndPromptPause();
         status.EndCompaction();
+    }
+
+    [Fact]
+    public void Compaction_WithoutStatusBar_KeepsOneLineCompactingLabel()
+    {
+        var console = InteractiveConsole();
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+            StatusBarLine = null, // bar disabled: the standalone label must not be suppressed
+        };
+
+        status.BeginCompaction();
+        clock.Now += TimeSpan.FromSeconds(3);
+        status.Tick();
+
+        Assert.Contains("compacting context", console.Output, StringComparison.Ordinal);
+        Assert.Contains("3s", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("ctx", console.Output, StringComparison.Ordinal);
+
+        status.EndCompaction();
+        Assert.Contains(EraseEntireLine, console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Compaction_WithStatusBar_RepaintsBarInPlaceUntilEndCompactionClearsIt()
+    {
+        var console = InteractiveConsole();
+        var clock = new FakeClock();
+        var status = Status(console, clock);
+
+        status.BeginCompaction();
+        clock.Now += TimeSpan.FromSeconds(2);
+        status.Tick();
+        clock.Now += TimeSpan.FromSeconds(1);
+        status.Tick();
+
+        var painted = console.Output;
+        Assert.DoesNotContain("compacting context", painted, StringComparison.Ordinal);
+        Assert.Equal(0, CountOccurrences(painted, "\n")); // single-row region throughout
+        Assert.Contains("2s", painted, StringComparison.Ordinal);
+        Assert.Contains("3s", painted, StringComparison.Ordinal);
+
+        status.EndCompaction();
+        var cleared = console.Output[painted.Length..];
+        Assert.DoesNotContain('\n', cleared);
+        Assert.Contains(EraseEntireLine, cleared, StringComparison.Ordinal);
     }
 
     [Fact]
