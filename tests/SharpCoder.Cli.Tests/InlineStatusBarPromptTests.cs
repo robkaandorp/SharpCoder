@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using Spectre.Console;
 using Spectre.Console.Testing;
 
@@ -331,7 +332,7 @@ public class InlineStatusBarPromptTests
     }
 
     [Fact]
-    public void LinuxPty_CtrlDWithPendingInput_PreservesPrecedingOutputAndDisplaysEnvModel()
+    public async Task LinuxPty_CtrlDWithPendingInput_PreservesPrecedingOutputAndDisplaysEnvModel()
     {
         if (!OperatingSystem.IsLinux())
             return;
@@ -357,11 +358,43 @@ public class InlineStatusBarPromptTests
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
+            // Spectre.Console's built-in CI profile enrichers (GitHubEnricher, AzureEnricher, etc.)
+            // force Capabilities.Interactive = false even inside a real PTY when CI variables are
+            // inherited from the test runner. Scrub them so the child process sees a normal
+            // interactive terminal.
+            var scrubbedVariables = new HashSet<string>(
+            [
+                "CI",
+                "GITHUB_ACTIONS",
+                "TF_BUILD",
+                "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+                "APPVEYOR",
+                "bamboo_buildNumber",
+                "BITBUCKET_REPO_OWNER",
+                "BITBUCKET_REPO_SLUG",
+                "BITBUCKET_COMMIT",
+                "BITRISE_IO",
+                "BUILDKITE",
+                "CIRCLECI",
+                "CONTINUA_VERSION",
+                "ContinuaCI.Version",
+                "GITLAB_CI",
+                "GO_PIPELINE_NAME",
+                "JENKINS_URL",
+                "BuildRunner",
+                "TEAMCITY_VERSION",
+                "TRAVIS",
+                "NO_COLOR",
+                "CLICOLOR",
+                "LLM_MODEL",
+            ], StringComparer.OrdinalIgnoreCase);
+            foreach (var key in psi.Environment.Keys.Where(scrubbedVariables.Contains).ToArray())
+                psi.Environment.Remove(key);
+
             psi.Environment["TERM"] = "xterm-256color";
             psi.Environment["COLORTERM"] = "truecolor";
             psi.Environment["LLM_PROVIDER"] = "ollama-local";
             psi.Environment["OLLAMA_MODEL"] = "pty-review-model";
-            psi.Environment.Remove("NO_COLOR");
             psi.ArgumentList.Add("-q");
             psi.ArgumentList.Add("-e");
             psi.ArgumentList.Add("-c");
@@ -369,37 +402,115 @@ public class InlineStatusBarPromptTests
             psi.ArgumentList.Add("/dev/null");
 
             using var proc = Process.Start(psi)!;
-            // Submit /statusbar on with Enter, then send /exit followed immediately by EOF (Ctrl+D)
-            // without a trailing newline so the PTY flushes pending input without advancing a row.
-            proc.StandardInput.Write("/statusbar on\n/exit");
-            proc.StandardInput.Flush();
-            proc.StandardInput.Close();
+            try
+            {
+                var ct = TestContext.Current.CancellationToken;
+                var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+                var outputLock = new object();
+                var output = new StringBuilder();
+                using var outputSignal = new SemaphoreSlim(0);
 
-            var text = proc.StandardOutput.ReadToEnd();
-            var stderr = proc.StandardError.ReadToEnd();
-            Assert.True(proc.WaitForExit(15_000), "PTY CLI process did not exit cleanly");
-            Assert.True(proc.ExitCode == 0, $"PTY CLI failed ({proc.ExitCode}): {stderr}\n{text}");
+                var stdoutTask = Task.Run(async () =>
+                {
+                    var buffer = new char[1024];
+                    while (true)
+                    {
+                        var read = await proc.StandardOutput.ReadAsync(buffer.AsMemory(), ct);
+                        if (read == 0)
+                            break;
+                        lock (outputLock)
+                            output.Append(buffer, 0, read);
+                        outputSignal.Release();
+                    }
+                }, ct);
 
-            var vt = new MiniVtScreen(cols: 80, rows: 24);
-            vt.Feed(text);
+                async Task<string> WaitForOutputAsync(
+                    Func<string, bool> predicate,
+                    TimeSpan timeout,
+                    string description)
+                {
+                    var deadline = DateTime.UtcNow + timeout;
+                    while (true)
+                    {
+                        string snapshot;
+                        lock (outputLock)
+                            snapshot = output.ToString();
+                        if (predicate(snapshot))
+                            return snapshot;
+                        if (stdoutTask.IsCompleted)
+                            Assert.Fail($"PTY stdout closed before {description}. Captured:\n{snapshot}");
+                        var remaining = deadline - DateTime.UtcNow;
+                        if (remaining <= TimeSpan.Zero)
+                            Assert.Fail($"Timed out waiting for {description}. Captured:\n{snapshot}");
+                        await outputSignal.WaitAsync(remaining, ct);
+                    }
+                }
 
-            var confirmationRow = Enumerable.Range(0, 24)
-                .FirstOrDefault(r => vt.RowText(r).Contains("status bar: on", StringComparison.Ordinal), -1);
-            var barRow = Enumerable.Range(0, 24)
-                .LastOrDefault(r => vt.RowText(r).Contains("ollama-local/pty-review-model", StringComparison.Ordinal), -1);
+                // Wait for the initial prompt so /statusbar on and /exit cannot race ahead of
+                // startup output or echo before /statusbar on's Enter cleanup completes.
+                await WaitForOutputAsync(
+                    s => s.Contains("❯ ", StringComparison.Ordinal),
+                    TimeSpan.FromSeconds(10),
+                    "initial REPL prompt");
 
-            // 1. Preceding confirmation must remain visible on screen (not erased by Ctrl+D).
-            Assert.True(confirmationRow >= 0, $"Expected 'status bar: on' to survive Ctrl+D:\n{vt.AllText()}");
-            // 2. The bar must display the environment-selected OLLAMA_MODEL on a separate row below confirmation.
-            Assert.True(barRow > confirmationRow,
-                $"Expected status bar row below confirmation (confirm={confirmationRow}, bar={barRow}):\n{vt.AllText()}");
-            Assert.DoesNotContain("ollama-local/default", text, StringComparison.Ordinal);
+                await proc.StandardInput.WriteAsync("/statusbar on\n");
+                await proc.StandardInput.FlushAsync(ct);
 
-            // 3. Cleanup after pending-input Ctrl+D must not emit an upward cursor move.
-            var afterExitIdx = text.LastIndexOf("/exit", StringComparison.Ordinal);
-            Assert.True(afterExitIdx >= 0);
-            Assert.DoesNotContain("\u001b[2A", text[afterExitIdx..], StringComparison.Ordinal);
-            Assert.DoesNotContain("\u001b[1A", text[afterExitIdx..], StringComparison.Ordinal);
+                await WaitForOutputAsync(
+                    s =>
+                    {
+                        var confirmIdx = s.IndexOf("status bar: on", StringComparison.Ordinal);
+                        return confirmIdx >= 0 &&
+                               s.IndexOf("❯ ", confirmIdx, StringComparison.Ordinal) > confirmIdx;
+                    },
+                    TimeSpan.FromSeconds(10),
+                    "'status bar: on' and subsequent prompt");
+
+                // Send /exit followed immediately by EOF (Ctrl+D) without a trailing newline so
+                // the PTY flushes pending input without advancing a row.
+                await proc.StandardInput.WriteAsync("/exit");
+                await proc.StandardInput.FlushAsync(ct);
+                proc.StandardInput.Close();
+
+                using var exitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                exitCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await proc.WaitForExitAsync(exitCts.Token);
+                await stdoutTask;
+                var stderr = await stderrTask;
+                string text;
+                lock (outputLock)
+                    text = output.ToString();
+
+                Assert.True(proc.ExitCode == 0, $"PTY CLI failed ({proc.ExitCode}): {stderr}\n{text}");
+
+                var vt = new MiniVtScreen(cols: 80, rows: 24);
+                vt.Feed(text);
+
+                var confirmationRow = Enumerable.Range(0, 24)
+                    .FirstOrDefault(r => vt.RowText(r).Contains("status bar: on", StringComparison.Ordinal), -1);
+                var barRow = Enumerable.Range(0, 24)
+                    .LastOrDefault(r => vt.RowText(r).Contains("ollama-local/pty-review-model", StringComparison.Ordinal), -1);
+
+                // 1. Preceding confirmation must remain visible on screen (not erased by Ctrl+D).
+                Assert.True(confirmationRow >= 0, $"Expected 'status bar: on' to survive Ctrl+D:\n{vt.AllText()}");
+                // 2. The bar must display the environment-selected OLLAMA_MODEL on a separate row below confirmation.
+                Assert.True(barRow > confirmationRow,
+                    $"Expected status bar row below confirmation (confirm={confirmationRow}, bar={barRow}):\n{vt.AllText()}");
+                Assert.DoesNotContain("ollama-local/default", text, StringComparison.Ordinal);
+
+                // 3. Cleanup after pending-input Ctrl+D must not emit an upward cursor move.
+                var afterExitIdx = text.LastIndexOf("/exit", StringComparison.Ordinal);
+                Assert.True(afterExitIdx >= 0);
+                Assert.DoesNotContain("\u001b[2A", text[afterExitIdx..], StringComparison.Ordinal);
+                Assert.DoesNotContain("\u001b[1A", text[afterExitIdx..], StringComparison.Ordinal);
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                }
+            }
         }
         finally
         {
