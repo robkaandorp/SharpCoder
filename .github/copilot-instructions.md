@@ -228,7 +228,14 @@ description in sync; never expose a model-controlled bypass.
   lock and registry transitions in `SessionManager` (`/compact` delegates through
   `AgentFactory.CompactAsync` -> `CodingAgent.CompactAsync` with
   `CompactionCheckpointReason.Manual`, drives `ConsoleUi.RenderStandaloneCompactionAsync`,
-  and also works in `--no-session-history` mode). A switch must finalize
+  and also works in `--no-session-history` mode). `/compact clear` is CLI-only and
+  **fail-closed**: `SessionManager.ClearContextAsync` writes the numbered
+  `context/NNNNNN-pre-clear.json` archive and the monotonic `NextCheckpoint` first and aborts
+  with the history untouched if either fails; only the `cleared` checkpoint row and
+  `context_cleared` event may merely warn. It preserves identity and cumulative counters,
+  resets `MessageHistory`, `LastKnownContextTokens` and `_lastRecordedMessageCount`, and
+  `pre-clear` snapshots are prunable once their latest row is `cleared`. With
+  `--no-session-history` it needs a single-key `IAnsiConsoleInput` confirmation. A switch must finalize
   `latest.json` before releasing the old `.lock` and acquiring the new one;
   `--no-session-history` disables all lifecycle commands (bare `/session`
   statistics still work in memory). `Program` must read

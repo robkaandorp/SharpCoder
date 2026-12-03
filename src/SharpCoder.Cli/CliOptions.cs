@@ -349,7 +349,7 @@ public sealed class CliOptions
                                       Prune context snapshots/events older than this many days.
                                       Also accepts --session-retention=<days>; 0 disables.
                 --session-max-checkpoints <n>
-                                      Keep at most this many completed pre-compaction snapshots.
+                                      Keep at most this many completed pre-compaction/pre-clear snapshots.
                                       Also accepts --session-max-checkpoints=<n>; 0 disables.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
                                       Also accepts --env=<file>. Existing non-blank process
@@ -401,7 +401,8 @@ public sealed class CliOptions
             session-max-checkpoints; environment variables and the --session-retention /
             --session-max-checkpoints flags override the file. /session checkpoints shows bounded
             metadata and /session prune applies the policy after a single-key confirmation. Initial,
-            fork-source and pending snapshots are protected; pruning never removes latest.json or
+            fork-source and pending snapshots are protected (completed pre-clear snapshots from
+            /compact clear are prunable like pre-compaction ones); pruning never removes latest.json or
             session.json and rewrites checkpoint/event metadata atomically with deleted files.
             The agent also gets bounded, CLI-only tools: list_session_artifacts,
             read_session_artifact, write_session_artifact, edit_session_artifact,
@@ -419,7 +420,9 @@ public sealed class CliOptions
             selects a different fork source, or opens an existing session when used alone. In
             the REPL use /new [name], /fork [name], /session open <name>, /session rename <name>,
             /session list [all], /session path, /session artifacts, /session checkpoints and
-            /session prune. Session commands are unavailable with --no-session-history.
+            /session prune. /compact clear archives the active context as a pre-clear snapshot and
+            empties it (confirmation only with --no-session-history, where nothing is archived).
+            Session commands are unavailable with --no-session-history.
             --home selects another home; --no-session-history skips every read/write and
             disables the artifact tools. The legacy --session and --save flags are removed.
             Transcripts and artifacts may contain secrets and tool output: protect the home

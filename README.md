@@ -675,8 +675,9 @@ Sessions are managed automatically per workdir. On startup the CLI reads `<home>
       latest.json             # current AgentSession JSON, directly loadable
       context/000000-initial.json
       context/000001-pre-compaction.json  # one per compaction attempt
+      context/000002-pre-clear.json       # one per /compact clear
       context/000002-fork-source.json     # exact source latest.json at a branch point
-      checkpoints.jsonl       # pending / compacted / aborted / fork-source metadata
+      checkpoints.jsonl       # pending / compacted / aborted / cleared / fork-source metadata
       events.jsonl            # bounded turn, compaction, lifecycle and artifact write/delete records
       artifacts/             # bounded .md/.txt/.json plan/review/report files
       .lock                   # PID/process-start owner while a CLI is active
@@ -685,6 +686,8 @@ Sessions are managed automatically per workdir. On startup the CLI reads `<home>
 `latest.json` is atomically replaced after every turn, after a successful compaction and at exit, including Ctrl+C and REPL EOF. Writes use a sibling temp file and `File.Move(overwrite: true)`, so an interrupted write leaves either the previous complete state or the new complete state. Missing, corrupt or mismatched registry/state is **preserved**: the CLI warns, starts a new session and points the workdir at it. A live `.lock` owner fails startup with an actionable message rather than racing writes. Home, session directories and transcripts get user-only Unix modes; Windows relies on the inherited user ACL.
 
 Before each compaction attempt, the CLI writes one numbered, directly loadable `context/NNNNNN-pre-compaction.json` snapshot of the authoritative live history (including in-flight tool-loop messages) and a `pending` record in `checkpoints.jsonl`. Success atomically replaces `latest.json` with the compacted state and appends a `compacted` record with the reduction statistics; there is deliberately **no** numbered post-compaction file. Failure or cancellation appends `aborted`, keeps the pre-compaction snapshot and leaves `latest.json` unchanged. Numbering is monotonic from `session.json`, so repeated mid-loop compactions in one turn are supported. Bounded, control-character-sanitized turn, lifecycle and compaction records are appended to `events.jsonl`; full transcript bodies remain in `latest.json` and the numbered snapshots. Checkpoint/event I/O failures produce a plain stderr warning and never fail an agent turn.
+
+`/compact clear` archives the live history as `context/NNNNNN-pre-clear.json` and then empties it without leaving the session: the name, lock, artifacts, earlier checkpoints and the cumulative token, usage and tool-call counters are preserved, while the message history and the last known context size are reset. The archive is written first and the clear is aborted if it fails; one `cleared` row in `checkpoints.jsonl` and one `context_cleared` event record it (no message text). It does nothing on an already-empty context. With `--no-session-history` there is nothing to archive, so the clear asks for a single-key confirmation. Restoring an archive is manual: copy the snapshot over `latest.json` while no CLI instance has the session open. Completed `pre-clear` snapshots are subject to the same retention policy as `pre-compaction` snapshots.
 
 `--fork [name]` / `--fork=<name>` and `/fork [name]` branch a session into a new folder and identity. All regular source files are recursively duplicated into a hidden temp sibling, excluding only transient `.lock` and `*.tmp` files; relative paths, timestamps and user-only modes are preserved. The source `latest.json` is copied verbatim to a monotonic `context/NNNNNN-fork-source.json` snapshot and indexed with a `fork-source` row in `checkpoints.jsonl` plus a bounded `session_forked` record in `events.jsonl`. The fork's own `latest.json` is an `AgentSession.Fork()` state: deep-copied message history, a new immutable session ID, fresh timestamps, zeroed cumulative token/usage counters, and the source's `LastKnownContextTokens`. `session.json` records the source name/ID and fork time, `workspaces.json` points the current workdir at the fork, and the source folder remains unchanged. There is no numbered post-fork file: after the branch-point snapshot, `latest.json` is the current state.
 
@@ -726,6 +729,7 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | `/new [name]` | Finalize the current session and start a new one (timestamped by default) |
 | `/fork [name]` | Copy the current session into a new fork with its own identity and history |
 | `/compact` | Compact the active session history now (bypasses threshold/auto-compaction settings) |
+| `/compact clear` | Archive the active context as `context/NNNNNN-pre-clear.json`, then empty it; the session, artifacts and checkpoints stay |
 | `/model [name] [reasoning]` | Show or switch the model for this process; optionally set reasoning in the same command |
 | `/reasoning [level]` | Show or set reasoning effort (`none`, `low`, `medium`, `high`, `extra-high`, `default`) |
 | `/context-window [tokens]` | Show or set the context window in tokens (`200000`, `200k`, `1m`) |

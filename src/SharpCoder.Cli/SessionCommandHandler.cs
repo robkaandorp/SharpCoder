@@ -70,13 +70,25 @@ internal sealed class SessionCommandHandler(
     /// <summary>
     /// Manually compacts the active session's conversation history, bypassing threshold and
     /// auto-compaction settings. Works in both managed and in-memory (<c>--no-session-history</c>)
-    /// sessions without warning.
+    /// sessions without warning. <c>/compact clear</c> is routed to <see cref="HandleCompactClearAsync"/>.
     /// </summary>
     public async Task HandleCompactAsync(string? arg, CancellationToken ct = default)
     {
-        if (!string.IsNullOrWhiteSpace(arg))
+        var subcommand = arg?.Trim();
+        if (!string.IsNullOrEmpty(subcommand))
         {
-            _ui.Error("/compact takes no arguments.");
+            var parts = subcommand.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (!string.Equals(parts[0], "clear", StringComparison.OrdinalIgnoreCase))
+            {
+                _ui.Error($"unknown /compact subcommand '{parts[0]}' — use /compact or /compact clear.");
+                return;
+            }
+            if (parts.Length > 1)
+            {
+                _ui.Error("/compact clear takes no arguments.");
+                return;
+            }
+            await HandleCompactClearAsync(ct).ConfigureAwait(false);
             return;
         }
 
@@ -122,6 +134,56 @@ internal sealed class SessionCommandHandler(
             return;
         }
 
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <c>/compact clear</c>: archives the active context as a <c>pre-clear</c> snapshot and empties
+    /// it, keeping the managed session, artifacts and checkpoint history. An archive failure
+    /// aborts the clear. Without managed history nothing can be archived, so the (irreversible)
+    /// clear needs a single-key confirmation.
+    /// </summary>
+    private async Task HandleCompactClearAsync(CancellationToken ct)
+    {
+        var active = _sessions.Active;
+        if (active is null)
+        {
+            _ui.Error("there is no active managed session.");
+            return;
+        }
+
+        if (active.Session.MessageHistory.Count == 0)
+        {
+            _ui.ContextCleared(new SessionClearResult(false, 0, 0, null, null));
+            return;
+        }
+
+        if (!_sessions.HistoryEnabled)
+        {
+            if (!_canPromptInteractively())
+            {
+                _ui.Error("/compact clear without session history cannot be undone and requires an interactive terminal for its single-key confirmation.");
+                return;
+            }
+            if (!ConsoleUi.AskConfirmation(
+                    _ui.RenderConsole,
+                    "Clear the context? It is not archived in --no-session-history mode.",
+                    _readPruneKey))
+            {
+                _ui.Info("Clear cancelled.");
+                return;
+            }
+        }
+
+        SessionClearResult? result = null;
+        await RunAsync(async () =>
+        {
+            result = await _sessions.ClearContextAsync(active.Session, ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        if (result is null)
+            return;
+
+        _ui.ContextCleared(result);
         await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
     }
 

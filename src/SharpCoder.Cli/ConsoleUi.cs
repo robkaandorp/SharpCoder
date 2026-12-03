@@ -663,6 +663,7 @@ public sealed class ConsoleUi
         table.AddRow("/new [[name]]", "Finalize the current session and start a new managed session");
         table.AddRow("/fork [[name]]", "Copy the current session into a new fork with its own identity");
         table.AddRow("/compact", "Compact the active session history now");
+        table.AddRow("/compact clear", "Archive and empty the active context (the session, artifacts and checkpoints stay)");
         table.AddRow("/model [[name]] [[reasoning]]", "Show or switch the model for this process (optionally setting reasoning too)");
         table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
         table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
@@ -850,17 +851,38 @@ public sealed class ConsoleUi
     /// Writes the destructive prune question without a trailing newline, reads one key, and echoes
     /// yes/no on the same line. Only y/Y accepts; EOF and all other keys keep the default no.
     /// </summary>
-    internal static bool AskPruneConfirmation(IAnsiConsole console, Func<char?> readKey)
+    internal static bool AskPruneConfirmation(IAnsiConsole console, Func<char?> readKey) =>
+        AskConfirmation(console, "Apply session retention and delete old history?", readKey);
+
+    /// <summary>
+    /// Single-key destructive confirmation shared by <c>/session prune</c> and
+    /// <c>/compact clear</c> without a snapshot. Only y/Y accepts; EOF and other keys mean no.
+    /// </summary>
+    internal static bool AskConfirmation(IAnsiConsole console, string question, Func<char?> readKey)
     {
         ArgumentNullException.ThrowIfNull(console);
         ArgumentNullException.ThrowIfNull(readKey);
         SpectreWidgets.WriteMarkup(
             console,
-            "[yellow]?[/] Apply session retention and delete old history? " +
+            $"[yellow]?[/] {Markup.Escape(question)} " +
             $"[dim]{Markup.Escape("[y/N]")}[/] ");
         var accepted = readKey() is 'y' or 'Y';
         SpectreWidgets.WriteMarkupLine(console, accepted ? "[green]yes[/]" : "[red]no[/]");
         return accepted;
+    }
+
+    /// <summary>Reports the outcome of <c>/compact clear</c> as one dim info line.</summary>
+    internal void ContextCleared(SessionClearResult result)
+    {
+        if (!result.Cleared)
+        {
+            Info("Context is already empty.");
+            return;
+        }
+
+        Info(result.File is null
+            ? $"Context cleared — {result.MessagesBefore:n0} messages dropped (not archived: --no-session-history)."
+            : $"Context cleared — {result.MessagesBefore:n0} messages archived as {result.File}.");
     }
 
     private static string BuildCheckpointDetails(SessionCheckpointEntry entry)

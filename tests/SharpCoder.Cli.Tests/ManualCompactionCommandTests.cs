@@ -78,7 +78,7 @@ public class ManualCompactionCommandTests
         await handler.HandleCompactAsync("extra", TestContext.Current.CancellationToken);
 
         Assert.False(called);
-        Assert.Contains("/compact takes no arguments.", console.Output, StringComparison.Ordinal);
+        Assert.Contains("unknown /compact subcommand 'extra'", console.Output, StringComparison.Ordinal);
     }
 
     [Fact]
