@@ -456,19 +456,39 @@ public class InlineStatusBarPromptTests
                 await proc.StandardInput.WriteAsync("/statusbar on\n");
                 await proc.StandardInput.FlushAsync(ct);
 
-                await WaitForOutputAsync(
+                // Verify the status bar displayed the environment-selected OLLAMA_MODEL right below
+                // the confirmation output before we exit.
+                var beforeExitSnapshot = await WaitForOutputAsync(
                     s =>
                     {
                         var confirmIdx = s.IndexOf("status bar: on", StringComparison.Ordinal);
                         return confirmIdx >= 0 &&
+                               s.IndexOf("ollama-local/pty-review-model", confirmIdx, StringComparison.Ordinal) > confirmIdx &&
                                s.IndexOf("❯ ", confirmIdx, StringComparison.Ordinal) > confirmIdx;
                     },
                     TimeSpan.FromSeconds(10),
-                    "'status bar: on' and subsequent prompt");
+                    "'status bar: on', env-selected model status bar, and subsequent prompt");
 
-                // Send /exit followed immediately by EOF (Ctrl+D) without a trailing newline so
-                // the PTY flushes pending input without advancing a row.
-                await proc.StandardInput.WriteAsync("/exit");
+                var vtBeforeExit = new MiniVtScreen(cols: 80, rows: 24);
+                vtBeforeExit.Feed(beforeExitSnapshot);
+                var confirmBeforeExit = Enumerable.Range(0, 24)
+                    .FirstOrDefault(r => vtBeforeExit.RowText(r).Contains("status bar: on", StringComparison.Ordinal), -1);
+                var barBeforeExit = Enumerable.Range(0, 24)
+                    .LastOrDefault(r => vtBeforeExit.RowText(r).Contains("ollama-local/pty-review-model", StringComparison.Ordinal), -1);
+                Assert.True(confirmBeforeExit >= 0, $"Expected 'status bar: on' before exit:\n{vtBeforeExit.AllText()}");
+                Assert.True(barBeforeExit > confirmBeforeExit,
+                    $"Expected status bar row below confirmation (confirm={confirmBeforeExit}, bar={barBeforeExit}):\n{vtBeforeExit.AllText()}");
+
+                // Type pending text, press Ctrl+D (must NOT submit or erase preceding output),
+                // press Ctrl+C to clear the draft, then press Ctrl+D on the empty prompt to exit.
+                await proc.StandardInput.WriteAsync("draft");
+                await proc.StandardInput.FlushAsync(ct);
+                await WaitForOutputAsync(
+                    s => s.LastIndexOf("draft", StringComparison.Ordinal) > beforeExitSnapshot.Length - 1,
+                    TimeSpan.FromSeconds(5),
+                    "typed draft echoed by interactive editor");
+
+                await proc.StandardInput.WriteAsync("\x04\x03\x04");
                 await proc.StandardInput.FlushAsync(ct);
                 proc.StandardInput.Close();
 
@@ -488,21 +508,16 @@ public class InlineStatusBarPromptTests
 
                 var confirmationRow = Enumerable.Range(0, 24)
                     .FirstOrDefault(r => vt.RowText(r).Contains("status bar: on", StringComparison.Ordinal), -1);
-                var barRow = Enumerable.Range(0, 24)
-                    .LastOrDefault(r => vt.RowText(r).Contains("ollama-local/pty-review-model", StringComparison.Ordinal), -1);
 
                 // 1. Preceding confirmation must remain visible on screen (not erased by Ctrl+D).
                 Assert.True(confirmationRow >= 0, $"Expected 'status bar: on' to survive Ctrl+D:\n{vt.AllText()}");
-                // 2. The bar must display the environment-selected OLLAMA_MODEL on a separate row below confirmation.
-                Assert.True(barRow > confirmationRow,
-                    $"Expected status bar row below confirmation (confirm={confirmationRow}, bar={barRow}):\n{vt.AllText()}");
+                // 2. Environment-selected OLLAMA_MODEL was displayed, never the placeholder default.
                 Assert.DoesNotContain("ollama-local/default", text, StringComparison.Ordinal);
-
-                // 3. Cleanup after pending-input Ctrl+D must not emit an upward cursor move.
-                var afterExitIdx = text.LastIndexOf("/exit", StringComparison.Ordinal);
-                Assert.True(afterExitIdx >= 0);
-                Assert.DoesNotContain("\u001b[2A", text[afterExitIdx..], StringComparison.Ordinal);
-                Assert.DoesNotContain("\u001b[1A", text[afterExitIdx..], StringComparison.Ordinal);
+                // 3. Bracketed paste mode was enabled at the prompt and cleanly disabled before exit.
+                var lastEnable = text.LastIndexOf("\u001b[?2004h", StringComparison.Ordinal);
+                var lastDisable = text.LastIndexOf("\u001b[?2004l", StringComparison.Ordinal);
+                Assert.True(lastEnable >= 0 && lastDisable > lastEnable,
+                    $"Expected bracketed paste to be cleanly disabled before exit (enable={lastEnable}, disable={lastDisable}).");
             }
             finally
             {

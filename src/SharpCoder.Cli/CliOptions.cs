@@ -249,6 +249,13 @@ public sealed class CliOptions
     /// </summary>
     public bool ShowStatusBar { get; init; } = true;
 
+    /// <summary>
+    /// External editor command for <c>Ctrl+E</c> and <c>/edit</c> (e.g. <c>code --wait</c>,
+    /// <c>nvim</c>). Null falls back to <c>SHARPCODER_EDITOR</c>, <c>VISUAL</c>, <c>EDITOR</c>,
+    /// or the platform default.
+    /// </summary>
+    public string? Editor { get; init; }
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -322,6 +329,9 @@ public sealed class CliOptions
                 --no-status-bar       Disable the inline status bar above the REPL prompt and
                                       at the bottom of active transient status regions.
                 --status-bar          Override config.yaml status-bar: false.
+                --editor <command>    External editor command for Ctrl+E and /edit (e.g.
+                                      'code --wait', 'nvim'). Overrides SHARPCODER_EDITOR,
+                                      VISUAL, and EDITOR.
                 --home <dir>          SharpCoder home for config, sessions and workspaces.json.
                                       Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
                 --new [name]          Start a fresh managed session instead of resuming; the
@@ -571,6 +581,7 @@ public sealed class CliOptions
         var showVersion = false;
         var hideCursor = true;
         var showStatusBar = true;
+        string? editor = null;
         var noWebTools = false;
         var positionals = new List<string>();
 
@@ -703,6 +714,11 @@ public sealed class CliOptions
                     break;
                 case "--no-status-bar":
                     showStatusBar = false;
+                    break;
+                case "--editor":
+                    editor = RequireValue(args, ref i, arg).Trim();
+                    if (editor.Length == 0)
+                        throw new ArgumentException("--editor must not be empty.");
                     break;
                 case "--home":
                     SetHomePath(ref homePath, RequireValue(args, ref i, arg), arg);
@@ -886,6 +902,7 @@ public sealed class CliOptions
             ConfirmTools = confirmTools,
             HideCursor = hideCursor,
             ShowStatusBar = showStatusBar,
+            Editor = editor,
             NoWebTools = noWebTools,
             WebToolsEnabled = !noWebTools && !string.IsNullOrWhiteSpace(ollamaApiKey),
             ContextTokens = contextTokens,

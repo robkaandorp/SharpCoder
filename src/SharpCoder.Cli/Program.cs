@@ -20,6 +20,7 @@ internal static class Program
     // CTS of the turn currently in flight, or null when idle. Ctrl+C cancels the active turn,
     // or exits the process when at the prompt.
     private static CancellationTokenSource? _activeTurn;
+    private static volatile bool _externalEditorRunning;
 
     private static async Task<int> Main(string[] args)
     {
@@ -151,6 +152,8 @@ internal static class Program
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true; // never let the runtime kill us mid-write
+            if (_externalEditorRunning)
+                return; // let the foreground external editor handle Ctrl+C
             var turn = _activeTurn;
             if (turn is { IsCancellationRequested: false })
             {
@@ -251,6 +254,26 @@ internal static class Program
         ui.Info("Interactive session — /help for commands, /exit to quit.");
         SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
+        var replHistory = new ReplHistory();
+        var keySource = new ConsoleReplKeySource();
+        Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
+            ExternalEditorLauncher.EditAsync(
+                initial,
+                options.Editor,
+                beforeLaunch: () => _externalEditorRunning = true,
+                afterExit: () => _externalEditorRunning = false,
+                cancellationToken: ct);
+        var interactiveReader = new InteractiveReplReader(
+            ui,
+            keySource,
+            replHistory,
+            OpenExternalEditorAsync,
+            setTreatControlCAsInput: v =>
+            {
+                try { Console.TreatControlCAsInput = v; } catch { }
+            });
+        string? pendingDraft = null;
+
         while (true)
         {
             statusBarCache.RefreshIfEligible(
@@ -258,15 +281,33 @@ internal static class Program
             ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line = null;
+            string? displayLine = null;
             var endedWithNewline = false;
+            int? renderedRows = null;
             var readSucceeded = false;
+            var useInteractiveEditor = ui.CanUseInteractiveReplEditor &&
+                                       !Console.IsInputRedirected &&
+                                       !Console.IsOutputRedirected;
             try
             {
-                // High-level Spectre prompts repaint their own prompt line and reprompt on
-                // invalid input; the REPL needs piped stdin/EOF and the custom ANSI input row.
-                // Reading through Console.In preserves canonical line editing while distinguishing
-                // Enter-terminated lines from pending input flushed by Ctrl+D/EOF without a newline.
-                (line, endedWithNewline) = ReadReplLine(Console.In);
+                if (useInteractiveEditor)
+                {
+                    var draft = pendingDraft;
+                    pendingDraft = null;
+                    var result = await interactiveReader.ReadAsync(draft).ConfigureAwait(false);
+                    line = result.Line;
+                    displayLine = result.DisplayText;
+                    endedWithNewline = result.EndedWithNewline;
+                    renderedRows = result.RenderedRows;
+                }
+                else
+                {
+                    // High-level Spectre prompts repaint their own prompt line and reprompt on
+                    // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
+                    // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
+                    (line, endedWithNewline) = ReadReplLine(Console.In);
+                    displayLine = line;
+                }
                 readSucceeded = true;
             }
             finally
@@ -275,11 +316,11 @@ internal static class Program
                 // above without a blank separator, while EOF after pending text stays non-destructive
                 // so upward erasure can never delete the preceding output row.
                 if (readSucceeded)
-                    ui.EndReplInput(line is not null, line, endedWithNewline);
+                    ui.EndReplInput(line is not null, displayLine, endedWithNewline, renderedRows);
                 else
                     ui.EndReplInputNonDestructively();
             }
-            if (line is null) // Ctrl+D / end of redirected input
+            if (line is null) // Ctrl+D / empty-prompt Ctrl+C / end of redirected input
             {
                 SpectreWidgets.WriteBlankLine(ui.RenderConsole);
                 break;
@@ -292,8 +333,28 @@ internal static class Program
                 if (input.Length == 0)
                     continue;
 
-                if (input.StartsWith('/'))
+                replHistory.Record(input);
+
+                if (input.StartsWith('/') && !input.Contains('\n', StringComparison.Ordinal))
                 {
+                    if (TryParseEditCommand(input, out var editArg))
+                    {
+                        if (!useInteractiveEditor)
+                        {
+                            ui.Error("/edit requires an interactive terminal.");
+                            continue;
+                        }
+
+                        ui.BeginReplInput();
+                        var editResult = await OpenExternalEditorAsync(editArg ?? string.Empty, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (!editResult.Succeeded)
+                            ui.Warning(editResult.ErrorMessage ?? "External editor failed.");
+                        else if (!string.IsNullOrWhiteSpace(editResult.Content))
+                            pendingDraft = editResult.Content;
+                        continue;
+                    }
+
                     if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
                             .ConfigureAwait(false))
                         break;
@@ -362,6 +423,18 @@ internal static class Program
         {
             _activeTurn = null;
         }
+    }
+
+    internal static bool TryParseEditCommand(string input, out string? initialText)
+    {
+        var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 0 && string.Equals(parts[0], "/edit", StringComparison.OrdinalIgnoreCase))
+        {
+            initialText = parts.Length > 1 ? parts[1].Trim() : null;
+            return true;
+        }
+        initialText = null;
+        return false;
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>

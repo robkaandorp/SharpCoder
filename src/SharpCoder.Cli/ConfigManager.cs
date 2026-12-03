@@ -105,6 +105,9 @@ internal sealed class ConfigManager
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
         AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
+        AddSetting(table, "editor", _options.Editor is { } editorCmd
+            ? Markup.Escape(editorCmd)
+            : $"[dim]{Markup.Escape(ExternalEditorLauncher.ResolveEditorCommand(null))} (auto)[/]", "editor");
         AddRetentionSetting(table, "session-retention-days", _options.SessionRetentionDays,
             SharpCoderHome.SessionRetentionDaysVariable);
         AddRetentionSetting(table, "session-max-checkpoints", _options.SessionMaxCheckpoints,
@@ -217,6 +220,8 @@ internal sealed class ConfigManager
         {
             file.StatusBar = effectiveStatusBar;
         }
+        if (!string.IsNullOrWhiteSpace(_options.Editor))
+            file.Editor = _options.Editor;
         if (_options.EnvFilePath is { } envPath)
         {
             var relative = Path.GetRelativePath(targetDirectory, envPath);
@@ -437,6 +442,9 @@ internal sealed class ConfigManager
                 return true;
             case "--confirm-tools":
                 key = "confirm-tools";
+                return true;
+            case "--editor":
+                key = "editor";
                 return true;
             case "--session-retention":
                 key = "session-retention-days";

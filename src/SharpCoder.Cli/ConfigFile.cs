@@ -89,6 +89,10 @@ internal sealed class ConfigFile
     [YamlMember(Alias = "status-bar", Order = 20)]
     public bool? StatusBar { get; set; }
 
+    /// <summary>External editor command for Ctrl+E and /edit (e.g. code --wait, nvim).</summary>
+    [YamlMember(Alias = "editor", Order = 21)]
+    public string? Editor { get; set; }
+
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
 
@@ -292,6 +296,7 @@ internal sealed class ConfigFile
         if (ShowCursor == true) args.Add("--show-cursor");
         if (StatusBar == true) args.Add("--status-bar");
         if (StatusBar == false) args.Add("--no-status-bar");
+        if (!string.IsNullOrWhiteSpace(Editor)) Add("--editor", Editor);
         if (!string.IsNullOrWhiteSpace(Sandbox)) Add("--sandbox", Sandbox);
         if (!string.IsNullOrWhiteSpace(SandboxMemory)) Add("--sandbox-memory", SandboxMemory);
         if (NoDevContainer == true) args.Add("--no-devcontainer");
@@ -324,6 +329,7 @@ internal sealed class ConfigFile
         if (!string.IsNullOrWhiteSpace(ConfirmTools)) keys.Add("confirm-tools");
         if (ShowCursor is not null) keys.Add("show-cursor");
         if (StatusBar is not null) keys.Add("status-bar");
+        if (!string.IsNullOrWhiteSpace(Editor)) keys.Add("editor");
         if (SessionRetentionDays is not null) keys.Add("session-retention-days");
         if (SessionMaxCheckpoints is not null) keys.Add("session-max-checkpoints");
         if (!string.IsNullOrWhiteSpace(Sandbox)) keys.Add("sandbox");

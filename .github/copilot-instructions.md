@@ -267,9 +267,17 @@ description in sync; never expose a model-controlled bypass.
   High-level `AnsiConsole.Ask`/`Confirm`/`Prompt` helpers are intentionally not
   used: they redraw prompts, reprompt on invalid answers, and cannot preserve
   piped stdin/EOF or the custom REPL input row. Single-key confirmations use
-  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; the REPL line reader uses
-  `Program.ReadReplLine(Console.In)` so canonical line editing and piped
-  stdin/EOF are preserved while distinguishing Enter-terminated lines from
+  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; on eligible interactive ANSI
+  terminals the REPL uses `InteractiveReplReader` (`ReplInputBuffer`,
+  `ReplHistory`, `ConsoleReplKeySource`, `ExternalEditorLauncher`) for
+  bracketed/burst multiline paste collapsed into atomic
+  `[Pasted text #N +M lines]` pills, `Ctrl+E`/`/edit` external-editor
+  review-before-submit (`--editor`/YAML `editor` → `SHARPCODER_EDITOR` →
+  `VISUAL` → `EDITOR` → OS default), word navigation/deletion, multiline entry,
+  and session prompt history (always disabling `ESC[?2004l` bracketed paste on
+  exit/editor launch/`RestoreCursor`), while redirected, raw, non-interactive,
+  and plain terminals keep `Program.ReadReplLine(Console.In)` so piped
+  stdin/EOF is preserved while distinguishing Enter-terminated lines from
   pending input flushed by Ctrl+D. The inline status bar is CLI-only:
   `StatusBarSnapshot`, `StatusBarSnapshotCache`, and `InlineStatusBarFormatter`
   own pure state/width formatting and dirty-tracked thread-safe baseline caching

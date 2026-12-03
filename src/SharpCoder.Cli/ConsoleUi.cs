@@ -40,6 +40,8 @@ public sealed class ConsoleUi
     private const string EraseEntireLine = "\u001b[2K";
     private const string MoveUpOneRow = "\u001b[1A";
     private const string MoveDownOneRow = "\u001b[1B";
+    private const string EnableBracketedPaste = "\u001b[?2004h";
+    private const string DisableBracketedPaste = "\u001b[?2004l";
     // Erase from the cursor to the end of the row. After Enter the cursor is at column zero,
     // so this clears the terminal's newly created line with the default background.
     private const string EraseToEndOfLine = "\x1b[0K";
@@ -171,6 +173,7 @@ public sealed class ConsoleUi
     private volatile bool _statusBarEnabled;
     private bool _replInputStyled;
     private bool _replPromptHasStatusBar;
+    private bool _bracketedPasteEnabled;
     private int _compactionStartCount;
 
     /// <summary>True when the most recent <see cref="RenderStandaloneCompactionAsync"/> invoked <see cref="Compacting"/>.</summary>
@@ -665,11 +668,15 @@ public sealed class ConsoleUi
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");
+        table.AddRow("/edit [[text]]", "Open an external editor ($SHARPCODER_EDITOR/$VISUAL/$EDITOR) to compose a prompt");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
         table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");
         table.AddRow("/exit, /quit", "Save the managed session and exit");
         SpectreWidgets.WriteWidget(RenderConsole, table);
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            "[dim]Prompt keys: Ctrl+E external editor · Shift+Enter / Alt+Enter / \\+Enter newline · " +
+            "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · multiline paste supported[/]");
     }
 
     /// <summary>Prints active managed-session details and session statistics.</summary>
@@ -974,7 +981,8 @@ public sealed class ConsoleUi
         bool addBlankLine = false,
         bool lineSubmitted = true,
         string? submittedLine = null,
-        bool endedWithNewline = true)
+        bool endedWithNewline = true,
+        int? renderedRowCount = null)
     {
         if (!_replInputStyled && !_replPromptHasStatusBar)
             return;
@@ -990,7 +998,10 @@ public sealed class ConsoleUi
             {
                 // Enter moved the cursor to the row immediately below the (possibly wrapped) input.
                 // Blank the bar row above the input when it has not scrolled out of the viewport.
-                var rowsAbove = MeasureReplInputRows(submittedLine, RenderConsole.Profile.Width) + 1;
+                var inputRows = renderedRowCount is > 0
+                    ? renderedRowCount.Value
+                    : MeasureReplInputRows(submittedLine, RenderConsole.Profile.Width);
+                var rowsAbove = inputRows + 1;
                 if (viewportHeight <= 0 || rowsAbove < viewportHeight)
                     payload += $"\u001b[{rowsAbove}A\r{EraseEntireLine}\u001b[{rowsAbove}B";
             }
@@ -1104,7 +1115,8 @@ public sealed class ConsoleUi
     internal void EndReplInput(
         bool lineSubmitted = true,
         string? submittedLine = null,
-        bool endedWithNewline = true)
+        bool endedWithNewline = true,
+        int? renderedRowCount = null)
     {
         lock (_turnOutputGate)
         {
@@ -1113,9 +1125,68 @@ public sealed class ConsoleUi
                 addBlankLine: lineSubmitted,
                 lineSubmitted: lineSubmitted,
                 submittedLine: submittedLine,
-                endedWithNewline: endedWithNewline);
+                endedWithNewline: endedWithNewline,
+                renderedRowCount: renderedRowCount);
             if (CanControlCursor)
                 CursorVisibility.HideAfterInput(force: true);
+        }
+    }
+
+    /// <summary>Enables terminal bracketed paste mode (<c>ESC[?2004h</c>) while the interactive prompt owns stdin.</summary>
+    internal void BeginBracketedPaste()
+    {
+        if (!CanUseInteractiveReplEditor)
+            return;
+        lock (_turnOutputGate)
+        {
+            if (_bracketedPasteEnabled)
+                return;
+            TerminalStatusWriter.WriteRaw(RenderConsole, EnableBracketedPaste);
+            _bracketedPasteEnabled = true;
+        }
+    }
+
+    /// <summary>Disables terminal bracketed paste mode (<c>ESC[?2004l</c>) when leaving the prompt or launching an editor.</summary>
+    internal void EndBracketedPaste()
+    {
+        lock (_turnOutputGate)
+        {
+            if (!_bracketedPasteEnabled)
+                return;
+            TerminalStatusWriter.WriteRaw(RenderConsole, DisableBracketedPaste);
+            _bracketedPasteEnabled = false;
+        }
+    }
+
+    /// <summary>
+    /// Erases the live interactive prompt rows and any above-prompt idle status bar cleanly before
+    /// handing the terminal over to an external editor (<c>Ctrl+E</c>).
+    /// </summary>
+    internal void ClearReplPromptForExternalEditor(int renderedRows, int cursorRow)
+    {
+        lock (_turnOutputGate)
+        {
+            var rows = Math.Max(1, renderedRows);
+            var sb = new StringBuilder();
+            sb.Append(AnsiReset);
+            if (cursorRow > 0)
+                sb.Append($"\u001b[{cursorRow}A");
+            sb.Append('\r');
+            for (var r = 0; r < rows; r++)
+            {
+                if (r > 0)
+                    sb.Append("\n\r");
+                sb.Append(EraseEntireLine);
+            }
+            if (rows > 1)
+                sb.Append($"\u001b[{rows - 1}A");
+            sb.Append('\r');
+            if (_replPromptHasStatusBar)
+                sb.Append(MoveUpOneRow + "\r" + EraseEntireLine);
+
+            TerminalStatusWriter.WriteRaw(RenderConsole, sb.ToString());
+            _replInputStyled = false;
+            _replPromptHasStatusBar = false;
         }
     }
 
@@ -1151,6 +1222,16 @@ public sealed class ConsoleUi
         lock (_turnOutputGate)
             CursorVisibility.ReleaseTurn();
     }
+
+    /// <summary>
+    /// True when the interactive REPL line editor (bracketed paste, <c>Ctrl+E</c>, word editing,
+    /// prompt history) can own the terminal. Callers also check <c>!Console.IsInputRedirected</c>
+    /// and <c>!Console.IsOutputRedirected</c> so piped stdin stays on <c>ReadReplLine</c>.
+    /// </summary>
+    internal bool CanUseInteractiveReplEditor =>
+        EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw &&
+        (StatusInteractiveOverride ?? RenderConsole.Profile.Capabilities.Interactive) &&
+        RenderConsole.Profile.Capabilities.Ansi;
 
     /// <summary>
     /// True when the REPL input row can use a dark-navy background. Raw/redirected output,
@@ -1212,6 +1293,11 @@ public sealed class ConsoleUi
     {
         lock (_turnOutputGate)
         {
+            if (_bracketedPasteEnabled)
+            {
+                TerminalStatusWriter.WriteRaw(RenderConsole, DisableBracketedPaste);
+                _bracketedPasteEnabled = false;
+            }
             ResetReplInputStyleCore(clearSubmittedLine: false, lineSubmitted: false);
             if (EnableCursorVisibility && CursorVisibility.Enabled)
                 CursorVisibility.Restore();
