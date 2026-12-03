@@ -819,7 +819,8 @@ internal static class Program
     /// <summary>
     /// Silently replaces the managed session's <c>latest.json</c> after a completed turn and
     /// appends a bounded turn event. Errors are reported through widgets but never turn a
-    /// successful agent response into a crash. Finalizers pass no user input and only save state.
+    /// successful agent response into a crash. Finalizers pass no user input and only save state,
+    /// leaving the session's recorded model unchanged because no turn ran.
     /// </summary>
     private static async Task SaveLatestAsync(
         ConsoleUi ui,
@@ -831,7 +832,7 @@ internal static class Program
             return;
         try
         {
-            await sessions.SaveLatestAsync(session).ConfigureAwait(false);
+            await sessions.SaveLatestAsync(session, recordLiveModel: userInput is not null).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsSessionWriteError(ex))
         {

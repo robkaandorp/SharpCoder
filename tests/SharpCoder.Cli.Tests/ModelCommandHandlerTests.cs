@@ -24,6 +24,7 @@ public class ModelCommandHandlerTests
         public int RetainTokens { get; set; } = 16_000;
         public bool NextSwitchReturns { get; set; } = true;
         public Exception? SwitchException { get; set; }
+        public Action<string>? AfterRecord { get; set; }
         public ModelCommandHandler Handler { get; }
 
         public Harness(bool withDelegates = true)
@@ -63,6 +64,7 @@ public class ModelCommandHandlerTests
                 recordChange: (setting, previous, current, _) =>
                 {
                     Recorded.Add((setting, previous, current));
+                    AfterRecord?.Invoke(setting);
                     return Task.CompletedTask;
                 },
                 markLive: LiveKeys.Add);
@@ -168,6 +170,24 @@ public class ModelCommandHandlerTests
     }
 
     [Fact]
+    public async Task HandleModelAsync_CancelledDuringRecording_KeepsModelAndReasoningTogether()
+    {
+        // Ctrl+C arriving after the model switch committed must not skip the reasoning half of
+        // the command or report a cancellation for a change that is already live.
+        using var cts = new CancellationTokenSource();
+        var h = new Harness { AfterRecord = setting => { if (setting == "model") cts.Cancel(); } };
+
+        await h.Handler.HandleModelAsync("gpt-5 low", cts.Token);
+
+        Assert.Equal([ReasoningEffortLevel.Low], h.ReasoningRequests);
+        Assert.Equal("gpt-5", h.Settings.Current.ConfiguredModel);
+        Assert.Equal(ReasoningEffortLevel.Low, h.Settings.Current.Reasoning);
+        Assert.Equal([("model", "copilot/test", "gpt-5"), ("reasoning", "high", "low")], h.Recorded);
+        Assert.Contains("model: gpt-5 · reasoning: low", h.Console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("cancelled", h.Console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task HandleModelAsync_WithoutSwitchDelegate_ReportsUnavailable()
     {
         var h = new Harness(withDelegates: false);
@@ -244,7 +264,7 @@ public class ModelCommandHandlerTests
         Assert.Contains("model.context-tokens", h.LiveKeys);
         Assert.Equal(("context-window", "1000000", expected.ToString(System.Globalization.CultureInfo.InvariantCulture)),
             Assert.Single(h.Recorded));
-        Assert.DoesNotContain("compacted at the start of the next turn", h.Console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("evaluated at the start of the next turn", h.Console.Output, StringComparison.Ordinal);
         Assert.DoesNotContain("smaller than", h.Console.Output, StringComparison.Ordinal);
     }
 
@@ -274,14 +294,16 @@ public class ModelCommandHandlerTests
     }
 
     [Fact]
-    public async Task HandleContextWindowAsync_ContextAboveNewCompactionPoint_ReportsNextTurnCompaction()
+    public async Task HandleContextWindowAsync_ContextAboveNewCompactionPoint_ReportsNextTurnEvaluation()
     {
         var h = new Harness { ContextTokens = 170_000 };
 
         await h.Handler.HandleContextWindowAsync("200k", TestContext.Current.CancellationToken);
 
+        // The next turn only evaluates compaction; the compactor may still decide there is
+        // nothing to summarize, so the command must not promise a compaction.
         Assert.Contains(
-            "current context is about 170,000 tokens; it will be compacted at the start of the next turn, or run /compact now",
+            "current context is about 170,000 tokens; compaction will be evaluated at the start of the next turn, or run /compact now",
             h.Console.Output, StringComparison.Ordinal);
         Assert.DoesNotContain("smaller than the current context", h.Console.Output, StringComparison.Ordinal);
     }
@@ -295,6 +317,7 @@ public class ModelCommandHandlerTests
 
         Assert.Equal([150_000], h.ContextWindowRequests);
         Assert.Contains("smaller than the current context (about 170,000 tokens)", h.Diagnostics.ToString(), StringComparison.Ordinal);
+        Assert.Contains("compaction will be evaluated at the start of the next turn", h.Diagnostics.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -305,8 +328,20 @@ public class ModelCommandHandlerTests
         await h.Handler.HandleContextWindowAsync("8k", TestContext.Current.CancellationToken);
 
         Assert.Equal([8_000], h.ContextWindowRequests);
-        Assert.Contains("smaller than the 16,000 retained tokens", h.Diagnostics.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain("compacted at the start of the next turn", h.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("smaller than the 16,000-token retain budget (--retain-tokens)", h.Diagnostics.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("evaluated at the start of the next turn", h.Console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("evaluated at the start of the next turn", h.Diagnostics.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HandleContextWindowAsync_EmptyHistory_ReportsNoCompaction()
+    {
+        var h = new Harness { ContextTokens = 0 };
+
+        await h.Handler.HandleContextWindowAsync("200k", TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain("compaction", h.Console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("compaction", h.Diagnostics.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

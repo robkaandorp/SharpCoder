@@ -186,7 +186,13 @@ internal sealed class SessionManager : IDisposable
     }
 
     /// <summary>Atomically replaces the current transcript and updates the manifest timestamp.</summary>
-    public async Task SaveLatestAsync(AgentSession session, CancellationToken ct = default)
+    /// <param name="recordLiveModel">
+    /// Pass <see langword="true"/> after the session used the live model for a turn. The model
+    /// setting is process-wide, so a session opened or resumed while another model was selected
+    /// must record the model it actually ran with; <c>false</c> (a plain finalize) keeps the
+    /// recorded model unchanged.
+    /// </param>
+    public async Task SaveLatestAsync(AgentSession session, CancellationToken ct = default, bool recordLiveModel = false)
     {
         if (!HistoryEnabled || _active?.LatestPath is null || _active.Manifest is null)
             return;
@@ -194,6 +200,8 @@ internal sealed class SessionManager : IDisposable
             throw new InvalidOperationException("The active managed session no longer matches the agent session.");
 
         await SessionFileWriter.SaveAtomicAsync(session, _active.LatestPath, ct).ConfigureAwait(false);
+        if (recordLiveModel)
+            StampLiveModel(_active.Manifest);
         _active.Manifest.UpdatedAt = _utcNow();
         await AtomicFile.WriteJsonAsync(_active.ManifestPath!, _active.Manifest, SessionJson.Options, ct)
             .ConfigureAwait(false);
@@ -1281,10 +1289,23 @@ internal sealed class SessionManager : IDisposable
     private bool CanWriteMetadata() =>
         HistoryEnabled && _active?.Manifest is not null && _active.Info.Directory is not null;
 
+    /// <summary>
+    /// Sets the manifest's model to the model currently selected in the REPL (the startup model
+    /// when no <c>/model</c> switch happened). No-op when no live model supplier is configured.
+    /// </summary>
+    private void StampLiveModel(SessionManifest manifest)
+    {
+        if (LiveModel is { } live)
+            manifest.Model = live() ?? _options.Model;
+    }
+
     private async Task WritePendingCheckpointAsync(CompactionCheckpoint checkpoint)
     {
         var active = _active!;
         var manifest = active.Manifest!;
+        // Compaction runs on the live model; stamp it first so the pending/compacted rows below
+        // and the manifest write that follows name the model that performed the compaction.
+        StampLiveModel(manifest);
         if (_pendingCheckpointNumber is { } stale)
         {
             await AppendAbortedAsync(

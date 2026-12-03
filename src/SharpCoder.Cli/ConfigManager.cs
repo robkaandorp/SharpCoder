@@ -58,10 +58,14 @@ internal sealed class ConfigManager
     public void MarkLive(string key) => _liveKeys.Add(key);
 
     /// <summary>Model name from the live settings when present, else from the startup options.</summary>
-    private string? LiveModelName => _settings?.Current.ConfiguredModel ?? _options.Model;
+    private string? LiveModelName => _settings is null ? _options.Model : _settings.Current.ConfiguredModel;
 
-    /// <summary>Reasoning level from the live settings when present, else from the startup options.</summary>
-    private ReasoningEffort? LiveReasoning => _settings?.Current.Reasoning ?? _options.ReasoningEffort;
+    /// <summary>
+    /// Reasoning level from the live settings when present, else from the startup options. With live
+    /// settings a <see langword="null"/> level is an explicit reset to the provider default
+    /// (<c>/reasoning default</c>) and must not fall back to the startup value.
+    /// </summary>
+    private ReasoningEffort? LiveReasoning => _settings is null ? _options.ReasoningEffort : _settings.Current.Reasoning;
 
     /// <summary>Context window to show: the startup value without live settings, else null while the default is in effect.</summary>
     private int? DisplayContextTokens => _settings is null

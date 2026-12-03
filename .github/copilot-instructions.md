@@ -240,11 +240,19 @@ description in sync; never expose a model-controlled bypass.
   of the immutable `CliOptions`. `/model` goes through `AgentFactory.SwitchModelAsync`, which
   builds the new `IChatClient` first (provider prefix + credential validation), then rebuilds
   `CodingAgent` over the same `AgentOptions` and disposes the previous client; the model name
-  is accepted as given (no provider catalog check). `Program` must read `factory.Agent`
+  is accepted as given (no provider catalog check); `AgentFactory.IsSameModel` compares the
+  request with the active model by provider and model id, so an equivalent spelling is a
+  no-op that keeps the existing client. Once `SwitchModelAsync` returns the change is
+  committed: `ModelCommandHandler` applies the model and any reasoning level together and
+  records the `settings_changed` rows afterwards without honouring cancellation.
+  `ConfigManager` must distinguish "no live settings" from a live `null` reasoning level (an
+  explicit reset by `/reasoning default`). `Program` must read `factory.Agent`
   before every turn, never cache a `CodingAgent` across the REPL. Settings are never written
   to `config.yaml` automatically (`/config save` only), apply to every session switched to,
   and with managed history add one bounded `settings_changed` row via
-  `SessionManager.RecordSettingsChangeAsync`, which also updates `session.json`'s model.
+  `SessionManager.RecordSettingsChangeAsync`. A session's `session.json` records the live
+  model only after it ran a turn (`SaveLatestAsync` with `recordLiveModel`) or a compaction,
+  never merely because the session was opened or resumed.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only

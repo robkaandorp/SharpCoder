@@ -66,12 +66,12 @@ public sealed class AgentFactory : IAsyncDisposable
     /// then rebuilt over the same <see cref="AgentOptions"/>, so tools, sandbox, custom
     /// instructions and callbacks are preserved. The model name itself is accepted as given:
     /// a model id the provider rejects surfaces as a provider error on the next turn.
-    /// Returns <see langword="false"/> when the resolved model is already active and
-    /// nothing was rebuilt.
+    /// Returns <see langword="false"/> when the request names the model that is already
+    /// active (compared by provider and model id, so an equivalent spelling such as a bare
+    /// name under the current <c>LLM_PROVIDER</c> is a no-op) and nothing was rebuilt.
     /// </summary>
     internal async Task<bool> SwitchModelAsync(string? model, CancellationToken ct = default)
     {
-        _ = ct;
         if (_agent is null || _agentOptions is null)
             throw new InvalidOperationException("Agent has not been created yet.");
 
@@ -80,6 +80,9 @@ public sealed class AgentFactory : IAsyncDisposable
         string? resolved;
         try
         {
+            // Cancellation is honoured only up to here: nothing has been replaced yet, so the
+            // caller still holds a usable agent and the spare client is released.
+            ct.ThrowIfCancellationRequested();
             resolved = ResolveClientModel(newClient, requested);
         }
         catch
@@ -88,13 +91,14 @@ public sealed class AgentFactory : IAsyncDisposable
             throw;
         }
 
-        var sameModel = string.Equals(resolved, _resolvedModel, StringComparison.Ordinal);
-        if (sameModel)
+        if (IsSameModel(_resolvedModel, requested))
         {
             (newClient as IDisposable)?.Dispose();
             return false;
         }
 
+        // Commit point: from here the new model is live and the cancellation token is ignored,
+        // so Ctrl+C cannot leave the process between two models.
         // Build the replacement before disposing the current pair: nothing after this line
         // can fail, so the REPL is never left without a usable agent.
         var newAgent = new CodingAgent(newClient, _agentOptions);
@@ -442,6 +446,23 @@ public sealed class AgentFactory : IAsyncDisposable
         return trimmedModel.StartsWith(provider + "/", StringComparison.OrdinalIgnoreCase)
             ? trimmedModel
             : $"{provider}/{trimmedModel}";
+    }
+
+    /// <summary>
+    /// Whether a <c>/model</c> request names the model that is already active. Both sides are
+    /// resolved to a provider and a model id exactly as <see cref="ChatClientFactory.Create"/>
+    /// would: a recognized prefix wins, otherwise <c>LLM_PROVIDER</c> applies. The provider is
+    /// compared case-insensitively (the factory lowercases it); the model id is kept as given,
+    /// including any further slashes, because providers may treat ids as case-sensitive.
+    /// </summary>
+    internal static bool IsSameModel(string? active, string? requested)
+    {
+        if (string.IsNullOrWhiteSpace(requested))
+            return active is null;
+        var (activeProvider, activeModel) = ChatClientFactory.ParseProviderAndModel(active);
+        var (requestedProvider, requestedModel) = ChatClientFactory.ParseProviderAndModel(requested);
+        return string.Equals(activeProvider, requestedProvider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(activeModel, requestedModel, StringComparison.Ordinal);
     }
 
     /// <summary>Prints the resolved configuration table, including managed-session details.</summary>

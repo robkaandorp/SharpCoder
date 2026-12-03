@@ -95,15 +95,22 @@ internal sealed class ModelCommandHandler(
             return;
         }
 
-        _markLive?.Invoke("model.name");
-        if (switched)
-            await RecordAsync("model", previous.DisplayModel, _settings.Current.DisplayModel, ct).ConfigureAwait(false);
-
+        // Commit point: once the switch returns, the model is live. Apply the optional reasoning
+        // level before anything else so the two always change together, and only then record the
+        // change. Recording is best-effort and ignores cancellation: a Ctrl+C here must not
+        // report "cancelled" for a model that is already active or leave half of the pair applied.
         if (parts.Length == 2)
         {
-            await ApplyReasoningAsync(reasoning, previous.Reasoning, ct).ConfigureAwait(false);
+            ApplyReasoning(reasoning);
             _markLive?.Invoke("model.reasoning");
         }
+
+        _markLive?.Invoke("model.name");
+        if (switched)
+            await RecordAsync("model", previous.DisplayModel, _settings.Current.DisplayModel).ConfigureAwait(false);
+        if (parts.Length == 2)
+            await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous.Reasoning),
+                RuntimeModelSettings.FormatReasoning(reasoning)).ConfigureAwait(false);
 
         ShowModel(switched ? null : "model unchanged");
     }
@@ -136,8 +143,10 @@ internal sealed class ModelCommandHandler(
         }
 
         var previous = _settings.Current.Reasoning;
-        await ApplyReasoningAsync(level, previous, ct).ConfigureAwait(false);
+        ApplyReasoning(level);
         _markLive?.Invoke("model.reasoning");
+        await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous),
+            RuntimeModelSettings.FormatReasoning(level)).ConfigureAwait(false);
         _ui.Info($"reasoning: {RuntimeModelSettings.FormatReasoning(_settings.Current.Reasoning)}");
     }
 
@@ -182,35 +191,36 @@ internal sealed class ModelCommandHandler(
         _setContextWindow(tokens);
         _markLive?.Invoke("model.context-tokens");
         await RecordAsync("context-window", previous.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            tokens.ToString(System.Globalization.CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
+            tokens.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
         ShowContextWindow(tokens);
 
+        // The compactor decides at the start of the next turn, using its own token estimate and
+        // its minimum-history rule, so this only reports that the context is near or above the
+        // new compaction point; it never compacts by itself and cannot promise a compaction.
         var context = _currentContextTokens?.Invoke() ?? 0;
         var compactAt = (long)(tokens * (_compactionThreshold?.Invoke() ?? ConsoleUi.DefaultCompactionThreshold));
         if (tokens <= context)
         {
             _ui.Warning($"the context window ({tokens.ToString("n0")}) is smaller than the current context " +
-                $"(about {context.ToString("n0")} tokens); it will be compacted at the start of the next turn, or run /compact now.");
+                $"(about {context.ToString("n0")} tokens); compaction will be evaluated at the start of the next turn, or run /compact now.");
         }
         else if (context >= compactAt)
         {
-            _ui.Info($"current context is about {context.ToString("n0")} tokens; it will be compacted at the start of the next turn, or run /compact now.");
+            _ui.Info($"current context is about {context.ToString("n0")} tokens; compaction will be evaluated at the start of the next turn, or run /compact now.");
         }
 
         if (_retainTokens?.Invoke() is { } retain && tokens < retain)
         {
-            _ui.Warning($"the context window is smaller than the {retain.ToString("n0")} retained tokens; compaction may not free enough space.");
+            _ui.Warning($"the context window is smaller than the {retain.ToString("n0")}-token retain budget (--retain-tokens); compaction may not free enough space.");
         }
     }
 
-    private async Task ApplyReasoningAsync(ReasoningEffort? level, ReasoningEffort? previous, CancellationToken ct)
+    private void ApplyReasoning(ReasoningEffort? level)
     {
         if (_setReasoning is not null)
             _setReasoning(level);
         else
             _settings.SetReasoning(level);
-        await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous),
-            RuntimeModelSettings.FormatReasoning(level), ct).ConfigureAwait(false);
     }
 
     private void ShowModel(string? note = null)
@@ -226,8 +236,12 @@ internal sealed class ModelCommandHandler(
     private void ShowContextWindow(int tokens)
         => _ui.Info($"context window: {tokens.ToString("n0")} tokens (compacts at ~{(long)(tokens * (_compactionThreshold?.Invoke() ?? ConsoleUi.DefaultCompactionThreshold)):n0})");
 
-    private Task RecordAsync(string setting, string? previous, string? current, CancellationToken ct)
-        => _recordChange is null ? Task.CompletedTask : _recordChange(setting, previous, current, ct);
+    /// <summary>
+    /// Appends the session event for an applied change. The live setting is already changed, so
+    /// this is best-effort bookkeeping and deliberately ignores the command's cancellation.
+    /// </summary>
+    private Task RecordAsync(string setting, string? previous, string? current)
+        => _recordChange is null ? Task.CompletedTask : _recordChange(setting, previous, current, CancellationToken.None);
 
     private static string[] Split(string? arg)
         => string.IsNullOrWhiteSpace(arg) ? [] : arg.Split(' ', StringSplitOptions.RemoveEmptyEntries);

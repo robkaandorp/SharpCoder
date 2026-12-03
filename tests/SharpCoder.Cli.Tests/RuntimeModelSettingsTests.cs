@@ -147,6 +147,98 @@ public class RuntimeModelSettingsTests
     }
 
     [Fact]
+    public async Task SwitchModelAsync_EquivalentSpelling_IsANoOp()
+    {
+        // The same provider and model id under a different spelling must not rebuild the agent,
+        // which would discard the client's state for no reason.
+        var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "ollama-local/a", "task"])!;
+        var clients = new List<TrackingClient>();
+        await using var factory = CreateFactory(options, clients);
+        var settings = new RuntimeModelSettings(options);
+        factory.ModelSettings = settings;
+        var (first, _) = await factory.CreateAsync();
+
+        foreach (var equivalent in new[] { "OLLAMA-LOCAL/a", "ollama-local/a" })
+        {
+            Assert.False(await factory.SwitchModelAsync(equivalent, TestContext.Current.CancellationToken));
+        }
+
+        Assert.Same(first, factory.Agent);
+        Assert.False(clients[0].Disposed);
+        Assert.Equal(3, clients.Count);
+        Assert.All(clients.Skip(1), client => Assert.True(client.Disposed));
+        Assert.Equal("ollama-local/a", settings.Current.ConfiguredModel);
+
+        // A different model id, or the same id on another provider, is a real switch.
+        Assert.True(await factory.SwitchModelAsync("ollama-local/b", TestContext.Current.CancellationToken));
+        Assert.True(await factory.SwitchModelAsync("github/a", TestContext.Current.CancellationToken));
+        Assert.NotSame(first, factory.Agent);
+    }
+
+    [Fact]
+    public async Task SwitchModelAsync_BareNameUnderCurrentProvider_IsANoOp()
+    {
+        var originalProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
+        try
+        {
+            Environment.SetEnvironmentVariable("LLM_PROVIDER", "ollama-local");
+            var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "ollama-local/a", "task"])!;
+            var clients = new List<TrackingClient>();
+            await using var factory = CreateFactory(options, clients);
+            var (first, _) = await factory.CreateAsync();
+
+            Assert.False(await factory.SwitchModelAsync("a", TestContext.Current.CancellationToken));
+            Assert.Same(first, factory.Agent);
+            Assert.False(clients[0].Disposed);
+            Assert.True(clients[1].Disposed);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LLM_PROVIDER", originalProvider);
+        }
+    }
+
+    [Theory]
+    [InlineData("ollama-local/org/model", "org/model", true)]
+    [InlineData("ollama-local/org/model", "github/org/model", false)]
+    [InlineData("ollama-local/a", "A", false)]
+    [InlineData(null, null, true)]
+    public void IsSameModel_ComparesProviderAndModelId(string? active, string? requested, bool expected)
+    {
+        var originalProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
+        try
+        {
+            Environment.SetEnvironmentVariable("LLM_PROVIDER", "ollama-local");
+            Assert.Equal(expected, AgentFactory.IsSameModel(active, requested));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LLM_PROVIDER", originalProvider);
+        }
+    }
+
+    [Fact]
+    public async Task SwitchModelAsync_CancelledBeforeCommit_LeavesCurrentAgentAndClientUsable()
+    {
+        var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "copilot/a", "task"])!;
+        var clients = new List<TrackingClient>();
+        await using var factory = CreateFactory(options, clients);
+        var settings = new RuntimeModelSettings(options);
+        factory.ModelSettings = settings;
+        var (first, _) = await factory.CreateAsync();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => factory.SwitchModelAsync("copilot/b", cts.Token));
+
+        Assert.Same(first, factory.Agent);
+        Assert.False(clients[0].Disposed);
+        Assert.True(clients[1].Disposed);
+        Assert.Equal("copilot/a", settings.Current.ConfiguredModel);
+    }
+
+    [Fact]
     public async Task SwitchModelAsync_FactoryThrows_LeavesCurrentAgentAndClientUsable()
     {
         var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "copilot/a", "task"])!;
@@ -281,6 +373,47 @@ public class RuntimeModelSettingsTests
     }
 
     [Fact]
+    public void ConfigManager_AfterReasoningDefault_ShowsAndSavesTheReset()
+    {
+        // `/reasoning default` is an explicit reset; it must not fall back to the startup level
+        // from --reasoning / config.yaml when displayed or saved.
+        using var dir = new TempDir();
+        var configPath = System.IO.Path.Combine(dir.Path, "config.yaml");
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var options = new CliOptions { ConfigPath = configPath, ReasoningEffort = ReasoningEffortLevel.High };
+        var settings = new RuntimeModelSettings(options);
+        var manager = new ConfigManager(options, ui, new ConfigLoadResult(configPath, dir.Path, null), [], settings: settings);
+
+        settings.SetReasoning(null);
+        manager.MarkLive("model.reasoning");
+        manager.Show();
+        manager.Save(null);
+
+        Assert.Contains("provider default", console.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("high", console.Output, StringComparison.Ordinal);
+        // The reset leaves no reasoning level to persist: every remaining value is a default.
+        Assert.Equal(string.Empty, File.ReadAllText(configPath));
+    }
+
+    [Fact]
+    public void ConfigManager_WithoutLiveSettings_StillShowsTheStartupReasoning()
+    {
+        using var dir = new TempDir();
+        var configPath = System.IO.Path.Combine(dir.Path, "config.yaml");
+        var console = TestConsoleFactory.Create(width: 200);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var options = new CliOptions { ConfigPath = configPath, ReasoningEffort = ReasoningEffortLevel.High };
+        var manager = new ConfigManager(options, ui, new ConfigLoadResult(configPath, dir.Path, null), []);
+
+        manager.Show();
+        manager.Save(null);
+
+        Assert.Contains("high", console.Output, StringComparison.Ordinal);
+        Assert.Equal("high", ConfigFile.Deserialize(File.ReadAllText(configPath))!.Model!.Reasoning);
+    }
+
+    [Fact]
     public async Task RecordSettingsChangeAsync_WritesEventRow_UpdatesManifest_AndSkipsOtherSettings()
     {
         using var root = new SessionTestRoot();
@@ -336,6 +469,31 @@ public class RuntimeModelSettingsTests
         var manifest = JsonSerializer.Deserialize<SessionManifest>(
             File.ReadAllText(Path.Combine(created.Directory!, "session.json")), SessionJson.Options)!;
         Assert.Equal("ollama-local/llama3", manifest.Model);
+    }
+
+    [Fact]
+    public async Task SaveLatestAsync_AfterATurn_RecordsTheLiveModel_PlainFinalizeKeepsIt()
+    {
+        using var root = new SessionTestRoot();
+        var options = root.Options();
+        using var manager = new SessionManager(root.Home(), options, "test-version")
+        {
+            LiveModel = () => "ollama-local/a",
+        };
+        var active = await manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+
+        // The user switches the model, then opens an older session that still records its
+        // original model: opening (and finalizing without a turn) must not rewrite it.
+        manager.LiveModel = () => "ollama-local/b";
+        await manager.SaveLatestAsync(active.Session, TestContext.Current.CancellationToken);
+        Assert.Equal("ollama-local/a", ReadManifestModel(active));
+
+        await manager.SaveLatestAsync(active.Session, TestContext.Current.CancellationToken, recordLiveModel: true);
+        Assert.Equal("ollama-local/b", ReadManifestModel(active));
+
+        static string? ReadManifestModel(ManagedSession session) =>
+            JsonSerializer.Deserialize<SessionManifest>(
+                File.ReadAllText(Path.Combine(session.Directory!, "session.json")), SessionJson.Options)!.Model;
     }
 
     [Fact]
