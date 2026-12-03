@@ -697,7 +697,9 @@ internal static class Program
             sessionName,
             Math.Max(0, contextTokens),
             options.ContextTokens ?? CliOptions.DefaultContextTokens,
-            ConsoleUi.DefaultCompactionThreshold);
+            ConsoleUi.DefaultCompactionThreshold,
+            // No bash tool means no container is ever started, so the bar reports host execution.
+            options.EnableBash ? options.Sandbox : SandboxMode.Off);
     }
 
     /// <summary>

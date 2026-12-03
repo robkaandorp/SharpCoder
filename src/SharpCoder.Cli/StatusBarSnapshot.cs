@@ -8,6 +8,9 @@ namespace SharpCoder.Cli;
 /// composition root at safe session-owning boundaries so session switches, token accounting,
 /// model settings and activity changes are reflected without adding rendering hooks to the core
 /// library or enumerating <see cref="AgentSession.MessageHistory"/> from a background heartbeat.
+/// <see cref="Sandbox"/> is the effective sandbox mode: <see cref="SandboxMode.Off"/> when tools
+/// run on the host (or when bash is disabled so no container is started), otherwise the
+/// configured container mode.
 /// </summary>
 internal sealed record StatusBarSnapshot(
     string Model,
@@ -16,6 +19,7 @@ internal sealed record StatusBarSnapshot(
     long ContextTokens,
     int MaxContextTokens,
     double CompactionThreshold,
+    SandboxMode Sandbox = SandboxMode.Off,
     string Activity = "idle",
     TimeSpan? ActivityElapsed = null)
 {

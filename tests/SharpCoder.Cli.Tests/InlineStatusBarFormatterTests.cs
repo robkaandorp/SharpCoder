@@ -9,6 +9,7 @@ public class InlineStatusBarFormatterTests
     private const string TrueColorBackground = "\u001b[48;2;24;34;48m";
     private const string EightBitBackground = "\u001b[48;5;236m";
     private const string Good = "\u001b[38;5;10m";
+    private const string Dim = "\u001b[38;5;244m";
     private const string Warn = "\u001b[38;5;11m";
     private const string Bad = "\u001b[38;5;9m";
 
@@ -27,7 +28,7 @@ public class InlineStatusBarFormatterTests
         Assert.DoesNotContain('\r', output);
 
         var plain = StripAnsi(output);
-        Assert.StartsWith(" copilot/test (high) │ review-1 │ idle", plain, StringComparison.Ordinal);
+        Assert.StartsWith(" copilot/test (high) │ \u25A1 host │ review-1 │ idle", plain, StringComparison.Ordinal);
         Assert.EndsWith("ctx 12k/100k (12%) ", plain, StringComparison.Ordinal);
         Assert.Equal(99, ToolDisplayFormatters.CellWidth(plain));
     }
@@ -91,6 +92,53 @@ public class InlineStatusBarFormatterTests
         Assert.DoesNotContain('\n', output);
         Assert.DoesNotContain('\r', output);
         var plain = StripAnsi(output);
+        Assert.True(ToolDisplayFormatters.CellWidth(plain) <= 39,
+            $"bar wrapped: {ToolDisplayFormatters.CellWidth(plain)} cells");
+    }
+
+    [Theory]
+    [InlineData(SandboxMode.Container, "\u25A3 container")]
+    [InlineData(SandboxMode.Docker, "\u25A3 docker")]
+    [InlineData(SandboxMode.Podman, "\u25A3 podman")]
+    public void Format_SandboxEnabled_ShowsFilledBoxModeBetweenModelAndSessionInGoodColor(
+        SandboxMode sandbox, string expected)
+    {
+        var output = InlineStatusBarFormatter.Format(Snapshot() with { Sandbox = sandbox }, 100, ColorSystem.TrueColor)!;
+
+        var plain = StripAnsi(output);
+        Assert.StartsWith($" copilot/test (high) │ {expected} │ review-1 │ idle", plain, StringComparison.Ordinal);
+        Assert.Equal(99, ToolDisplayFormatters.CellWidth(plain));
+        Assert.Contains(Good + expected, output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_SandboxDisabled_ShowsEmptyBoxHostInDimColor()
+    {
+        var output = InlineStatusBarFormatter.Format(Snapshot() with { Sandbox = SandboxMode.Off }, 100, ColorSystem.TrueColor)!;
+
+        var plain = StripAnsi(output);
+        Assert.StartsWith(" copilot/test (high) │ \u25A1 host │ review-1 │ idle", plain, StringComparison.Ordinal);
+        Assert.Contains(Dim + "\u25A1 host", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Format_NarrowConsole_DropsSandboxIndicatorBeforeRightHandContextMetric()
+    {
+        // A very long model name forces the most compact left segment, which keeps only the
+        // activity; the sandbox indicator must never push the bar past the spare cell.
+        var snapshot = Snapshot() with
+        {
+            Model = new string('m', 20),
+            Reasoning = null,
+            SessionName = new string('s', 20),
+            Sandbox = SandboxMode.Docker,
+        };
+
+        var output = InlineStatusBarFormatter.Format(snapshot, 40, ColorSystem.TrueColor)!;
+
+        var plain = StripAnsi(output);
+        Assert.Contains("idle", plain, StringComparison.Ordinal);
+        Assert.Contains("ctx", plain, StringComparison.Ordinal);
         Assert.True(ToolDisplayFormatters.CellWidth(plain) <= 39,
             $"bar wrapped: {ToolDisplayFormatters.CellWidth(plain)} cells");
     }

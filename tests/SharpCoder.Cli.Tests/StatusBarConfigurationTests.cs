@@ -170,6 +170,32 @@ public class StatusBarConfigurationTests
         Assert.Equal("ephemeral", snapshot.SessionName);
     }
 
+    [Theory]
+    [InlineData(SandboxMode.Off)]
+    [InlineData(SandboxMode.Container)]
+    [InlineData(SandboxMode.Docker)]
+    [InlineData(SandboxMode.Podman)]
+    public void BuildStatusBarSnapshot_ReportsConfiguredSandboxMode(SandboxMode sandbox)
+    {
+        var snapshot = Program.BuildStatusBarSnapshot(
+            new CliOptions { Sandbox = sandbox, EnableBash = true },
+            null,
+            null);
+
+        Assert.Equal(sandbox, snapshot.Sandbox);
+    }
+
+    [Fact]
+    public void BuildStatusBarSnapshot_SandboxWithoutBashTool_ReportsHostExecution()
+    {
+        var snapshot = Program.BuildStatusBarSnapshot(
+            new CliOptions { Sandbox = SandboxMode.Docker, EnableBash = false },
+            null,
+            null);
+
+        Assert.Equal(SandboxMode.Off, snapshot.Sandbox);
+    }
+
     [Fact]
     public void StatusBarSnapshotCache_CurrentNeverEnumeratesMessageHistoryAndTracksLiveTokens()
     {

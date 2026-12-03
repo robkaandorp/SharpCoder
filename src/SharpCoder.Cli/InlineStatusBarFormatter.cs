@@ -110,6 +110,8 @@ internal static class InlineStatusBarFormatter
             if (level < 1 && reasoning.Length > 0)
                 builder.Append(" (").Append(reasoning).Append(')');
             builder.Append(" │ ");
+            if (level < 3)
+                builder.Append(SandboxLabel(snapshot.Sandbox)).Append(" │ ");
             if (level < 2)
                 builder.Append(session).Append(" │ ");
             builder.Append(activity);
@@ -141,6 +143,12 @@ internal static class InlineStatusBarFormatter
                     .Append(" (").Append(reasoning).Append(')');
             }
             builder.Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+            if (level < 3)
+            {
+                builder.Append(Foreground(SandboxColor(snapshot.Sandbox), colorSystem))
+                    .Append(SandboxLabel(snapshot.Sandbox))
+                    .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+            }
             if (level < 2)
             {
                 builder.Append(Foreground(BarColor.Text, colorSystem)).Append(session)
@@ -161,6 +169,23 @@ internal static class InlineStatusBarFormatter
         snapshot.ActivityElapsed is { } elapsed
             ? " · " + ToolDisplayFormatters.Elapsed(elapsed)
             : string.Empty;
+
+    /// <summary>
+    /// Single-cell monospace glyph plus mode: a filled box (container) while sandboxed, an empty
+    /// box for direct host execution. Geometric shapes are used instead of emoji so every terminal
+    /// font renders them at a predictable width.
+    /// </summary>
+    private static string SandboxLabel(SandboxMode sandbox) => sandbox switch
+    {
+        SandboxMode.Off => "\u25A1 host",
+        SandboxMode.Container => "\u25A3 container",
+        SandboxMode.Docker => "\u25A3 docker",
+        SandboxMode.Podman => "\u25A3 podman",
+        _ => "\u25A3 sandbox",
+    };
+
+    private static BarColor SandboxColor(SandboxMode sandbox) =>
+        sandbox == SandboxMode.Off ? BarColor.Dim : BarColor.Good;
 
     private static string Clean(string? text, string fallback)
     {
