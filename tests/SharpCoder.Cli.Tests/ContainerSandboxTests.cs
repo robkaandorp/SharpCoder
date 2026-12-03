@@ -459,11 +459,127 @@ public sealed class ContainerSandboxTests : IDisposable
     }
 
     [Fact]
+    public async Task ContainerSandbox_MissingDevContainerUser_FallsBackToHostUidAndWarns()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var warnings = new List<string>();
+        var runner = new FakeContainerProcessRunner((exe, args) => args[0] switch
+        {
+            "info" => new ContainerProcessResult(0, "linux\n", "", false),
+            "image" => new ContainerProcessResult(0, "[]", "", false),
+            "run" when args.Contains("--network") => new ContainerProcessResult(1, "", "id: 'vscode': no such user", false),
+            "run" => new ContainerProcessResult(0, "cid-user\n", "", false),
+            "exec" => new ContainerProcessResult(0, "/bin/bash\n", "", false),
+            _ => new ContainerProcessResult(0, "", "", false),
+        });
+
+        var devDir = Path.Combine(_workDir, ".devcontainer");
+        Directory.CreateDirectory(devDir);
+        File.WriteAllText(Path.Combine(devDir, "devcontainer.json"), """
+            {
+              "name": "Custom",
+              "image": "mcr.microsoft.com/dotnet/sdk:11.0",
+              "remoteUser": "vscode"
+            }
+            """);
+
+        var options = new CliOptions
+        {
+            WorkDirectory = _workDir,
+            EnableBash = true,
+            Sandbox = SandboxMode.Docker,
+        };
+
+        await using var sandbox = await ContainerSandbox.StartAsync(
+            options,
+            onWarning: warnings.Add,
+            runner: runner,
+            isLinuxHostOverride: true,
+            hostUidGidOverride: "1000:1000",
+            ct: ct);
+
+        // One throwaway probe container checks the passwd entry before the real container starts.
+        var probe = runner.Calls.Single(c => c.Args[0] == "run" && c.Args.Contains("--network"));
+        Assert.Equal(["run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", "mcr.microsoft.com/dotnet/sdk:11.0", "-c", "id 'vscode' >/dev/null 2>&1"], probe.Args);
+
+        var run = runner.Calls.Single(c => c.Args[0] == "run" && !c.Args.Contains("--network"));
+        Assert.DoesNotContain("vscode", run.Args);
+        Assert.Equal(["--user", "1000:1000"], run.Args.SkipWhile(a => a != "--user").Take(2));
+        Assert.Contains("user 'vscode' does not exist in image", warnings.Single(), StringComparison.Ordinal);
+        Assert.Contains("host uid:gid 1000:1000", warnings.Single(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ContainerSandbox_ExistingDevContainerUser_IsPassedToRunWithoutWarning()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var warnings = new List<string>();
+        var runner = new FakeContainerProcessRunner((exe, args) => args[0] switch
+        {
+            "info" => new ContainerProcessResult(0, "linux\n", "", false),
+            "image" => new ContainerProcessResult(0, "[]", "", false),
+            "run" when args.Contains("--network") => new ContainerProcessResult(0, "", "", false),
+            "run" => new ContainerProcessResult(0, "cid-user\n", "", false),
+            "exec" => new ContainerProcessResult(0, "/bin/bash\n", "", false),
+            _ => new ContainerProcessResult(0, "", "", false),
+        });
+
+        var devDir = Path.Combine(_workDir, ".devcontainer");
+        Directory.CreateDirectory(devDir);
+        File.WriteAllText(Path.Combine(devDir, "devcontainer.json"), """
+            { "image": "mcr.microsoft.com/devcontainers/dotnet:11.0", "containerUser": "vscode:vscode" }
+            """);
+
+        await using var sandbox = await ContainerSandbox.StartAsync(
+            new CliOptions { WorkDirectory = _workDir, EnableBash = true, Sandbox = SandboxMode.Docker },
+            onWarning: warnings.Add,
+            runner: runner,
+            isLinuxHostOverride: false,
+            ct: ct);
+
+        var run = runner.Calls.Single(c => c.Args[0] == "run" && !c.Args.Contains("--network"));
+        Assert.Equal(["--user", "vscode:vscode"], run.Args.SkipWhile(a => a != "--user").Take(2));
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public async Task ResolveImageUser_NumericSpecSkipsProbe_AndUnverifiedProbeKeepsRequestedUser()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var linux = new ContainerRuntimeProfile("docker", "docker", IsPodman: false, IsRootlessPodmanOnLinux: false, HostLinuxUidGid: "1000:1000", IsLinuxHost: true);
+        var noProbes = new FakeContainerProcessRunner((_, _) => new ContainerProcessResult(0, "", "", false));
+
+        Assert.Equal("1000:1000", await ContainerSandbox.ResolveImageUserAsync(linux, noProbes, "img", "1000:1000", null, ct));
+        Assert.Equal("0", await ContainerSandbox.ResolveImageUserAsync(linux, noProbes, "img", "0", null, ct));
+        Assert.Empty(noProbes.Calls);
+        Assert.Null(await ContainerSandbox.ResolveImageUserAsync(linux, noProbes, "img", null, null, ct));
+
+        // A timed-out or failed probe cannot prove the user is missing: keep it so the runtime decides.
+        var timedOut = new FakeContainerProcessRunner((_, _) => new ContainerProcessResult(null, "", "", TimedOut: true));
+        Assert.Equal("vscode", await ContainerSandbox.ResolveImageUserAsync(linux, timedOut, "img", "vscode", null, ct));
+
+        var throwing = new FakeContainerProcessRunner((_, _) => throw new InvalidOperationException("boom"));
+        Assert.Equal("vscode", await ContainerSandbox.ResolveImageUserAsync(linux, throwing, "img", "vscode", null, ct));
+
+        // Rootless Podman maps ids itself and never receives a named user.
+        var rootless = linux with { IsRootlessPodmanOnLinux = true };
+        Assert.Null(await ContainerSandbox.ResolveImageUserAsync(rootless, noProbes, "img", "vscode", null, ct));
+        Assert.Empty(noProbes.Calls);
+
+        // Missing user on a non-Linux host falls back to the image default user (no --user at all).
+        var warnings = new List<string>();
+        var missing = new FakeContainerProcessRunner((_, _) => new ContainerProcessResult(1, "", "", false));
+        Assert.Null(await ContainerSandbox.ResolveImageUserAsync(linux with { IsLinuxHost = false, HostLinuxUidGid = null }, missing, "img", "vscode", warnings.Add, ct));
+        Assert.Contains("the image's default user", warnings.Single(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StartupErrorHints_CoversDockerPodmanAndDevContainer()
     {
         Assert.NotNull(StartupErrorHints.For("Sandbox mode 'docker' was requested, but no healthy container runtime is available"));
         Assert.Contains("podman machine start", StartupErrorHints.For("podman: connection refused")!);
         Assert.Contains("--sandbox-image", StartupErrorHints.For("Invalid JSON in devcontainer.json")!);
+        Assert.Contains("remoteUser/containerUser", StartupErrorHints.For("docker: Error response from daemon: unable to find user vscode: no matching entries in passwd file")!);
     }
 
     [Fact]

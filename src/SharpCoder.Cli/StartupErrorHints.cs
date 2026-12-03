@@ -45,6 +45,14 @@ internal static class StartupErrorHints
         if (Contains(message, "WorkDirectory"))
             return "Check --workdir points to an existing directory.";
 
+        if (Contains(message, "no matching entries in passwd file") ||
+            Contains(message, "unable to find user") ||
+            Contains(message, "unable to find group"))
+        {
+            return "The devcontainer.json remoteUser/containerUser does not exist in the sandbox image; " +
+                "create it in the Dockerfile (USER) or remove the setting.";
+        }
+
         if (Contains(message, "podman"))
             return "Ensure Podman is installed and its machine/service is running (e.g. 'podman machine start'), or try --sandbox docker.";
 

@@ -271,6 +271,14 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         }
 
         // 4. Start one long-lived session container with hardened defaults.
+        var imageUser = await ResolveImageUserAsync(
+            runtime,
+            processRunner,
+            imageToRun!,
+            devContainerSpec?.RemoteUser,
+            onWarning,
+            ct).ConfigureAwait(false);
+
         onStatus?.Invoke($"Starting {runtime.RuntimeName} sandbox container ({imageDisplay})...");
         var runArgs = BuildRunArguments(
             runtime,
@@ -282,7 +290,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             devContainerSpec,
             nugetConfigHostPath: generatedNuGetConfigHostPath,
             nugetCacheHostDir: hostNuGetCacheDir,
-            enableHostGateway: nugetProxy is not null);
+            enableHostGateway: nugetProxy is not null,
+            imageUser: imageUser);
 
         ContainerProcessResult runResult;
         try
@@ -626,6 +635,11 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             "Sandbox mode requires a container image. Pass --sandbox-image <image>, set 'sandbox-image' in config.yaml, or add .devcontainer/devcontainer.json.");
     }
 
+    /// <summary>
+    /// Builds the hardened <c>run</c> argument list. <paramref name="imageUser"/> is the user that was
+    /// verified to exist in the image (see <see cref="ResolveImageUserAsync"/>); it wins over the
+    /// numeric host uid:gid mapping used when no named user is requested.
+    /// </summary>
     internal static IReadOnlyList<string> BuildRunArguments(
         ContainerRuntimeProfile runtime,
         string hostWorkDirectory,
@@ -636,7 +650,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         DevContainerSpec? devContainer,
         string? nugetConfigHostPath = null,
         string? nugetCacheHostDir = null,
-        bool enableHostGateway = false)
+        bool enableHostGateway = false,
+        string? imageUser = null)
     {
         var fullWorkDir = Path.GetFullPath(hostWorkDirectory);
         var workspaceHash = ComputeShortHash(fullWorkDir);
@@ -711,10 +726,10 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         {
             args.Add("--userns=keep-id");
         }
-        else if (!string.IsNullOrWhiteSpace(devContainer?.RemoteUser))
+        else if (!string.IsNullOrWhiteSpace(imageUser))
         {
             args.Add("--user");
-            args.Add(devContainer.RemoteUser);
+            args.Add(imageUser);
         }
         else if (runtime.IsLinuxHost && !string.IsNullOrWhiteSpace(runtime.HostLinuxUidGid))
         {
@@ -850,6 +865,64 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         }
         return null;
     }
+
+    /// <summary>
+    /// Verifies that a named <c>remoteUser</c>/<c>containerUser</c> from <c>devcontainer.json</c> exists in
+    /// the image before the session container is started. Docker and Podman otherwise fail with
+    /// <c>unable to find user &lt;name&gt;: no matching entries in passwd file</c> (e.g. a custom Dockerfile
+    /// based on a plain SDK image that never creates the user). Numeric uid[:gid] specifications need
+    /// no passwd entry and are returned unchanged. A missing user is reported as a warning and replaced by
+    /// the regular fallback (host uid:gid on Linux, image default user elsewhere); when the probe cannot
+    /// run, the requested user is kept so the runtime reports the problem itself.
+    /// </summary>
+    internal static async Task<string?> ResolveImageUserAsync(
+        ContainerRuntimeProfile runtime,
+        IContainerProcessRunner runner,
+        string image,
+        string? requestedUser,
+        Action<string>? onWarning,
+        CancellationToken ct)
+    {
+        if (runtime.IsRootlessPodmanOnLinux || string.IsNullOrWhiteSpace(requestedUser))
+            return null;
+
+        var userName = requestedUser.Split(':', 2)[0];
+        if (IsNumericUserSpec(userName))
+            return requestedUser;
+
+        ContainerProcessResult probe;
+        try
+        {
+            probe = await runner.RunAsync(
+                runtime.Executable,
+                ["run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image, "-c",
+                    $"id '{EscapeSingleQuotes(userName)}' >/dev/null 2>&1"],
+                ProbeTimeoutMs,
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return requestedUser;
+        }
+
+        if (probe.TimedOut || probe.ExitCode is null or 0)
+            return requestedUser;
+
+        var fallback = runtime.IsLinuxHost && !string.IsNullOrWhiteSpace(runtime.HostLinuxUidGid)
+            ? $"host uid:gid {runtime.HostLinuxUidGid}"
+            : "the image's default user";
+        onWarning?.Invoke(
+            $"devcontainer.json: user '{userName}' does not exist in image '{image}' (devcontainer 'features' " +
+            $"such as common-utils are not installed, and often create the remoteUser); " +
+            $"running as {fallback} instead. Add 'USER <name>' (and a useradd) to the Dockerfile or remove remoteUser/containerUser to silence this warning.");
+        return null;
+    }
+
+    private static bool IsNumericUserSpec(string value) => value.Length > 0 && value.All(char.IsAsciiDigit);
 
     private static string ExtractContainerId(string stdout) =>
         stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
