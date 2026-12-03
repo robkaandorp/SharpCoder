@@ -669,6 +669,7 @@ public sealed class ConsoleUi
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");
         table.AddRow("/edit [[text]]", "Open an external editor ($SHARPCODER_EDITOR/$VISUAL/$EDITOR) to compose a prompt");
+        table.AddRow("/code [[path]]", "Open VS Code on the workdir or an existing file/folder in it ($SHARPCODER_CODE overrides)");
         table.AddRow("/config", "Show effective config, sources, and the active config file");
         table.AddRow("/config save [[file]]", "Save non-default settings (optionally to another file)");
         table.AddRow("/clear", "Clear the screen");

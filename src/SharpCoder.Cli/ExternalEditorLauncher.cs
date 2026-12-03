@@ -378,7 +378,7 @@ internal static class ExternalEditorLauncher
         return null;
     }
 
-    private static string QuoteForCmd(string arg)
+    internal static string QuoteForCmd(string arg)
     {
         if (arg.Length == 0)
             return "\"\"";

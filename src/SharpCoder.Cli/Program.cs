@@ -355,6 +355,12 @@ internal static class Program
                         continue;
                     }
 
+                    if (TryParseCodeCommand(input, out var codePath))
+                    {
+                        await HandleCodeCommandAsync(options.WorkDirectory, codePath, ui).ConfigureAwait(false);
+                        continue;
+                    }
+
                     if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
                             .ConfigureAwait(false))
                         break;
@@ -435,6 +441,28 @@ internal static class Program
         }
         initialText = null;
         return false;
+    }
+
+    /// <summary>Recognizes <c>/code</c> and <c>/code &lt;path&gt;</c> (case-insensitive command).</summary>
+    internal static bool TryParseCodeCommand(string input, out string? path)
+    {
+        var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 0 && string.Equals(parts[0], "/code", StringComparison.OrdinalIgnoreCase))
+        {
+            path = parts.Length > 1 ? parts[1].Trim() : null;
+            return true;
+        }
+        path = null;
+        return false;
+    }
+
+    /// <summary>Handles /code [path]: opens VS Code on the workdir (host-side, even when sandboxed).</summary>
+    private static async Task HandleCodeCommandAsync(string workDirectory, string? path, ConsoleUi ui)
+    {
+        ui.Info($"opening VS Code: {(string.IsNullOrWhiteSpace(path) ? workDirectory : path)}");
+        var result = await VsCodeLauncher.LaunchAsync(workDirectory, path).ConfigureAwait(false);
+        if (!result.Succeeded)
+            ui.Error(result.ErrorMessage ?? "Could not open VS Code.");
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
