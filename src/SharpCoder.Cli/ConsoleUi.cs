@@ -598,7 +598,10 @@ public sealed class ConsoleUi
         }
     }
 
-    /// <summary>Renders the per-turn outcome: status, model, usage and cumulative session totals.</summary>
+    /// <summary>
+    /// Renders the per-turn outcome: status, model, usage and cumulative session totals. The block is
+    /// separated from the turn's output above it by a blank line and a dark grey horizontal rule.
+    /// </summary>
     public void ShowResult(AgentResult result, AgentSession session)
     {
         var (glyph, color, note) = result.Status switch
@@ -607,6 +610,9 @@ public sealed class ConsoleUi
             "MaxStepsReached" => ("!", Warn, "max steps reached — raise --max-steps to allow more tool calls"),
             _ => ("✗", Bad, (string?)null),
         };
+
+        SpectreWidgets.WriteBlankLine(RenderConsole);
+        SpectreWidgets.WriteWidget(RenderConsole, new Rule { Style = new Style(Color.Grey) });
 
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[{color}]{glyph} {Markup.Escape(result.Status)}[/]" +
