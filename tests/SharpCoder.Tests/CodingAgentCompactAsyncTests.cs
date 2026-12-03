@@ -131,9 +131,10 @@ public class CodingAgentCompactAsyncTests
         Assert.Equal(ChatRole.User, request.Messages[^1].Role);
         Assert.Contains("summar", request.Messages[^1].Text!, StringComparison.OrdinalIgnoreCase);
 
-        Assert.Equal(2, session.MessageHistory.Count);
+        Assert.Single(session.MessageHistory);
+        Assert.Equal(ChatRole.Assistant, session.MessageHistory[0].Role);
         Assert.Contains("CACHED MANUAL SUMMARY", session.MessageHistory[0].Text!, StringComparison.Ordinal);
-        Assert.Same(firstUser, session.MessageHistory[1]);
+        Assert.DoesNotContain(session.MessageHistory, m => ReferenceEquals(m, firstUser));
         Assert.Equal(0, session.LastKnownContextTokens);
 
         Assert.Equal(1, compactingCount);

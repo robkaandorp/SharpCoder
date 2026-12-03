@@ -47,8 +47,9 @@ public class ManualCompactionCommandTests
 
         Assert.False(await task);
         Assert.Contains("compacting context", console.Output, StringComparison.Ordinal);
-        Assert.Contains("compacted 7 → 2 messages", console.Output, StringComparison.Ordinal);
-        Assert.True(active.Session.MessageHistory.Count < 6);
+        Assert.Contains("compacted 7 → 1 messages", console.Output, StringComparison.Ordinal);
+        Assert.Single(active.Session.MessageHistory);
+        Assert.Equal(ChatRole.Assistant, active.Session.MessageHistory[0].Role);
     }
 
     [Fact]
@@ -107,7 +108,8 @@ public class ManualCompactionCommandTests
 
         await handler.HandleCompactAsync(null, TestContext.Current.CancellationToken);
 
-        Assert.Contains("compacted 7 → 2 messages", console.Output, StringComparison.Ordinal);
+        Assert.Contains("compacted 7 → 1 messages", console.Output, StringComparison.Ordinal);
+        Assert.Single(active.Session.MessageHistory);
         Assert.Contains("[CONTEXT SUMMARY —", active.Session.MessageHistory[0].Text, StringComparison.Ordinal);
         Assert.DoesNotContain("disabled", console.Output, StringComparison.OrdinalIgnoreCase);
     }

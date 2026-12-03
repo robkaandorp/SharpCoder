@@ -317,13 +317,16 @@ public class CompactionCheckpointTests
         Assert.Equal(CompactionCheckpointReason.Threshold, recorded[0].Reason);
         Assert.Equal(20, recorded[0].Messages.Count);
         Assert.All(recorded[0].Messages, m => Assert.NotEqual(ChatRole.System, m.Role));
-        Assert.Equal(2, recorded[1].Messages.Count);
+        Assert.Single(recorded[1].Messages);
+        Assert.Equal(ChatRole.Assistant, recorded[1].Messages[0].Role);
         Assert.NotNull(recorded[1].Result);
 
         recorded.Clear();
         var liveSession = LargeSession(20);
+        var activeUser = new ChatMessage(ChatRole.User, "active mid-loop task");
         var live = new List<ChatMessage> { new(ChatRole.System, "system prompt") };
         live.AddRange(liveSession.MessageHistory);
+        live.Add(activeUser);
         var liveNonSystemCount = live.Count - 1;
 
         var midLoop = await compactor.CompactIfNeededAsync(
@@ -331,7 +334,7 @@ public class CompactionCheckpointTests
             live,
             options,
             recorder: null,
-            protectedMessage: null,
+            protectedMessage: activeUser,
             chatOptions: null,
             ct: TestContext.Current.CancellationToken);
 
@@ -341,6 +344,7 @@ public class CompactionCheckpointTests
         Assert.Equal(CompactionCheckpointReason.MidLoop, recorded[1].Reason);
         Assert.Equal(liveNonSystemCount, recorded[0].Messages.Count);
         Assert.Equal(2, recorded[1].Messages.Count);
+        Assert.Equal("active mid-loop task", recorded[1].Messages[1].Text);
         Assert.All(recorded[0].Messages, m => Assert.NotEqual(ChatRole.System, m.Role));
         Assert.True(recorded[1].Messages.Count < liveNonSystemCount);
         Assert.Equal(2, client.CallCount);

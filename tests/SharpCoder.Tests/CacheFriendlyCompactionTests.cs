@@ -7,8 +7,9 @@ namespace SharpCoder.Tests;
 /// <summary>
 /// Tests for the default provider-cache compaction path used when no dedicated compaction model
 /// is configured. The whole conversation is replayed unchanged as the prefix of a single summary
-/// request, and the model's reply becomes the new history (with the original first user request
-/// restored). A dedicated compaction model keeps the bounded summarization path instead.
+/// request, and the model's reply becomes the new history (preserving an explicitly protected
+/// active user turn only during mid-loop compaction). A dedicated compaction model keeps the
+/// bounded summarization path instead.
 /// </summary>
 public class CacheFriendlyCompactionTests
 {
@@ -202,7 +203,7 @@ public class CacheFriendlyCompactionTests
     }
 
     [Fact]
-    public async Task SharedClient_ReplacesSession_WithSummaryAndOriginalFirstUserRequest()
+    public async Task SharedClient_BetweenTurns_ReplacesSessionWithSummaryOnly_DoesNotResurrectOldUserRequest()
     {
         var client = new CapturingClient("THE COMPACTED SUMMARY");
         var compactor = new ContextCompactor(client, NullLogger.Instance, sharesClientWithAgent: true);
@@ -212,11 +213,12 @@ public class CacheFriendlyCompactionTests
             session, Options(), recorder: null, chatOptions: null, systemPrompt: null,
             TestContext.Current.CancellationToken);
 
-        Assert.Equal(2, session.MessageHistory.Count);
+        Assert.Single(session.MessageHistory);
         Assert.Equal(ChatRole.Assistant, session.MessageHistory[0].Role);
         Assert.Contains("THE COMPACTED SUMMARY", session.MessageHistory[0].Text);
-        // The ORIGINAL ChatMessage instance (text, attachments, metadata) is restored verbatim.
-        Assert.Same(firstUser, session.MessageHistory[1]);
+        // Between turns there is no active in-flight user message; replaying an already-completed
+        // historical user prompt would precede the next user turn with a stale user message.
+        Assert.DoesNotContain(session.MessageHistory, m => ReferenceEquals(m, firstUser));
         Assert.Equal(0, session.LastKnownContextTokens);
     }
 
@@ -345,8 +347,9 @@ public class CacheFriendlyCompactionTests
             TestContext.Current.CancellationToken);
 
         Assert.Same(system, session.MessageHistory[0]);
-        Assert.Equal(3, session.MessageHistory.Count);
-        Assert.Same(firstUser, session.MessageHistory[2]);
+        Assert.Equal(2, session.MessageHistory.Count);
+        Assert.Equal(ChatRole.Assistant, session.MessageHistory[1].Role);
+        Assert.DoesNotContain(session.MessageHistory, m => ReferenceEquals(m, firstUser));
         Assert.NotNull(result);
         Assert.True(result!.TokensBefore > result.TokensAfter,
             $"expected a reduction, got {result.TokensBefore} -> {result.TokensAfter}");
@@ -370,7 +373,7 @@ public class CacheFriendlyCompactionTests
 
         Assert.Equal(1, compacting);
         Assert.NotNull(result);
-        Assert.Equal(2, result!.MessagesAfter);
+        Assert.Equal(1, result!.MessagesAfter);
         Assert.True(result.MessagesBefore > result.MessagesAfter);
     }
 
@@ -454,9 +457,79 @@ public class CacheFriendlyCompactionTests
         var compactionOptions = capture.Requests[0].Options;
         Assert.NotNull(compactionOptions);
         Assert.All(capture.Requests.Skip(1), r => Assert.Same(compactionOptions, r.Options));
-        // The summary and the restored first request are in at least one model request.
-        Assert.Contains(capture.Requests, r => r.Messages.Any(
-            m => m.Role == ChatRole.Assistant && m.Text.Contains("SUMMARY OF EVERYTHING")));
-        Assert.Contains(capture.Requests, r => r.Messages.Any(m => ReferenceEquals(m, firstUser)));
+        // Compaction replays the original history verbatim, then the subsequent turn sends only
+        // [System, Summary (Assistant), User ("new turn")] without resurrecting the old firstUser.
+        Assert.Contains(capture.Requests[0].Messages, m => ReferenceEquals(m, firstUser));
+        var agentMessages = capture.Requests[1].Messages;
+        Assert.Equal(3, agentMessages.Count);
+        Assert.Equal(ChatRole.System, agentMessages[0].Role);
+        Assert.Equal(ChatRole.Assistant, agentMessages[1].Role);
+        Assert.Contains("SUMMARY OF EVERYTHING", agentMessages[1].Text);
+        Assert.Equal(ChatRole.User, agentMessages[2].Role);
+        Assert.Equal("new turn", agentMessages[2].Text);
+        Assert.DoesNotContain(agentMessages, m => ReferenceEquals(m, firstUser));
+    }
+
+    [Fact]
+    public async Task ManualCompactFollowedByNextTurn_DoesNotPrependStaleHistoricalUserPrompt()
+    {
+        var capture = new CapturingClient("COMPACTED SUMMARY");
+        var streaming = new StreamingClient(capture);
+        var opts = Options();
+        opts.EnableAutoCompaction = false;
+        await using var agent = new CodingAgent(streaming, opts);
+
+        var session = AgentSession.Create();
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "Start the implementation."));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "Implementation complete."));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "Run the tests."));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "All tests pass."));
+
+        Assert.True(await agent.CompactAsync(session, TestContext.Current.CancellationToken));
+        Assert.Single(session.MessageHistory);
+        Assert.Equal(ChatRole.Assistant, session.MessageHistory[0].Role);
+
+        var result = await agent.ExecuteAsync(
+            session, "Add these to future-ideas.md", TestContext.Current.CancellationToken);
+
+        Assert.Equal("Success", result.Status);
+        Assert.Equal(2, capture.CallCount);
+        var turnMessages = capture.Requests[1].Messages;
+        Assert.Equal(3, turnMessages.Count);
+        Assert.Equal(ChatRole.System, turnMessages[0].Role);
+        Assert.Equal(ChatRole.Assistant, turnMessages[1].Role);
+        Assert.Contains("COMPACTED SUMMARY", turnMessages[1].Text);
+        Assert.Equal(ChatRole.User, turnMessages[2].Role);
+        Assert.Equal("Add these to future-ideas.md", turnMessages[2].Text);
+        Assert.DoesNotContain(turnMessages, m => m.Text?.Contains("Start the implementation.") == true);
+    }
+
+    [Fact]
+    public async Task RepeatedCompactWithOnlySummary_ReturnsFalseWithoutCallingModel()
+    {
+        var capture = new CapturingClient("COMPACTED SUMMARY");
+        var opts = Options();
+        await using var agent = new CodingAgent(capture, opts);
+
+        var session = AgentSession.Create();
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "First task"));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "First reply"));
+
+        Assert.True(await agent.CompactAsync(session, TestContext.Current.CancellationToken));
+        Assert.Equal(1, capture.CallCount);
+        Assert.Single(session.MessageHistory);
+
+        // Second compaction immediately after: only a lone context summary exists, so it is a no-op.
+        Assert.False(await agent.CompactAsync(session, TestContext.Current.CancellationToken));
+        Assert.Equal(1, capture.CallCount);
+        Assert.Single(session.MessageHistory);
+
+        // Once another turn happens after the summary, compacting again succeeds.
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "Second task"));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "Second reply"));
+        Assert.True(await agent.CompactAsync(session, TestContext.Current.CancellationToken));
+        Assert.Equal(2, capture.CallCount);
+        Assert.Single(session.MessageHistory);
+        Assert.Equal(ChatRole.Assistant, session.MessageHistory[0].Role);
     }
 }

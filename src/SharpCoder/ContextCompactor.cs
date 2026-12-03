@@ -15,9 +15,10 @@ namespace SharpCoder;
 /// <para>
 /// When attached to an agent loop with no dedicated compaction model (the default), the session
 /// is replayed verbatim as the provider's cached prompt prefix and the model's summary replaces the
-/// whole history, with the first user request restored. When a dedicated compaction client is used —
-/// or when a host constructs this compactor directly — the bounded path summarizes old messages
-/// into a flattened prompt and preserves the system prompt and recent messages instead.
+/// whole history (preserving only an explicitly protected active user turn during mid-loop
+/// compaction). When a dedicated compaction client is used — or when a host constructs this
+/// compactor directly — the bounded path summarizes old messages into a flattened prompt and
+/// preserves the system prompt and recent messages instead.
 /// </para>
 /// </summary>
 public sealed class ContextCompactor
@@ -861,9 +862,9 @@ public sealed class ContextCompactor
 
     /// <summary>
     /// Cache-friendly compaction: replays the exact conversation to the main model, appends one
-    /// instruction, and stores the model's reply as the whole history (plus the first user request).
-    /// No message is truncated, reordered or flattened, so the provider can serve the prefix from
-    /// its prompt cache.
+    /// instruction, and stores the model's reply as the whole history (plus an explicitly protected
+    /// active in-flight user turn when compacting mid-loop). No message is truncated, reordered or
+    /// flattened, so the provider can serve the prefix from its prompt cache.
     /// </summary>
     /// <param name="session">Session to rewrite; may be <c>null</c> on the mid-loop path.</param>
     /// <param name="options">Agent options.</param>
@@ -883,8 +884,10 @@ public sealed class ContextCompactor
     /// <param name="reason">Why this compaction was triggered, recorded in its checkpoints.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <param name="protectedMessage">
-    /// An already-materialized active user turn whose exact instance must survive the rewrite;
-    /// falls back to the first user message of the replayed history.
+    /// An already-materialized active user turn whose exact instance must survive the rewrite
+    /// during mid-loop compaction. When <c>null</c> (between-turns manual or pre-turn compaction),
+    /// only the summary is stored so no completed historical user prompt is replayed ahead of the
+    /// next user turn.
     /// </param>
     private async Task<bool> CompactWithProviderCacheAsync(
         AgentSession? session,
@@ -907,14 +910,15 @@ public sealed class ContextCompactor
                     systemPrompt ?? BuildSystemInstructions(chatOptions))
                 : new List<ChatMessage>();
 
-        if (replay.Count == 0) return false;
+        var replayStartIndex = FindStartIndex(replay);
+        var nonSystemCount = replay.Count - replayStartIndex;
+        if (nonSystemCount == 0)
+            return false;
 
-        // "Restore the first user request": keep the ORIGINAL message object, with its text and
-        // attachments, rather than a rewritten copy. Prefer the explicitly protected active turn.
-        var firstUserMessage = protectedMessage
-            ?? FirstUserMessage(replay)
-            ?? (session is not null ? FirstUserMessage(session.MessageHistory) : null);
-        if (firstUserMessage is null) return false;
+        // Already reduced to a lone context summary with no active turn to preserve (e.g. a
+        // repeated /compact with no turns since): nothing new to summarize.
+        if (protectedMessage is null && nonSystemCount == 1 && IsContextSummary(replay[replayStartIndex]))
+            return false;
 
         var request = new List<ChatMessage>(replay.Count + 1);
         request.AddRange(replay);
@@ -946,12 +950,15 @@ public sealed class ContextCompactor
                 return false;
             }
 
-            // The summary is an assistant message, so the next request has a valid alternation.
-            var compacted = new List<ChatMessage>(2)
-            {
-                new ChatMessage(ChatRole.Assistant, $"{SummaryHeaderPrefix} — conversation summarized]\n{summary}"),
-                firstUserMessage
-            };
+            // The summary is an assistant message, so the next turn has clean Assistant -> User
+            // alternation without replaying a completed historical user prompt. Only an explicitly
+            // protected in-flight user turn (mid-loop compaction) is preserved after the summary.
+            var summaryMessage = new ChatMessage(
+                ChatRole.Assistant,
+                $"{SummaryHeaderPrefix} — conversation summarized]\n{summary}");
+            var compacted = protectedMessage is not null
+                ? new List<ChatMessage>(2) { summaryMessage, protectedMessage }
+                : new List<ChatMessage>(1) { summaryMessage };
 
             if (liveMessages is not null)
             {
@@ -985,8 +992,8 @@ public sealed class ContextCompactor
             options.OnCompacted?.Invoke(result);
 
             _logger.LogInformation(
-                "Cache-friendly compaction complete: {OldCount} messages replaced by a summary and the first user request",
-                messagesBefore);
+                "Cache-friendly compaction complete: {OldCount} messages replaced by {NewCount} message(s)",
+                messagesBefore, compacted.Count);
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1022,15 +1029,6 @@ public sealed class ContextCompactor
     /// <summary>System instructions the agent execution sent, if available.</summary>
     private static string? BuildSystemInstructions(ChatOptions? chatOptions)
         => chatOptions?.Instructions;
-
-    /// <summary>First user message of a list, or <c>null</c> when there is none.</summary>
-    private static ChatMessage? FirstUserMessage(IList<ChatMessage> messages)
-    {
-        foreach (var msg in messages)
-            if (msg.Role == ChatRole.User && !string.IsNullOrWhiteSpace(msg.Text))
-                return msg;
-        return null;
-    }
 
     /// <summary>
     /// Core compaction logic: computes the split, invokes the LLM to summarize the old messages,
