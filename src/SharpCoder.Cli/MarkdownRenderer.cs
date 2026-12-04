@@ -47,6 +47,36 @@ internal static class MarkdownRenderer
         }
     }
 
+    /// <summary>
+    /// Parses <paramref name="markdown"/> into a single Spectre <see cref="IRenderable"/> suitable
+    /// for embedding inside a <see cref="Panel"/> or composite widget.
+    /// </summary>
+    internal static IRenderable ToRenderable(string markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown))
+            return new Text(string.Empty);
+
+        var items = new List<IRenderable>();
+        foreach (var block in Markdown.Parse(markdown, Pipeline))
+        {
+            var renderable = block is HeadingBlock heading
+                ? RenderHeading(heading)
+                : RenderBlock(block, 0);
+            if (renderable is null)
+                continue;
+            if (items.Count > 0)
+                items.Add(Text.Empty);
+            items.Add(renderable);
+        }
+
+        return items.Count switch
+        {
+            0 => new Text(markdown),
+            1 => items[0],
+            _ => new Rows(items),
+        };
+    }
+
     // Nested quotes/lists recurse through RenderBlock <-> RenderChildren. Bound it for the same
     // reason as the inline tree: degenerate model output must never kill the process.
     private const int MaxBlockDepth = 32;

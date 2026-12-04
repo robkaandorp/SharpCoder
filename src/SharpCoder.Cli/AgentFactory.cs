@@ -166,12 +166,18 @@ public sealed class AgentFactory : IAsyncDisposable
     internal SessionArtifactTools? ArtifactTools { get; set; }
 
     /// <summary>
-    /// Recomputes the system-prompt artifact block before a turn. Program calls this after any
+    /// Optional CLI-only structured user question tools (<c>ask_user</c>). Registered only when an
+    /// interactive terminal is available; omitted in redirected, piped, or <c>--raw</c> runs.
+    /// </summary>
+    internal UserQuestionTools? QuestionTools { get; set; }
+
+    /// <summary>
+    /// Recomputes the system-prompt custom instructions before a turn. Program calls this after any
     /// REPL session switch so the model sees the current session name and artifact directory.
     /// </summary>
     internal void RefreshCustomInstructions()
     {
-        if (_agentOptions is null || ArtifactTools is null)
+        if (_agentOptions is null || (ArtifactTools is null && QuestionTools is null))
             return;
         _agentOptions.CustomInstructions = ReplaceShellPlaceholder(
             ComposeCustomInstructions(_baseCustomInstructions));
@@ -352,6 +358,13 @@ public sealed class AgentFactory : IAsyncDisposable
                 agentOptions.CustomTools.Add(tool);
         }
 
+        // Structured user question tools are CLI-only and omitted when non-interactive/raw.
+        if (QuestionTools is not null)
+        {
+            foreach (var tool in QuestionTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         // Guarded host-side Git tools (commit/push/fetch/pull) for sandboxed Git workspaces.
         if (enableHostGitTools)
         {
@@ -386,12 +399,16 @@ public sealed class AgentFactory : IAsyncDisposable
 
     private string? ComposeCustomInstructions(string? baseInstructions)
     {
-        var artifactInstructions = ArtifactTools?.CustomInstructions;
-        if (string.IsNullOrWhiteSpace(artifactInstructions))
-            return baseInstructions;
-        return string.IsNullOrWhiteSpace(baseInstructions)
-            ? artifactInstructions
-            : baseInstructions + Environment.NewLine + Environment.NewLine + artifactInstructions;
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(baseInstructions))
+            parts.Add(baseInstructions);
+        if (!string.IsNullOrWhiteSpace(ArtifactTools?.CustomInstructions))
+            parts.Add(ArtifactTools.CustomInstructions);
+        if (!string.IsNullOrWhiteSpace(QuestionTools?.CustomInstructions))
+            parts.Add(QuestionTools.CustomInstructions);
+        return parts.Count == 0
+            ? baseInstructions
+            : string.Join(Environment.NewLine + Environment.NewLine, parts);
     }
 
     private string? ReplaceShellPlaceholder(string? instructions) =>

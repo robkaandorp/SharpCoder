@@ -810,6 +810,14 @@ await foreach (var update in agent.ExecuteStreamingAsync(session, task))
 
 The flag has no effect on the default streaming path, where `FunctionInvokingChatClient` owns the tool loop and individual invocations are not observable.
 
+### Structured user questions (`ask_user`)
+
+When stdin and stdout are interactive terminals (and `--markdown raw` is not active), the CLI registers the `ask_user` tool for both `chat` and `run` sessions (including `--read-only` and `--no-session-history`). It lets the agent pause mid-turn to ask structured clarifying questions and receive deterministic JSON answers:
+
+- **Question types:** `confirm` (Yes / No / Cancel), `single_select` (2–20 options with descriptions, recommended tag, `1`–`9` shortcuts, and optional `Other…` custom text), `multi_select` (`Space` toggle, `a` all/none, min/max validation, and `Other…`), and `text` (single-line or multiline with `Shift+Enter`/`Alt+Enter`/`Ctrl+J`/`\`+`Enter`, paste support, and `Ctrl+E` external editor).
+- **Rich panel & controls:** renders inside a prominent amber double-bordered panel with full Markdown formatting while pausing the turn status bar; `Esc` dismisses the question (`{"status":"cancelled"}`) so the model adapts, while `Ctrl+C` cancels the active turn. On narrow or non-ANSI interactive terminals it degrades cleanly to line-based prompts.
+- **Safety & scoping:** not gated by `--confirm-tools`, excluded from sub-agents, omitted completely in piped/redirected/`--raw` runs, and never intended for passwords or secrets (answers enter conversation history; managed sessions also log a bounded `user_question` row in `events.jsonl`).
+
 ### Tool confirmation
 
 By default the CLI asks for consent before `write_file`, `edit_file`, `write_session_artifact`, `delete_session_artifact`, `execute_bash_command`, `web_search` and `web_fetch` run. The prompt is a rounded cyan panel whose header shows the friendly tool label (e.g. `Bash`) and the actual tool name; arguments appear as an indented block, with simple shell syntax highlighting for Bash commands (the panel border frames the preview, so no literal markdown fences are printed). Answer `y` to allow once, `n` to deny once (the default), `a` to allow all remaining calls in the session, or `s` to deny all remaining calls. Local read/search tools, artifact list/read and history search, and skills are never prompted; web tools are guarded because they disclose model-chosen inputs to an external service and return untrusted content. A denial is returned to the agent as a refusal — the tool does not run and no file, command, or web request is affected.

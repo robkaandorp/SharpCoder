@@ -68,6 +68,7 @@ internal sealed class StructuredToolCallRenderer
             "execute_bash_command" => ToolDisplayFormatters.Argument(detail.Arguments, "command"),
             "web_search" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
             "web_fetch" => ToolDisplayFormatters.Argument(detail.Arguments, "url"),
+            "ask_user" => QuestionSubjectFromArgs(detail.Arguments),
             _ => null,
         };
         // Keep the status label as plain text: TurnStatusIndicator writes transient frames raw
@@ -118,9 +119,15 @@ internal sealed class StructuredToolCallRenderer
 
     private void RenderCompact(ToolCallUpdate detail)
     {
-        // A hard guard refusal is not an exception, but it is not a successful call either: show
-        // the failure glyph so a human never reads a refused destructive command as "done".
-        var status = detail.IsError || WasRefused(detail) ? "[red]✗[/]" : "[green]✓[/]";
+        // A hard guard refusal (or cancelled question) is not an exception, but it is not a
+        // successful call either: show the failure glyph so a human reads it accurately.
+        UserQuestionRenderFacts? questionFacts = null;
+        if (detail.Name == UserQuestionTools.AskUserToolName)
+            UserQuestionRenderFactsStore.TryGet(detail, out questionFacts);
+
+        var status = detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true
+            ? "[red]✗[/]"
+            : "[green]✓[/]";
         var label = Label(detail.Name);
         var facts = detail.Facts;
         var args = detail.Arguments;
@@ -153,6 +160,7 @@ internal sealed class StructuredToolCallRenderer
             "grep" => GrepParts(args, facts),
             "web_search" => WebSearchParts(args),
             "web_fetch" => WebFetchParts(args),
+            UserQuestionTools.AskUserToolName => QuestionParts(args, questionFacts),
             _ => GenericParts(detail),
         };
 
@@ -388,6 +396,29 @@ internal sealed class StructuredToolCallRenderer
     private static (CompactSubject, string) WebFetchParts(IReadOnlyDictionary<string, object?> args) =>
         (CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"), string.Empty);
 
+    private static (CompactSubject, string) QuestionParts(
+        IReadOnlyDictionary<string, object?> args,
+        UserQuestionRenderFacts? facts)
+    {
+        var subject = facts?.Subject ?? QuestionSubjectFromArgs(args) ?? "?";
+        var metric = facts?.AnswerSummary ?? string.Empty;
+        return (CompactSubject.Plain(subject), metric);
+    }
+
+    private static string? QuestionSubjectFromArgs(IReadOnlyDictionary<string, object?> args)
+    {
+        var title = ToolDisplayFormatters.Argument(args, "title");
+        if (!string.IsNullOrWhiteSpace(title))
+            return QuestionRequestValidator.SanitizeSingleLine(title, 80).Trim();
+
+        var question = ToolDisplayFormatters.Argument(args, "question");
+        if (string.IsNullOrWhiteSpace(question))
+            return null;
+
+        var firstLine = question.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n', 2)[0];
+        return QuestionRequestValidator.SanitizeSingleLine(firstLine, 80).Trim();
+    }
+
     private static (CompactSubject, string) GenericParts(ToolCallUpdate detail)
     {
         var parts = detail.Arguments.Take(3)
@@ -419,6 +450,7 @@ internal sealed class StructuredToolCallRenderer
             "list_skills" => CompactSubject.Plain(string.Empty),
             "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
             "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
+            UserQuestionTools.AskUserToolName => CompactSubject.Plain(QuestionSubjectFromArgs(args) ?? "?"),
             _ => CompactSubject.Plain(string.Join(", ", args.Take(3)
                 .Select(a => $"{a.Key}={ToolDisplayFormatters.FormatValue(a.Value)}"))),
         };
@@ -440,8 +472,12 @@ internal sealed class StructuredToolCallRenderer
 
     private void RenderPanel(ToolCallUpdate detail)
     {
+        var questionCancelled = detail.Name == UserQuestionTools.AskUserToolName &&
+            UserQuestionRenderFactsStore.TryGet(detail, out var qFacts) &&
+            qFacts?.Cancelled == true;
         var status = detail.IsError ? "[red]✗ error[/]"
             : WasRefused(detail) ? "[yellow]✗ refused[/]"
+            : questionCancelled ? "[yellow]✗ cancelled[/]"
             : "[green]✓ ok[/]";
         var elapsed = ToolDisplayFormatters.Duration(detail.Elapsed);
         var grid = new Grid().AddColumn();

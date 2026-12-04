@@ -118,12 +118,38 @@ internal static class Program
         ui.StatusBarSnapshotProvider = statusBarCache.Current;
         ui.OnCompactedSnapshotUpdate = statusBarCache.UpdateAfterCompaction;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
+        // One key source for the line editor, model picker, and mid-turn question prompts:
+        // it owns the queue of pending keys.
+        var keySource = new ConsoleReplKeySource();
+        static void SetTreatControlCAsInput(bool value)
+        {
+            try { Console.TreatControlCAsInput = value; } catch { }
+        }
+        static bool IsInteractiveTerminal() =>
+            !Console.IsInputRedirected && !Console.IsOutputRedirected;
+        Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
+            ExternalEditorLauncher.EditAsync(
+                initial,
+                options.Editor,
+                beforeLaunch: () => _externalEditorRunning = true,
+                afterExit: () => _externalEditorRunning = false,
+                cancellationToken: ct);
+        var questionPrompter = new TerminalQuestionPrompter(
+            ui,
+            keySource,
+            openEditor: OpenExternalEditorAsync,
+            setTreatControlCAsInput: SetTreatControlCAsInput,
+            isTerminal: IsInteractiveTerminal);
+        var questionTools = new UserQuestionTools(
+            questionPrompter,
+            recordEvent: sessions.RecordUserQuestionAsync);
         await using var factory = new AgentFactory(options, ui)
         {
             // The manager reads its active session on every notification, so REPL switches are
             // never followed by a checkpoint written into the previous session's folder.
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
             ArtifactTools = artifactTools,
+            QuestionTools = questionTools,
             ModelSettings = modelSettings,
         };
         var sessionCommands = new SessionCommandHandler(
@@ -133,16 +159,11 @@ internal static class Program
             artifactTools,
             compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
             settings: modelSettings);
-        // One key source for the line editor and the model picker: it owns the queue of pending keys.
-        var keySource = new ConsoleReplKeySource();
         var modelPicker = new ModelPicker(
             ui,
             keySource,
-            setTreatControlCAsInput: v =>
-            {
-                try { Console.TreatControlCAsInput = v; } catch { }
-            },
-            isTerminal: () => !Console.IsInputRedirected && !Console.IsOutputRedirected);
+            setTreatControlCAsInput: SetTreatControlCAsInput,
+            isTerminal: IsInteractiveTerminal);
         var modelCommands = new ModelCommandHandler(
             ui,
             modelSettings,

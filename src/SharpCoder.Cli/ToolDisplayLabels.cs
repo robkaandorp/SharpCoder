@@ -28,6 +28,7 @@ internal static class ToolDisplayLabels
         "git_push" => "Git Push",
         "git_fetch" => "Git Fetch",
         "git_pull" => "Git Pull",
+        "ask_user" => "Question",
         _ => name,
     };
 

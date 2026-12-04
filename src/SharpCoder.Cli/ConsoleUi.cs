@@ -1304,6 +1304,14 @@ public sealed class ConsoleUi
         RenderConsole.Profile.Capabilities.Ansi;
 
     /// <summary>
+    /// True when the console can display interactive mid-turn prompts (including plain/no-ANSI
+    /// interactive TTY fallbacks). Callers also verify non-redirected stdin/stdout.
+    /// </summary>
+    internal bool CanPromptInteractive =>
+        EffectiveMarkdownMode(RenderConsole) != MarkdownMode.Raw &&
+        (StatusInteractiveOverride ?? RenderConsole.Profile.Capabilities.Interactive);
+
+    /// <summary>
     /// True when the REPL input row can use a dark-navy background. Raw/redirected output,
     /// non-interactive hosts, terminals without ANSI, and no-color profiles stay plain.
     /// </summary>

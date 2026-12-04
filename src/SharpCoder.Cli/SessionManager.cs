@@ -262,6 +262,29 @@ internal sealed class SessionManager : IDisposable
         });
     }
 
+    /// <summary>Appends a bounded, non-fatal user-question record to the active session's event log.</summary>
+    public Task RecordUserQuestionAsync(
+        UserQuestionRequest request,
+        UserQuestionResult result,
+        CancellationToken ct = default)
+    {
+        _ = ct;
+        if (!CanWriteMetadata())
+            return Task.CompletedTask;
+        var status = result.Status == UserQuestionStatus.Cancelled ? "cancelled" : "answered";
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "user_question",
+            TimestampUtc = _utcNow(),
+            SessionId = _active!.Session.SessionId,
+            Name = SessionEventLog.Sanitize(request.DisplaySubject, QuestionRequestValidator.MaxTitleChars),
+            Detail = SessionEventLog.Sanitize(
+                $"{request.KindWireName}:{status}", SessionEventLog.MaxDetailChars),
+            UserInput = SessionEventLog.Sanitize(
+                result.ToCompactSummary(SessionEventLog.MaxPreviewChars), SessionEventLog.MaxPreviewChars),
+        });
+    }
+
     private string RequireArtifactsRoot()
     {
         if (!HistoryEnabled || _active?.ArtifactsDirectory is not { } root)
