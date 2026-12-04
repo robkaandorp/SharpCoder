@@ -1,5 +1,6 @@
 using Microsoft.Extensions.AI;
 using SharpCoder.Providers;
+using Spectre.Console;
 using static SharpCoder.Cli.Tests.FakeModelCatalog;
 
 namespace SharpCoder.Cli.Tests;
@@ -326,7 +327,7 @@ public class ModelPickerModelTests
 
     // ── view ────────────────────────────────────────────────────────────────
 
-    private static string Plain(string s) => System.Text.RegularExpressions.Regex.Replace(s, "\u001b\\[[0-9;]*m", string.Empty);
+    private static string Plain(string s) => System.Text.RegularExpressions.Regex.Replace(s, "\u001b\\[[0-9;]*[mK]", string.Empty);
 
     [Fact]
     public void View_TreeHasHeaderWindowDetailAndHint_AllFittingTheWidth()
@@ -414,6 +415,114 @@ public class ModelPickerModelTests
         Assert.Contains("extra-high  ✗ not offered", Plain(lines[6]));
         Assert.Contains("Enter apply", Plain(lines[^1]));
         Assert.All(lines, l => Assert.True(ToolDisplayFormatters.CellWidth(Plain(l)) <= 79, Plain(l)));
+    }
+
+    [Fact]
+    public void View_FunctionalColors_DistinguishProvidersActivePreviewHiddenAndSelectedRows()
+    {
+        var providers = new List<PickerProvider>
+        {
+            new("copilot",
+            [
+                Chat("claude-sonnet-4.6", context: 200_000, reasoning: Levels("low", "high")),
+                Chat("gpt-5.3-preview", preview: true),
+                Chat("gpt-4o", hidden: true),
+            ]),
+            new("ollama-cloud", [Chat("qwen-plain", tools: false)]),
+        };
+        var m = new ModelPickerModel(providers, "copilot", "claude-sonnet-4.6");
+        m.ToggleShowAll();
+        m.Move(1); // move cursor to gpt-5.3-preview so claude-sonnet-4.6 is visible unselected
+
+        var lines = ModelPickerView.RenderTree(m, "copilot/claude-sonnet-4.6", "high", 90, 8, colorSystem: ColorSystem.TrueColor);
+
+        // Header: dark-slate bar, cyan active model, yellow filter/all badge, ends cleanly with 0K + reset.
+        Assert.Contains(ModelPickerView.TrueColorHeaderBg, lines[0], StringComparison.Ordinal);
+        Assert.Contains("\u001b[38;5;14m", lines[0], StringComparison.Ordinal); // cyan model
+        Assert.Contains("\u001b[38;5;11m", lines[0], StringComparison.Ordinal); // yellow filter / [all]
+        Assert.EndsWith("\u001b[0K\u001b[0m", lines[0], StringComparison.Ordinal);
+
+        // Provider row: cyan accent + bold, dim summary.
+        Assert.Contains("\u001b[96m", lines[1], StringComparison.Ordinal);
+        Assert.Contains("\u001b[2m", lines[1], StringComparison.Ordinal);
+
+        // Unselected active model: green ID + green active tag.
+        Assert.Contains("claude-sonnet-4.6", Plain(lines[2]), StringComparison.Ordinal);
+        Assert.Contains("\u001b[32m", lines[2], StringComparison.Ordinal);
+
+        // Selected preview model: cobalt highlight bar keeping bright yellow preview badge alive.
+        Assert.Contains("gpt-5.3-preview", Plain(lines[3]), StringComparison.Ordinal);
+        Assert.Contains(ModelPickerView.TrueColorSelectBg, lines[3], StringComparison.Ordinal);
+        Assert.Contains("\u001b[38;5;11m", lines[3], StringComparison.Ordinal); // bright yellow preview
+        Assert.EndsWith("\u001b[0K\u001b[0m", lines[3], StringComparison.Ordinal);
+
+        // Hidden model: dimmed ID and dimmed hidden tag.
+        Assert.Contains("gpt-4o", Plain(lines[4]), StringComparison.Ordinal);
+        Assert.Contains("\u001b[2mgpt-4o", lines[4], StringComparison.Ordinal);
+
+        // Hint line: cyan key caps + dim descriptions.
+        Assert.Contains("\u001b[96mEnter\u001b[0m", lines[^1], StringComparison.Ordinal);
+        Assert.All(lines, l => Assert.True(ToolDisplayFormatters.CellWidth(Plain(l)) <= 89, Plain(l)));
+    }
+
+    [Fact]
+    public void View_ReasoningStep_ColorsSupportedUnsupportedAndCaveatVerdicts()
+    {
+        var step = Step(Chat("claude-sonnet-4.6", reasoning: Levels("low", "medium", "high")), ReasoningEffort.High);
+        var lines = ModelPickerView.RenderReasoning(step, "high", 80, ReasoningStepModel.RowCount, ColorSystem.TrueColor);
+
+        // Header uses the slate bar.
+        Assert.Contains(ModelPickerView.TrueColorHeaderBg, lines[0], StringComparison.Ordinal);
+        // Supported unselected row ('low'): green ✓.
+        Assert.Contains("\u001b[32m✓", lines[3], StringComparison.Ordinal);
+        // Selected current supported row ('high'): cobalt bar with bright green label and ✓.
+        Assert.Contains(ModelPickerView.TrueColorSelectBg, lines[5], StringComparison.Ordinal);
+        Assert.Contains("\u001b[38;5;10m", lines[5], StringComparison.Ordinal);
+        // Unsupported row ('extra-high'): red ✗.
+        Assert.Contains("\u001b[91m✗", lines[6], StringComparison.Ordinal);
+        // Detail line reflects the selected verdict color (green for ✓).
+        Assert.Contains("\u001b[32m✓", lines[^2], StringComparison.Ordinal);
+
+        // On/off caveat ('on (...)') is yellow.
+        var onOff = Step(new ProviderModelInfo("kimi-k2.6", Type: "chat",
+            Reasoning: new ProviderReasoningInfo(ReasoningReporting.OnOffOnly, ["false", "true"], true)),
+            null, "ollama-cloud");
+        var onOffLines = ModelPickerView.RenderReasoning(onOff, "provider default", 80, ReasoningStepModel.RowCount, ColorSystem.TrueColor);
+        Assert.Contains("\u001b[93mon (", onOffLines[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void View_NoColors_EmitsZeroColorSequences_AndEightBitUses256ColorBars()
+    {
+        var m = VendorTree();
+        var plainLines = ModelPickerView.RenderTree(m, "copilot/claude-sonnet-4.6", "high", 80, 8, colorSystem: ColorSystem.NoColors);
+        var step = Step(Chat("claude-sonnet-4.6", reasoning: Levels("low", "high")), ReasoningEffort.High);
+        var plainReasoning = ModelPickerView.RenderReasoning(step, "high", 80, ReasoningStepModel.RowCount, ColorSystem.NoColors);
+
+        // Only structural SGR (0 reset, 1 bold, 2 dim, 7 reverse) may appear when ColorSystem is NoColors.
+        var colorCodePattern = new System.Text.RegularExpressions.Regex("\u001b\\[(?:3[0-9]|4[0-9]|9[0-7])");
+        Assert.All(plainLines.Concat(plainReasoning), line =>
+            Assert.False(colorCodePattern.IsMatch(line), $"Unexpected color SGR in NoColors mode: {line}"));
+        Assert.Contains("\u001b[7m", string.Concat(plainLines), StringComparison.Ordinal);
+
+        // EightBit uses 256-color header and selection bars, not 24-bit RGB sequences.
+        var eightBit = ModelPickerView.RenderTree(m, "copilot/claude-sonnet-4.6", "high", 80, 8, colorSystem: ColorSystem.EightBit);
+        Assert.Contains(ModelPickerView.EightBitHeaderBg, eightBit[0], StringComparison.Ordinal);
+        Assert.Contains(ModelPickerView.EightBitSelectBg, string.Concat(eightBit), StringComparison.Ordinal);
+        Assert.DoesNotContain("48;2;", string.Concat(eightBit), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void View_TrueColor_NarrowAndWideCharacters_NeverExceedWidthOrSplitEscapes()
+    {
+        var evil = Chat("ev\u001b[2Jil日本語日本語日本語日本語日本語日本語", preview: true);
+        var m = Tree("ollama-local", "x", [new PickerProvider("ollama-local", [evil])]);
+        m.AppendFilter("日本");
+
+        var lines = ModelPickerView.RenderTree(m, "ollama-local/ev日本語日本語", "high", 40, 5, colorSystem: ColorSystem.TrueColor);
+
+        Assert.DoesNotContain("\u001b[2J", string.Concat(lines), StringComparison.Ordinal);
+        Assert.All(lines, l => Assert.True(ToolDisplayFormatters.CellWidth(Plain(l)) <= 39, Plain(l)));
     }
 
     // ── vendor grouping (phase 2) ───────────────────────────────────────────

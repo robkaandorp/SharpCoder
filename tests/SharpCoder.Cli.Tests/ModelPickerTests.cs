@@ -254,6 +254,54 @@ public class ModelPickerTests
     }
 
     [Fact]
+    public void Painting_TrueColorBackgrounds_TrackSelectionAndClearCleanly()
+    {
+        var rig = new Rig(80, 24);
+        rig.Screen.Feed("earlier output\r\n");
+        const string headerBg = "48;2;24;34;48";
+        const string selectBg = "48;2;25;53;86";
+        var headerBeforeMove = false;
+        var row3SelectedBeforeMove = false;
+        var row4SelectedBeforeMove = false;
+        var row3SelectedAfterMove = false;
+        var row4SelectedAfterMove = false;
+
+        var keys = new Script([Down, Esc])
+        {
+            OnRead = n =>
+            {
+                rig.Flush();
+                if (n == 1)
+                {
+                    headerBeforeMove = rig.Screen.RowHasBackground(1, headerBg);
+                    row3SelectedBeforeMove = rig.Screen.RowHasBackground(3, selectBg);
+                    row4SelectedBeforeMove = rig.Screen.RowHasBackground(4, selectBg);
+                }
+                else if (n == 2)
+                {
+                    row3SelectedAfterMove = rig.Screen.RowHasBackground(3, selectBg);
+                    row4SelectedAfterMove = rig.Screen.RowHasBackground(4, selectBg);
+                }
+            },
+        };
+
+        rig.Picker(keys).ChooseModel(Tree(), "copilot/claude-sonnet-4.6", "high");
+        rig.Flush();
+
+        Assert.True(headerBeforeMove);
+        Assert.True(row3SelectedBeforeMove);
+        Assert.False(row4SelectedBeforeMove);
+        Assert.False(row3SelectedAfterMove);
+        Assert.True(row4SelectedAfterMove);
+        // After Esc every row has no leftover header or selection background.
+        for (var r = 0; r < 24; r++)
+        {
+            Assert.False(rig.Screen.RowHasBackground(r, headerBg), $"stray header bg on row {r}");
+            Assert.False(rig.Screen.RowHasBackground(r, selectBg), $"stray select bg on row {r}");
+        }
+    }
+
+    [Fact]
     public void Painting_ErasesTheRegion_OnCancelAndOnEndOfInput_Too()
     {
         foreach (var script in new[] { new[] { Esc }, [CtrlC], Array.Empty<ReplKeyEvent>() })

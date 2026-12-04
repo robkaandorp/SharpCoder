@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Spectre.Console;
 
 namespace SharpCoder.Cli;
 
@@ -81,7 +82,7 @@ internal sealed class ModelPicker : IModelPicker
 
         return Run(
             window,
-            () => ModelPickerView.RenderTree(model, currentModel, currentReasoning, Width, window),
+            () => ModelPickerView.RenderTree(model, currentModel, currentReasoning, Width, window, colorSystem: Colors),
             key => OnTreeKey(model, key, window));
     }
 
@@ -90,11 +91,13 @@ internal sealed class ModelPicker : IModelPicker
         var window = ReasoningStepModel.RowCount;
         return Run(
             window,
-            () => ModelPickerView.RenderReasoning(step, currentReasoning, Width, window),
+            () => ModelPickerView.RenderReasoning(step, currentReasoning, Width, window, Colors),
             key => OnReasoningKey(step, key));
     }
 
     private int Width => _ui.RenderConsole.Profile.Width;
+
+    private ColorSystem Colors => _ui.RenderConsole.Profile.Capabilities.ColorSystem;
 
     // ------------------------------------------------------------------ loop
 

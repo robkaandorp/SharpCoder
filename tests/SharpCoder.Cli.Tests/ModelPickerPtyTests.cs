@@ -106,6 +106,9 @@ public class ModelPickerPtyTests
                     }
                 }, ct);
 
+                static string StripAnsi(string text)
+                    => System.Text.RegularExpressions.Regex.Replace(text, "\u001b\\[[0-9;?]*[ -/]*[@-~]", string.Empty);
+
                 async Task<string> WaitForAsync(Func<string, bool> predicate, string desc, int from = 0)
                 {
                     var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
@@ -114,7 +117,7 @@ public class ModelPickerPtyTests
                         string snap;
                         lock (outputLock)
                             snap = output.ToString();
-                        if (predicate(snap[Math.Min(from, snap.Length)..]))
+                        if (predicate(StripAnsi(snap[Math.Min(from, snap.Length)..])))
                             return snap;
                         if (stdoutTask.IsCompleted)
                             Assert.Fail($"PTY stdout closed before {desc}. Captured:\n{snap}");
@@ -156,8 +159,11 @@ public class ModelPickerPtyTests
                 var opened = await WaitForAsync(
                     s => s.Contains("filter: _", StringComparison.Ordinal) && s.Contains("Enter pick", StringComparison.Ordinal),
                     "picker region", mark);
-                Assert.Contains("ollama-local — 3 models", opened[mark..], StringComparison.Ordinal);
-                Assert.Contains("beta:latest   active", opened[mark..], StringComparison.Ordinal);
+                var openedPlain = StripAnsi(opened[mark..]);
+                Assert.Contains("ollama-local — 3 models", openedPlain, StringComparison.Ordinal);
+                Assert.Contains("beta:latest   active", openedPlain, StringComparison.Ordinal);
+                Assert.Contains(ModelPickerView.TrueColorHeaderBg, opened[mark..], StringComparison.Ordinal);
+                Assert.Contains(ModelPickerView.TrueColorSelectBg, opened[mark..], StringComparison.Ordinal);
 
                 // 3. A real Esc press cancels (no filter yet): the old model stays and the region is erased.
                 mark = Length();
