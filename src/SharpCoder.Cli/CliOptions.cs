@@ -444,7 +444,8 @@ public sealed class CliOptions
             the --no-* / --writes / --web-tools / --env-context / --hide-cursor / --status-bar
             options above turn config settings back off or on. status-bar accepts true/false;
             /statusbar on|off changes it for the current REPL and /config save can persist it.
-            In the REPL, /model <name> [reasoning], /reasoning <level> and /context-window
+            In the REPL, a bare /model opens a keyboard model picker on interactive terminals;
+            /model <name> [reasoning], /reasoning <level> and /context-window
             <tokens> change the model, reasoning effort and context window for the running
             process; /config save can persist them. /models lists what every configured provider
             offers (copilot, ollama-cloud, ollama-local); name one to list only that provider. At startup a model that Copilot or Ollama

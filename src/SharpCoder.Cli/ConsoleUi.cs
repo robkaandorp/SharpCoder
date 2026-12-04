@@ -664,7 +664,7 @@ public sealed class ConsoleUi
         table.AddRow("/fork [[name]]", "Copy the current session into a new fork with its own identity");
         table.AddRow("/compact", "Compact the active session history now");
         table.AddRow("/compact clear", "Archive and empty the active context (the session, artifacts and checkpoints stay)");
-        table.AddRow("/model [[name]] [[reasoning]]", "Show or switch the model for this process (optionally setting reasoning too)");
+        table.AddRow("/model [[name]] [[reasoning]]", "Open the model picker (interactive terminals); /model <name> [[reasoning]] switches directly");
         table.AddRow("/models [[provider]] [[all]] [[refresh]] [[text]]", "List the models a provider offers (copilot, ollama-cloud, ollama-local); an exact id shows its details");
         table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
         table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
@@ -1124,6 +1124,33 @@ public sealed class ConsoleUi
 
             col += cellWidth;
         }
+    }
+
+    /// <summary>
+    /// Reserves the multi-row region of the model picker (one linefeed fewer than rows) and paints it.
+    /// The cursor ends on the region's first row. Painting is serialized with the other transient output.
+    /// </summary>
+    internal void BeginPickerRegion(IReadOnlyList<string> lines)
+    {
+        lock (_turnOutputGate)
+            TerminalStatusWriter.BeginRegion(RenderConsole, lines, RenderConsole.Profile.Capabilities.ColorSystem);
+    }
+
+    /// <summary>Repaints every row of an already-reserved picker region in place.</summary>
+    internal void RepaintPickerRegion(IReadOnlyList<string> lines)
+    {
+        lock (_turnOutputGate)
+        {
+            TerminalStatusWriter.RepaintRegion(
+                RenderConsole, lines, RenderConsole.Profile.Width, RenderConsole.Profile.Capabilities.ColorSystem);
+        }
+    }
+
+    /// <summary>Blanks the picker region and leaves the cursor on its first row, ready for normal output.</summary>
+    internal void ClearPickerRegion(int rows)
+    {
+        lock (_turnOutputGate)
+            TerminalStatusWriter.ClearRegion(RenderConsole, rows, RenderConsole.Profile.Width);
     }
 
     /// <summary>Shows the terminal cursor before the REPL reads a line of user input.</summary>

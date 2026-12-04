@@ -173,8 +173,8 @@ internal static class ModelListFormatter
         if (!string.IsNullOrWhiteSpace(filter))
             chat = chat.Where(m => m.Id.Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase));
 
-        var copilot = string.Equals(provider, "copilot", StringComparison.OrdinalIgnoreCase);
-        bool IsLeftOut(ProviderModelInfo m) => copilot ? m.Hidden : m.SupportsTools == false;
+        var copilot = IsCopilot(provider);
+        bool IsLeftOut(ProviderModelInfo m) => ModelListFormatter.IsLeftOut(provider, m);
 
         // Alphabetical (case-insensitive, ordinal) inside each group, so a list is easy to scan whatever
         // order the provider returned it in. The left-out group still follows the shown one.
@@ -195,6 +195,18 @@ internal static class ModelListFormatter
 
         return new Listing(rows, all ? 0 : leftOut.Count, copilot ? "hidden" : "without tools");
     }
+
+    private static bool IsCopilot(string provider) => string.Equals(provider, "copilot", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether a chat model is valid but not shown by default: a Copilot entry hidden from the model
+    /// picker, or an Ollama model that reports no tool support. Shared by <c>/models</c> and the picker.
+    /// </summary>
+    public static bool IsLeftOut(string provider, ProviderModelInfo model)
+        => IsCopilot(provider) ? model.Hidden : model.SupportsTools == false;
+
+    /// <summary>The word for what <see cref="IsLeftOut"/> leaves out: <c>hidden</c> or <c>without tools</c>.</summary>
+    public static string LeftOutLabelFor(string provider) => IsCopilot(provider) ? "hidden" : "without tools";
 
     private static string? Note(ProviderModelInfo model, bool copilot, bool leftOutShown)
     {

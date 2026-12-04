@@ -133,6 +133,16 @@ internal static class Program
             artifactTools,
             compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
             settings: modelSettings);
+        // One key source for the line editor and the model picker: it owns the queue of pending keys.
+        var keySource = new ConsoleReplKeySource();
+        var modelPicker = new ModelPicker(
+            ui,
+            keySource,
+            setTreatControlCAsInput: v =>
+            {
+                try { Console.TreatControlCAsInput = v; } catch { }
+            },
+            isTerminal: () => !Console.IsInputRedirected && !Console.IsOutputRedirected);
         var modelCommands = new ModelCommandHandler(
             ui,
             modelSettings,
@@ -146,7 +156,8 @@ internal static class Program
             retainTokens: () => factory.CompactionRetainTokens,
             recordChange: sessions.RecordSettingsChangeAsync,
             markLive: configManager.MarkLive,
-            catalog: factory.Catalog);
+            catalog: factory.Catalog,
+            picker: modelPicker);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
         AgentSession session;
@@ -199,7 +210,7 @@ internal static class Program
         {
             exitCode = options.Command == Command.Run
                 ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
-                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache)
+                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache, keySource)
                     .ConfigureAwait(false);
         }
         finally
@@ -251,7 +262,8 @@ internal static class Program
         SessionManager sessions,
         SessionCommandHandler sessionCommands,
         ModelCommandHandler modelCommands,
-        StatusBarSnapshotCache statusBarCache)
+        StatusBarSnapshotCache statusBarCache,
+        ConsoleReplKeySource keySource)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -277,7 +289,6 @@ internal static class Program
         SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
         var replHistory = new ReplHistory();
-        var keySource = new ConsoleReplKeySource();
         Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
             ExternalEditorLauncher.EditAsync(
                 initial,

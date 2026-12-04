@@ -29,7 +29,8 @@ internal sealed class ModelCommandHandler(
     Func<int>? retainTokens = null,
     Func<string, string?, string?, CancellationToken, Task>? recordChange = null,
     Action<string>? markLive = null,
-    IModelCatalog? catalog = null)
+    IModelCatalog? catalog = null,
+    IModelPicker? picker = null)
 {
     private const string ReasoningChoices = "none, low, medium, high, extra-high, default";
 
@@ -44,6 +45,7 @@ internal sealed class ModelCommandHandler(
     private readonly Func<string, string?, string?, CancellationToken, Task>? _recordChange = recordChange;
     private readonly Action<string>? _markLive = markLive;
     private readonly IModelCatalog _catalog = catalog ?? NullModelCatalog.Instance;
+    private readonly IModelPicker? _picker = picker;
 
     /// <summary>Deadline of the lookups made around <c>/model</c> and <c>/reasoning</c>; tests shorten it.</summary>
     internal static TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
@@ -62,6 +64,14 @@ internal sealed class ModelCommandHandler(
         var parts = Split(arg);
         if (parts.Length == 0)
         {
+            // On an interactive terminal a bare /model is the picker; everywhere else (pipes, logs, raw,
+            // plain or too-small terminals) it keeps printing the current model and its detail.
+            if (_picker is { CanOpen: true } && _switchModel is not null)
+            {
+                await RunPickerAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
             ShowModel();
             await ShowActiveModelDetailAsync(ct).ConfigureAwait(false);
             return;
@@ -279,25 +289,12 @@ internal sealed class ModelCommandHandler(
         // A named provider lists just that one. Without a name every configured provider is listed,
         // the active one first, so the command shows what the user can switch to. The active provider
         // is always included: if it is the problem, its error is the useful answer.
-        var providers = new List<string>();
-        var notConfigured = new List<string>();
+        List<string> providers;
+        List<string> notConfigured = [];
         if (provider is not null)
-        {
-            providers.Add(provider);
-        }
+            providers = [provider];
         else
-        {
-            providers.Add(active);
-            foreach (var name in ListableProviders)
-            {
-                if (string.Equals(name, active, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (_catalog.IsConfigured(name))
-                    providers.Add(name);
-                else
-                    notConfigured.Add(name);
-            }
-        }
+            (providers, notConfigured) = SelectProviders(active);
 
         if (providers.Count == 1 && providers[0] == "github")
         {
@@ -347,6 +344,128 @@ internal sealed class ModelCommandHandler(
 
         if (notConfigured.Count > 0)
             _ui.Info($"not configured: {string.Join(", ", notConfigured)} (name one, for example /models {notConfigured[0]}, to list it anyway).");
+    }
+
+    /// <summary>
+    /// The providers a bare <c>/models</c> or the picker covers: the active one always (so its error is
+    /// shown when it is the problem), then every other provider that is configured, in a fixed order.
+    /// Providers that are not set up are returned separately and never queried.
+    /// </summary>
+    private (List<string> Providers, List<string> NotConfigured) SelectProviders(string active)
+    {
+        var providers = new List<string> { active };
+        var notConfigured = new List<string>();
+        foreach (var name in ListableProviders)
+        {
+            if (string.Equals(name, active, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (_catalog.IsConfigured(name))
+                providers.Add(name);
+            else
+                notConfigured.Add(name);
+        }
+
+        return (providers, notConfigured);
+    }
+
+    // ------------------------------------------------------------------ the picker
+
+    /// <summary>
+    /// Bare <c>/model</c> on an interactive terminal: fetch the lists (cancellable with Ctrl+C), let the user
+    /// pick a model and a reasoning level, then apply the choice through <see cref="HandleModelAsync"/> as
+    /// <c>/model &lt;provider&gt;/&lt;id&gt; [level]</c>. The picker chooses only; validation, the switch,
+    /// the settings rows and the notices are the ones of the typed command.
+    /// </summary>
+    private async Task RunPickerAsync(CancellationToken ct)
+    {
+        var picker = _picker!;
+        var (active, activeModel) = ActiveProviderAndModel();
+        var (selected, _) = active == "github" ? ([], []) : SelectProviders(active);
+        selected.RemoveAll(p => p == "github");
+        if (selected.Count == 0)
+        {
+            ShowModel();
+            _ui.Info(ProviderModelCatalogMessages.GithubRetired);
+            return;
+        }
+
+        _ui.Info("fetching models…");
+        var fetched = await Task.WhenAll(selected.Select(p => FetchAsync(p, refresh: false, ct))).ConfigureAwait(false);
+        var providers = new List<PickerProvider>();
+        for (var i = 0; i < selected.Count; i++)
+        {
+            var (models, error) = fetched[i];
+            providers.Add(new PickerProvider(selected[i], models ?? [], models is null ? error : null));
+        }
+
+        if (!providers.Any(p => p.Error is null && p.Models.Any(m => m.IsChat)))
+        {
+            // Nothing to pick from: say why (one line each) and keep today's output.
+            foreach (var p in providers.Where(p => p.Error is not null))
+                _ui.Error(p.Error!);
+            if (providers.All(p => p.Error is null))
+                _ui.Info("no chat models are offered by the configured providers.");
+            ShowModel();
+            return;
+        }
+
+        var tree = new ModelPickerModel(providers, active, activeModel);
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var current = _settings.Current;
+            var currentModel = current.DisplayModel ?? "provider default";
+            var currentReasoning = RuntimeModelSettings.FormatReasoning(current.Reasoning);
+
+            if (picker.ChooseModel(tree, currentModel, currentReasoning) != PickerExit.Chosen)
+            {
+                ShowModel("model unchanged");
+                return;
+            }
+
+            var node = tree.Current!;
+            var provider = node.Provider;
+            var listed = node.Model!;
+
+            ReasoningEffort? level = current.Reasoning;
+            var levelChosen = false;
+            if (ReasoningStepModel.IsNeeded(listed))
+            {
+                // Ollama lists capabilities only; the thinking levels need /api/show (Copilot's list has them).
+                var detailed = listed;
+                try
+                {
+                    detailed = await WithLookupAsync(
+                        token => _catalog.GetAsync(provider, listed.Id, false, token), ct).ConfigureAwait(false) ?? listed;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
+                {
+                    _ui.Info($"model details unavailable ({Reason(ex)}).");
+                }
+
+                var step = new ReasoningStepModel(provider, detailed, current.Reasoning,
+                    (name, model, effort) => _catalog.CheckReasoning(name, model, effort));
+                var stepExit = picker.ChooseReasoning(step, currentReasoning);
+                if (stepExit == PickerExit.Back)
+                    continue;
+                if (stepExit != PickerExit.Chosen)
+                {
+                    ShowModel("model unchanged");
+                    return;
+                }
+
+                level = step.Selected.Level;
+                levelChosen = level != current.Reasoning;
+            }
+
+            var arg = $"{provider}/{listed.Id}" + (levelChosen ? " " + (level is null ? "default" : RuntimeModelSettings.FormatReasoning(level)) : string.Empty);
+            await HandleModelAsync(arg, ct).ConfigureAwait(false);
+            return;
+        }
     }
 
     /// <summary>One provider's list, or the single error line to print. Cancellation propagates.</summary>

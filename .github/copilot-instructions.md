@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,700 passed, 0 failed, 0 skipped (1,023 core, 599 provider, 1,078 CLI). To run a targeted class:
+2,759 passed, 0 failed, 0 skipped (1,023 core, 599 provider, 1,137 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -276,6 +276,19 @@ description in sync; never expose a model-controlled bypass.
   sandbox still fails closed before the client is built and before any model turn. Test seams
   default to `NullModelCatalog` so tests never touch the network. The `github` provider has no
   list.
+- **The model picker is a chooser only:** a bare `/model` opens `ModelPicker` (pure state in
+  `ModelPickerModel`/`ReasoningStepModel`, pure lines in `ModelPickerView`) only when
+  `IModelPicker.CanOpen` (interactive ANSI terminal, not raw or redirected, at least 40×12) and a
+  switch delegate exists; every other case keeps the old text output. The picker returns a choice
+  and never switches models, writes sessions or touches settings: `ModelCommandHandler.RunPickerAsync`
+  applies it through `HandleModelAsync("<provider>/<id> [level]")`, so validation, notices and
+  `settings_changed` rows stay in one code path. Lists are fetched *before* the picker opens (key
+  reads block; Ctrl+C cancels the fetch). The picker paints one fixed-height region through
+  `ConsoleUi.BeginPickerRegion`/`RepaintPickerRegion`/`ClearPickerRegion` (the `TerminalStatusWriter`
+  cursor protocol under `_turnOutputGate`, never `DECSTBM`), erases it in a `finally` on every exit path,
+  and sets `Console.TreatControlCAsInput` only while it reads keys, restoring it in the same
+  `finally`. It must share the REPL's single `ConsoleReplKeySource` (it owns the pending-key queue).
+  Every line is clipped to the cell width and remote strings are sanitized, because lines are raw ANSI.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only
