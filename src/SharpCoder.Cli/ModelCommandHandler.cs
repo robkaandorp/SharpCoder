@@ -1,13 +1,18 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using SharpCoder.Providers;
 
 namespace SharpCoder.Cli;
 
 /// <summary>
 /// REPL commands that change the model settings while the process runs:
-/// <c>/model [name] [reasoning]</c>, <c>/reasoning [level]</c> and <c>/context-window [tokens]</c>.
+/// <c>/model [name] [reasoning]</c>, <c>/reasoning [level]</c> and <c>/context-window [tokens]</c>,
+/// plus <c>/models</c>, which lists what a provider offers.
 /// Used without an argument each command shows its current value. The settings are live for
 /// the whole process: they are not written to <c>config.yaml</c> (use <c>/config save</c>) and
 /// are never stored in a session file. Errors are reported through the injected console so a
@@ -23,7 +28,8 @@ internal sealed class ModelCommandHandler(
     Func<double>? compactionThreshold = null,
     Func<int>? retainTokens = null,
     Func<string, string?, string?, CancellationToken, Task>? recordChange = null,
-    Action<string>? markLive = null)
+    Action<string>? markLive = null,
+    IModelCatalog? catalog = null)
 {
     private const string ReasoningChoices = "none, low, medium, high, extra-high, default";
 
@@ -37,6 +43,15 @@ internal sealed class ModelCommandHandler(
     private readonly Func<int>? _retainTokens = retainTokens;
     private readonly Func<string, string?, string?, CancellationToken, Task>? _recordChange = recordChange;
     private readonly Action<string>? _markLive = markLive;
+    private readonly IModelCatalog _catalog = catalog ?? NullModelCatalog.Instance;
+
+    /// <summary>Deadline of the lookups made around <c>/model</c> and <c>/reasoning</c>; tests shorten it.</summary>
+    internal static TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    private static readonly string[] ProviderNames = ["copilot", "ollama-cloud", "ollama-local", "github"];
+
+    /// <summary>The providers with a model list, in the order a bare <c>/models</c> shows them.</summary>
+    private static readonly string[] ListableProviders = ["copilot", "ollama-cloud", "ollama-local"];
 
     /// <summary>
     /// Handles <c>/model [name] [reasoning]</c>. The combined form is atomic: an invalid
@@ -48,6 +63,7 @@ internal sealed class ModelCommandHandler(
         if (parts.Length == 0)
         {
             ShowModel();
+            await ShowActiveModelDetailAsync(ct).ConfigureAwait(false);
             return;
         }
 
@@ -74,6 +90,19 @@ internal sealed class ModelCommandHandler(
         if (_switchModel is null)
         {
             _ui.Error("model switching is unavailable in this session.");
+            return;
+        }
+
+        // Validation precedes the commit point and honours cancellation; nothing after the commit does.
+        try
+        {
+            if (!await ValidateRequestedModelAsync(parts[0], ct).ConfigureAwait(false))
+                return;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
+            _ui.Info("cancelled.");
             return;
         }
 
@@ -113,6 +142,7 @@ internal sealed class ModelCommandHandler(
                 RuntimeModelSettings.FormatReasoning(reasoning)).ConfigureAwait(false);
 
         ShowModel(switched ? null : "model unchanged");
+        await ShowModelNoticesAsync(parts[0], switched, parts.Length == 2, ct).ConfigureAwait(false);
     }
 
     /// <summary>Handles <c>/reasoning [level]</c>; <c>default</c> resets to the provider default.</summary>
@@ -148,6 +178,10 @@ internal sealed class ModelCommandHandler(
         await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous),
             RuntimeModelSettings.FormatReasoning(level)).ConfigureAwait(false);
         _ui.Info($"reasoning: {RuntimeModelSettings.FormatReasoning(_settings.Current.Reasoning)}");
+
+        // The level is already applied; a mismatch with the active model is only reported.
+        if (level is not null)
+            await ShowReasoningNoticeAsync(_settings.Current.DisplayModel, level, stranded: false, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -215,6 +249,328 @@ internal sealed class ModelCommandHandler(
         }
     }
 
+    // ------------------------------------------------------------------ /models
+
+    /// <summary>
+    /// Handles <c>/models [provider] [all] [refresh] [text|id]</c>: lists what a provider offers, or
+    /// shows one model in detail when the text is an exact id. Cancellation propagates to the caller.
+    /// </summary>
+    public async Task HandleModelsAsync(string? arg, CancellationToken ct = default)
+    {
+        string? provider = null;
+        var all = false;
+        var refresh = false;
+        var text = new List<string>();
+        foreach (var word in Split(arg))
+        {
+            if (provider is null && text.Count == 0 && ProviderNames.Contains(word, StringComparer.OrdinalIgnoreCase))
+                provider = word.ToLowerInvariant();
+            else if (word.Equals("all", StringComparison.OrdinalIgnoreCase))
+                all = true;
+            else if (word.Equals("refresh", StringComparison.OrdinalIgnoreCase))
+                refresh = true;
+            else
+                text.Add(word);
+        }
+
+        var (active, activeModel) = ActiveProviderAndModel();
+        var filter = text.Count == 0 ? null : string.Join(' ', text);
+
+        // A named provider lists just that one. Without a name every configured provider is listed,
+        // the active one first, so the command shows what the user can switch to. The active provider
+        // is always included: if it is the problem, its error is the useful answer.
+        var providers = new List<string>();
+        var notConfigured = new List<string>();
+        if (provider is not null)
+        {
+            providers.Add(provider);
+        }
+        else
+        {
+            providers.Add(active);
+            foreach (var name in ListableProviders)
+            {
+                if (string.Equals(name, active, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (_catalog.IsConfigured(name))
+                    providers.Add(name);
+                else
+                    notConfigured.Add(name);
+            }
+        }
+
+        if (providers.Count == 1 && providers[0] == "github")
+        {
+            _ui.Error(ProviderModelCatalogMessages.GithubRetired);
+            return;
+        }
+
+        providers.RemoveAll(p => p == "github");
+        var fetched = await Task.WhenAll(providers.Select(p => FetchAsync(p, refresh, ct))).ConfigureAwait(false);
+
+        var withoutMatch = new List<string>();
+        for (var i = 0; i < providers.Count; i++)
+        {
+            var name = providers[i];
+            var (models, error) = fetched[i];
+            if (models is null)
+            {
+                _ui.Error(error!);
+                continue;
+            }
+
+            if (filter is not null && ProviderModelInfo.Find(models, name, filter) is { IsChat: true } exact)
+            {
+                await ShowDetailAsync(name, exact, refresh, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            var activeForProvider = string.Equals(name, active, StringComparison.OrdinalIgnoreCase) ? activeModel : null;
+            var listing = ModelListFormatter.BuildListing(name, models, filter, all, activeForProvider);
+            if (listing.Rows.Count == 0)
+            {
+                if (filter is not null)
+                    withoutMatch.Add(name);
+                else
+                    _ui.Info(ModelListFormatter.Header(name, listing, filter, all));
+                continue;
+            }
+
+            _ui.Info(ModelListFormatter.Header(name, listing, filter, all));
+            SpectreWidgets.WriteWidget(_ui.RenderConsole, ModelListFormatter.BuildTable(listing));
+            if (ModelListFormatter.Footer(listing) is { } footer)
+                _ui.Info(footer);
+        }
+
+        if (withoutMatch.Count > 0 && filter is not null)
+            _ui.Info($"no {string.Join(", ", withoutMatch)} model matches '{ModelListFormatter.Clean(filter)}'.");
+
+        if (notConfigured.Count > 0)
+            _ui.Info($"not configured: {string.Join(", ", notConfigured)} (name one, for example /models {notConfigured[0]}, to list it anyway).");
+    }
+
+    /// <summary>One provider's list, or the single error line to print. Cancellation propagates.</summary>
+    private async Task<(IReadOnlyList<ProviderModelInfo>? Models, string? Error)> FetchAsync(
+        string provider, bool refresh, CancellationToken ct)
+    {
+        try
+        {
+            return (await _catalog.ListAsync(provider, refresh, ct).ConfigureAwait(false), null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (InvalidOperationException ex)
+        {
+            return (null, ModelListFormatter.Clean(ex.Message));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException)
+        {
+            return (null, $"could not list {provider} models: {Reason(ex)}");
+        }
+    }
+
+    /// <summary>Prints the detail table and the reasoning table of one model.</summary>
+    private async Task ShowDetailAsync(string provider, ProviderModelInfo listed, bool refresh, CancellationToken ct)
+    {
+        var detailed = listed;
+        try
+        {
+            // Ollama: the list carries capabilities only; context and thinking levels need /api/show.
+            detailed = await _catalog.GetAsync(provider, listed.Id, refresh, ct).ConfigureAwait(false) ?? listed;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
+        {
+            _ui.Info($"model details unavailable ({Reason(ex)}).");
+        }
+
+        SpectreWidgets.WriteWidget(_ui.RenderConsole, ModelListFormatter.BuildDetailTable(provider, detailed));
+        if (ModelListFormatter.BuildReasoningTable(_catalog, provider, detailed) is { } reasoning)
+            SpectreWidgets.WriteWidget(_ui.RenderConsole, reasoning);
+    }
+
+    /// <summary>Bare <c>/model</c>: the detail of the active model; a failed lookup is one dim line.</summary>
+    private async Task ShowActiveModelDetailAsync(CancellationToken ct)
+    {
+        var (provider, model) = ActiveProviderAndModel();
+        if (model is null || !_catalog.CanList(provider))
+            return;
+
+        try
+        {
+            var detail = await WithLookupAsync(
+                token => _catalog.GetAsync(provider, model, false, token), ct).ConfigureAwait(false);
+            if (detail is null)
+            {
+                _ui.Info($"model details unavailable ({provider} does not list '{ModelListFormatter.Clean(model)}').");
+                return;
+            }
+
+            await ShowDetailAsync(provider, detail, refresh: false, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
+        {
+            _ui.Info($"model details unavailable ({Reason(ex)}).");
+        }
+    }
+
+    // ------------------------------------------------------------------ /model validation and notices
+
+    /// <summary>
+    /// Checks the requested model against the provider's list before the switch. Returns
+    /// <see langword="false"/> when the request was refused (an error is printed and nothing changes).
+    /// A list that could not be fetched never blocks: one warning, then the switch proceeds.
+    /// </summary>
+    private async Task<bool> ValidateRequestedModelAsync(string requested, CancellationToken ct)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        if (string.IsNullOrWhiteSpace(parsed))
+            return true;
+
+        if (provider == "github")
+        {
+            _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' (the github provider has no model list); switching anyway.");
+            return true;
+        }
+
+        // Missing credentials (and a catalog that is not wired) are reported by the switch itself.
+        if (!_catalog.CanList(provider))
+            return true;
+
+        IReadOnlyList<ProviderModelInfo> list;
+        try
+        {
+            list = await WithLookupAsync(token => _catalog.ListAsync(provider, false, token), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
+        {
+            _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' ({Reason(ex)}); switching anyway.");
+            return true;
+        }
+
+        var verdict = ModelAvailability.Evaluate(provider, parsed, list);
+        switch (verdict.Kind)
+        {
+            case ModelAvailabilityKind.Available:
+                return true;
+
+            case ModelAvailabilityKind.Unverifiable:
+                _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' (no chat models were listed); switching anyway.");
+                return true;
+
+            case ModelAvailabilityKind.NotChat:
+                _ui.Error(ModelAvailability.NotChatMessage(verdict.Model!));
+                return false;
+
+            default:
+                var closest = verdict.Closest.Count == 0 ? string.Empty : $" Closest: {string.Join(", ", verdict.Closest)}.";
+                _ui.Error($"'{ModelListFormatter.Clean(parsed)}' is not offered by {provider}.{closest} Run /models {provider}.");
+                return false;
+        }
+    }
+
+    /// <summary>After a switch: reasoning checks for the new model, then the context-window hint.</summary>
+    private async Task ShowModelNoticesAsync(string requested, bool switched, bool reasoningGiven, CancellationToken ct)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
+            return;
+
+        // The model is already live: cancellation only skips the notices, it never reports "cancelled".
+        try
+        {
+            var info = await WithLookupAsync(token => _catalog.GetAsync(provider, model, false, token), ct).ConfigureAwait(false);
+            if (info is null)
+                return;
+
+            var level = _settings.Current.Reasoning;
+            if (level is not null && (switched || reasoningGiven))
+                PrintNotice(ModelListFormatter.ReasoningNotice(info.Id, level, _catalog.CheckReasoning(provider, info, level), stranded: switched && !reasoningGiven));
+
+            if (switched && ModelListFormatter.ContextHint(provider, info, _settings.Current.MaxContextTokens) is { } hint)
+                _ui.Info(hint);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or TimeoutException or InvalidOperationException)
+        {
+            // Notices are best-effort: an unreachable provider is silent here (unknown, not evidence).
+        }
+    }
+
+    /// <summary>Checks <paramref name="level"/> against the active model for <c>/reasoning</c>.</summary>
+    private async Task ShowReasoningNoticeAsync(string? displayModel, ReasoningEffort? level, bool stranded, CancellationToken ct)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(displayModel);
+        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
+            return;
+
+        try
+        {
+            var info = await WithLookupAsync(token => _catalog.GetAsync(provider, model, false, token), ct).ConfigureAwait(false);
+            if (info is not null)
+                PrintNotice(ModelListFormatter.ReasoningNotice(info.Id, level, _catalog.CheckReasoning(provider, info, level), stranded));
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or TimeoutException or InvalidOperationException)
+        {
+            // A failed lookup stays silent (Q18b): "could not look" is not evidence about the model.
+        }
+    }
+
+    private void PrintNotice(ModelListFormatter.Notice? notice)
+    {
+        if (notice is null)
+            return;
+        if (notice.IsWarning)
+            _ui.Warning(notice.Text);
+        else
+            _ui.Info(notice.Text);
+    }
+
+    /// <summary>Runs one provider lookup under <see cref="LookupTimeout"/>; a timeout becomes a <see cref="TimeoutException"/>.</summary>
+    private static async Task<T> WithLookupAsync<T>(Func<CancellationToken, Task<T>> lookup, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(LookupTimeout);
+        try
+        {
+            return await lookup(cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"timed out after {LookupTimeout.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture)} s");
+        }
+    }
+
+    /// <summary>The provider and model id of the active model (the provider default model when none is named).</summary>
+    private (string Provider, string? Model) ActiveProviderAndModel()
+    {
+        var (provider, model) = ChatClientFactory.ParseProviderAndModel(_settings.Current.DisplayModel);
+        return (provider, model ?? _catalog.GetDefaultModel(provider));
+    }
+
+    /// <summary>A short, single-line, credential-free reason taken from a lookup failure.</summary>
+    private static string Reason(Exception ex)
+    {
+        var text = ModelListFormatter.Clean(ex.Message).Trim();
+        if (text.Length == 0)
+            return "request failed";
+        return text.Length > 100 ? text[..100] + "…" : text;
+    }
+
     private void ApplyReasoning(ReasoningEffort? level)
     {
         if (_setReasoning is not null)
@@ -248,4 +604,11 @@ internal sealed class ModelCommandHandler(
 
     private static bool IsRecoverable(Exception ex)
         => SessionCommandErrors.IsRecoverable(ex) || ex is HttpRequestException or TimeoutException;
+}
+
+/// <summary>Fixed wording shared by the model-list commands.</summary>
+internal static class ProviderModelCatalogMessages
+{
+    /// <summary>GitHub Models (provider <c>github</c>) no longer exists; there is nothing to list.</summary>
+    public const string GithubRetired = "the github provider (GitHub Models) was retired on 2026-07-30 and has no model list.";
 }

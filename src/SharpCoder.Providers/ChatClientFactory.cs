@@ -429,7 +429,7 @@ public static class ChatClientFactory
                     };
                     httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-                    model ??= Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "gpt-oss:120b";
+                    model ??= GetDefaultModel("ollama-cloud")!;
                     var ollamaClient = new OllamaCachedUsageApiClient(httpClient);
                     ollamaClient.SelectedModel = model;
 
@@ -448,7 +448,7 @@ public static class ChatClientFactory
             case "ollama-local":
                 {
                     var url = Environment.GetEnvironmentVariable("OLLAMA_URL") ?? "http://localhost:11434";
-                    model ??= Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "llama3";
+                    model ??= GetDefaultModel("ollama-local")!;
 
                     // Converted from `new OllamaApiClient(new Uri(url))` to HttpClient-based
                     // construction so the reasoning-effort mapping handler can be injected into the
@@ -482,7 +482,7 @@ public static class ChatClientFactory
                     var token = ResolveGitHubEnvToken();
                     if (token is null) throw new InvalidOperationException("GH_TOKEN or GITHUB_TOKEN is required for github provider");
 
-                    model ??= Environment.GetEnvironmentVariable("GITHUB_MODEL") ?? "openai/gpt-4.1";
+                    model ??= GetDefaultModel("github")!;
 
                     var openAiClient = new OpenAIClient(
                         new ApiKeyCredential(token),
@@ -497,12 +497,28 @@ public static class ChatClientFactory
                 }
 
             case "copilot":
-                return CreateCopilotClient(model ?? Environment.GetEnvironmentVariable("COPILOT_MODEL") ?? "claude-sonnet-4.6");
+                return CreateCopilotClient(model ?? GetDefaultModel("copilot")!);
 
             default:
                 throw new InvalidOperationException($"Unknown LLM provider: '{provider}'");
         }
     }
+
+    /// <summary>
+    /// The model <see cref="Create"/> uses for <paramref name="provider"/> when none is given: the
+    /// provider's environment variable (<c>COPILOT_MODEL</c>, <c>OLLAMA_MODEL</c>, <c>GITHUB_MODEL</c>)
+    /// or its built-in default. <see cref="Create"/> itself uses this method, so the two cannot drift.
+    /// </summary>
+    /// <param name="provider"><c>copilot</c>, <c>ollama-cloud</c>, <c>ollama-local</c> or <c>github</c> (case-insensitive).</param>
+    /// <returns>The effective default model id, or <see langword="null"/> for an unknown provider.</returns>
+    public static string? GetDefaultModel(string? provider) => provider?.ToLowerInvariant() switch
+    {
+        "copilot" => Environment.GetEnvironmentVariable("COPILOT_MODEL") ?? "claude-sonnet-4.6",
+        "ollama-cloud" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "gpt-oss:120b",
+        "ollama-local" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "llama3",
+        "github" => Environment.GetEnvironmentVariable("GITHUB_MODEL") ?? "openai/gpt-4.1",
+        _ => null,
+    };
 
     /// <summary>
     /// Extracts an optional provider prefix from the model string.
@@ -544,6 +560,91 @@ public static class ChatClientFactory
             || model.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
             || model.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// Reports which Copilot endpoint a model is sent to. When a Copilot model catalog has been
+    /// fetched in this process (<see cref="ListModelsAsync"/>) and its entry lists exactly one of
+    /// <c>/responses</c> and <c>/chat/completions</c>, that decides; otherwise the name-based
+    /// <see cref="RequiresResponsesEndpoint"/> choice stands. Performs no I/O.
+    /// </summary>
+    /// <param name="model">Model ID without a provider prefix.</param>
+    /// <returns>The endpoint kind <see cref="Create"/> would use for the model right now.</returns>
+    public static CopilotEndpointKind GetCopilotEndpointKind(string model)
+        => ProviderModelCatalog.GetCopilotEndpointKind(model, ResolveCopilotToken());
+
+    /// <summary>
+    /// Reports whether <see cref="ListModelsAsync"/> can run for a provider: it has a model list and
+    /// its credentials are present. <c>github</c> (retired) and unknown providers return
+    /// <see langword="false"/>; <c>ollama-local</c> needs no credential.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <returns><see langword="true"/> when a list request can be made.</returns>
+    public static bool CanListModels(string? provider) => ProviderModelCatalog.CanList(provider);
+
+    /// <summary>
+    /// Reports whether the user has set a provider up, so a tool that lists every provider can skip the
+    /// others without waiting for a request to fail: a Copilot token, <c>OLLAMA_API_KEY</c> for
+    /// <c>ollama-cloud</c>, or an explicit <c>OLLAMA_URL</c> for <c>ollama-local</c>. <c>github</c> and
+    /// unknown providers return <see langword="false"/>. No I/O is performed.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <returns><see langword="true"/> when the provider's credentials or endpoint are configured.</returns>
+    public static bool IsProviderConfigured(string? provider) => ProviderModelCatalog.IsConfigured(provider);
+
+    /// <summary>
+    /// Describes where a provider's model list is fetched from, for messages: scheme, host and port of
+    /// the Ollama server (never userinfo, path or query). <see langword="null"/> for Copilot, whose
+    /// endpoint is per account, and for other providers.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <returns>The base address, or <see langword="null"/>.</returns>
+    public static string? DescribeModelListEndpoint(string? provider) => ProviderModelCatalog.DescribeEndpoint(provider);
+
+    /// <summary>
+    /// Lists the models a provider offers (<c>copilot</c>, <c>ollama-cloud</c> or <c>ollama-local</c>).
+    /// Entries are returned as reported: non-chat entries and hidden models are included and marked, so
+    /// callers decide what to show. The response is untrusted: size-capped, parsed defensively and
+    /// stripped of control characters.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <param name="refresh"><see langword="true"/> bypasses the 10-minute in-memory cache.</param>
+    /// <param name="cancellationToken">Cancels the request; a cancelled request is not cached.</param>
+    /// <returns>The models in provider order.</returns>
+    /// <exception cref="InvalidOperationException">The provider is unknown or retired (<c>github</c>), or its credentials are missing (same wording as <see cref="Create"/>).</exception>
+    /// <exception cref="HttpRequestException">The request failed; the message is a short reason without response body or credentials.</exception>
+    /// <exception cref="TimeoutException">The request exceeded its 10-second deadline.</exception>
+    public static Task<IReadOnlyList<ProviderModelInfo>> ListModelsAsync(
+        string? provider, bool refresh = false, CancellationToken cancellationToken = default)
+        => ProviderModelCatalog.ListAsync(provider, refresh, cancellationToken);
+
+    /// <summary>
+    /// Returns the detail of one model: for Copilot the list entry; for Ollama the list entry merged with
+    /// <c>/api/show</c> (context length and thinking levels). Matching ignores case and, for Ollama, the
+    /// <c>:latest</c> tag.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <param name="model">Model ID without a provider prefix.</param>
+    /// <param name="refresh"><see langword="true"/> bypasses the cache.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The model, or <see langword="null"/> when the provider's list does not contain it.</returns>
+    /// <exception cref="InvalidOperationException">As <see cref="ListModelsAsync"/>.</exception>
+    /// <exception cref="HttpRequestException">As <see cref="ListModelsAsync"/>.</exception>
+    /// <exception cref="TimeoutException">As <see cref="ListModelsAsync"/>.</exception>
+    public static Task<ProviderModelInfo?> GetModelAsync(
+        string? provider, string model, bool refresh = false, CancellationToken cancellationToken = default)
+        => ProviderModelCatalog.GetAsync(provider, model, refresh, cancellationToken);
+
+    /// <summary>
+    /// Checks one of our reasoning levels against what a model reports, comparing on the wire form
+    /// (<see cref="ReasoningEffort.ExtraHigh"/> is <c>max</c> for Ollama and <c>xhigh</c> for Copilot;
+    /// <see cref="ReasoningEffort.None"/> is <c>false</c> or <c>none</c>). Never performs I/O.
+    /// </summary>
+    /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
+    /// <param name="model">The model entry from <see cref="GetModelAsync"/>.</param>
+    /// <param name="effort">The level in use; <see langword="null"/> (provider default) is always supported.</param>
+    /// <returns>The outcome with the wire value and the values the provider offers.</returns>
+    public static ReasoningCheck CheckReasoning(string? provider, ProviderModelInfo model, ReasoningEffort? effort)
+        => ProviderModelCatalog.CheckReasoning(provider, model, effort);
 
     /// <summary>
     /// The value the Ollama API uses for the highest thinking level, mapped from the internal
@@ -710,7 +811,9 @@ public static class ChatClientFactory
         var ghToken = ResolveCopilotToken();
         if (ghToken is null) throw new InvalidOperationException("GH_TOKEN or GITHUB_TOKEN is required for copilot provider");
 
-        var useResponsesApi = RequiresResponsesEndpoint(model);
+        // The catalog's supported_endpoints win when a fetched Copilot catalog is decisive for this
+        // model; with a cold cache this is exactly RequiresResponsesEndpoint(model).
+        var useResponsesApi = ProviderModelCatalog.GetCopilotEndpointKind(model, ghToken) == CopilotEndpointKind.Responses;
         var chatCompletionsBridge = useResponsesApi ? null : new CopilotChatCompletionsBridge();
 
         // The OpenAIClient is built inside the factory closure so it can be handed the HttpClient

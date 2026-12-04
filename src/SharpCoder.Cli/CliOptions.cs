@@ -446,7 +446,9 @@ public sealed class CliOptions
             /statusbar on|off changes it for the current REPL and /config save can persist it.
             In the REPL, /model <name> [reasoning], /reasoning <level> and /context-window
             <tokens> change the model, reasoning effort and context window for the running
-            process; /config save can persist them.
+            process; /config save can persist them. /models lists what every configured provider
+            offers (copilot, ollama-cloud, ollama-local); name one to list only that provider. At startup a model that Copilot or Ollama
+            does not offer exits with code 1; a list that cannot be fetched only warns.
             Token counts accept plain numbers or k/m suffixes.
 
             Example (only non-default values are needed):

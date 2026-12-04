@@ -23,6 +23,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="Fixtures\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\SharpCoder.Providers\SharpCoder.Providers.csproj" />
     <ProjectReference Include="..\..\src\SharpCoder\SharpCoder.csproj" />
   </ItemGroup>

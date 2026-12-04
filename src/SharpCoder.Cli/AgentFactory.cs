@@ -16,6 +16,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private readonly ConsoleUi _ui;
     private readonly EnvironmentDigest _environmentDigest;
     private readonly Func<string?, IChatClient> _clientFactory;
+    private readonly IModelCatalog _catalog;
     private readonly IToolConfirmationPrompter _confirmationPrompter;
     private readonly Func<string?> _webCredentialAccessor;
     private readonly HttpMessageHandler? _webHandler;
@@ -29,6 +30,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _baseCustomInstructions;
     private string? _resolvedShell;
     private string? _resolvedModel;
+    private CopilotEndpointKind? _activeEndpointKind;
     private ContainerSandbox? _sandbox;
     private HostGitTools? _hostGitTools;
     private readonly IContainerProcessRunner? _containerProcessRunner;
@@ -40,6 +42,12 @@ public sealed class AgentFactory : IAsyncDisposable
     /// defaults in the CLI.
     /// </summary>
     internal string? ResolvedModel => _resolvedModel;
+
+    /// <summary>Overall deadline of the startup model-list fetch (D11); tests shorten it.</summary>
+    internal static TimeSpan StartupFetchTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>The model-list source shared with the REPL commands, so both use one cache.</summary>
+    internal IModelCatalog Catalog => _catalog;
 
     /// <summary>
     /// Live model settings shared with the REPL commands, <c>/config</c> and the status
@@ -77,6 +85,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
         var requested = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
         var newClient = _clientFactory(requested);
+        var newEndpointKind = EndpointKindFor(requested);
         string? resolved;
         try
         {
@@ -91,7 +100,10 @@ public sealed class AgentFactory : IAsyncDisposable
             throw;
         }
 
-        if (IsSameModel(_resolvedModel, requested))
+        // The same model is a no-op, unless the Copilot catalog has since changed which endpoint it
+        // is sent to (a startup fetch that failed, then a /models that succeeded): the active client
+        // would otherwise stay on the wrong endpoint while the command reports "unchanged".
+        if (IsSameModel(_resolvedModel, requested) && newEndpointKind == _activeEndpointKind)
         {
             (newClient as IDisposable)?.Dispose();
             return false;
@@ -108,6 +120,7 @@ public sealed class AgentFactory : IAsyncDisposable
         _client = newClient;
         _agent = newAgent;
         _resolvedModel = resolved;
+        _activeEndpointKind = newEndpointKind;
         _resolvedShell = newAgent.ResolvedBashShell ?? _options.Shell.ToString();
         RefreshCustomInstructions();
         ModelSettings?.SetModel(requested, resolved);
@@ -178,7 +191,8 @@ public sealed class AgentFactory : IAsyncDisposable
     }
 
     public AgentFactory(CliOptions options, ConsoleUi ui)
-        : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
+        : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create,
+            modelCatalog: ProviderModelCatalogClient.Instance)
     {
     }
 
@@ -196,9 +210,12 @@ public sealed class AgentFactory : IAsyncDisposable
         HttpMessageHandler? webHandler = null,
         string? webBaseUrl = null,
         IContainerProcessRunner? containerProcessRunner = null,
-        IHostGitRunner? hostGitRunner = null)
+        IHostGitRunner? hostGitRunner = null,
+        IModelCatalog? modelCatalog = null)
     {
         _options = options;
+        // Test seams default to "no model lists" so the existing factory tests never reach the network.
+        _catalog = modelCatalog ?? NullModelCatalog.Instance;
         _ui = ui;
         _environmentDigest = environmentDigest;
         _clientFactory = clientFactory ?? ChatClientFactory.Create;
@@ -227,8 +244,15 @@ public sealed class AgentFactory : IAsyncDisposable
     {
         session ??= AgentSession.Create();
 
-        // Start container sandbox before provider construction so missing/unhealthy Docker/Podman
-        // fails fast before any network or model calls are attempted.
+        // First step (Q21c): learn what the provider offers and reject a configured model it does not
+        // know, before a container is started for a configuration that cannot work. This is a
+        // read-only provider call from this process, like the chat calls. It does not weaken the
+        // sandbox rule: an explicit --sandbox is still started, and still fatal on failure, before the
+        // client is built and before any model call.
+        await CheckStartupModelAsync().ConfigureAwait(false);
+
+        // Start the container sandbox before the provider client is constructed so a
+        // missing/unhealthy Docker/Podman fails before any model call is attempted.
         if (_options.Sandbox != SandboxMode.Off)
         {
             if (!_options.EnableBash)
@@ -246,6 +270,7 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         _client = _clientFactory(_options.Model);
+        _activeEndpointKind = EndpointKindFor(_options.Model);
         _resolvedModel = ResolveClientModel(_client, _options.Model);
         ModelSettings?.SetModel(_options.Model, _resolvedModel);
 
@@ -416,6 +441,98 @@ public sealed class AgentFactory : IAsyncDisposable
             ? string.Empty
             : ":" + baseUri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return "https://" + host + port;
+    }
+
+    /// <summary>
+    /// The Copilot endpoint a client for <paramref name="requested"/> is built with right now, or
+    /// <see langword="null"/> for any other provider.
+    /// </summary>
+    private CopilotEndpointKind? EndpointKindFor(string? requested)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        var effective = parsed ?? _catalog.GetDefaultModel(provider);
+        return string.IsNullOrWhiteSpace(effective) ? null : _catalog.GetCopilotEndpointKind(provider, effective);
+    }
+
+    /// <summary>
+    /// Startup catalog fetch and model check (D11). Fetches the selected provider's model list with one
+    /// overall deadline, warns and continues when it cannot be fetched, and throws when a fetched list
+    /// proves the configured model unusable (the CLI turns that into an error, a hint and exit code 1).
+    /// </summary>
+    private async Task CheckStartupModelAsync()
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(_options.Model);
+        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+            return;
+
+        // No model configured: the one the provider would use is checked the same way (Q21b).
+        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var label = provider == "copilot" ? "Copilot model catalog" : $"{provider} model list";
+        var endpoint = provider == "ollama-local" ? _catalog.DescribeEndpoint(provider) : null;
+        var seconds = StartupFetchTimeout.TotalSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        _ui.Info($"fetching {label}{(endpoint is null ? string.Empty : " from " + endpoint)} ({seconds} s timeout)…");
+
+        IReadOnlyList<ProviderModelInfo> list;
+        using (var deadline = new CancellationTokenSource(StartupFetchTimeout))
+        {
+            try
+            {
+                // WaitAsync as well as the token: a catalog that ignores cancellation still ends at the deadline.
+                list = await _catalog.ListAsync(provider, false, deadline.Token)
+                    .WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                var reason = deadline.IsCancellationRequested || ex is OperationCanceledException
+                    ? $"timed out after {seconds} s"
+                    : DescribeFetchFailure(ex);
+                WarnUnchecked(provider, label, model, reason);
+                return;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(model))
+            return;
+
+        var verdict = ModelAvailability.Evaluate(provider, model, list);
+        switch (verdict.Kind)
+        {
+            case ModelAvailabilityKind.Available:
+                return;
+
+            case ModelAvailabilityKind.Unverifiable:
+                WarnUnchecked(provider, label, model, "no chat models were listed");
+                return;
+
+            case ModelAvailabilityKind.NotChat:
+                throw new InvalidOperationException("model " + ModelAvailability.NotChatMessage(verdict.Model!));
+
+            default:
+                var where = provider == "copilot"
+                    ? "copilot"
+                    : _catalog.DescribeEndpoint(provider) is { } url ? $"{provider} ({url})" : provider;
+                var closest = verdict.Closest.Count == 0 ? string.Empty : " Closest: " + string.Join(", ", verdict.Closest) + ".";
+                throw new InvalidOperationException(
+                    $"model '{ModelListFormatter.Clean(model)}' is not available on {where}.{closest}");
+        }
+    }
+
+    private void WarnUnchecked(string provider, string label, string? model, string reason)
+    {
+        var tail = provider == "copilot" ? "; using name-based endpoint selection" : string.Empty;
+        var check = string.IsNullOrWhiteSpace(model)
+            ? string.Empty
+            : $"; could not check that '{ModelListFormatter.Clean(model)}' is available";
+        _ui.Warning($"could not fetch the {label} ({reason}){tail}{check}.");
+    }
+
+    /// <summary>A short, credential-free reason for a failed fetch; never a response body.</summary>
+    private static string DescribeFetchFailure(Exception ex)
+    {
+        var text = ModelListFormatter.Clean(ex.Message).Trim();
+        if (text.Length == 0)
+            return "request failed";
+        return text.Length > 100 ? text[..100] + "…" : text;
     }
 
     /// <summary>

@@ -145,7 +145,8 @@ internal static class Program
             compactionThreshold: () => factory.CompactionThreshold,
             retainTokens: () => factory.CompactionRetainTokens,
             recordChange: sessions.RecordSettingsChangeAsync,
-            markLive: configManager.MarkLive);
+            markLive: configManager.MarkLive,
+            catalog: factory.Catalog);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
         AgentSession session;
@@ -546,6 +547,11 @@ internal static class Program
             case "/model":
                 await DispatchModelCommandAsync(
                     modelCommands, ui, "/model", (c, token) => c.HandleModelAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/models":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/models", (c, token) => c.HandleModelsAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/reasoning":

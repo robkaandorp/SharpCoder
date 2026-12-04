@@ -665,6 +665,7 @@ public sealed class ConsoleUi
         table.AddRow("/compact", "Compact the active session history now");
         table.AddRow("/compact clear", "Archive and empty the active context (the session, artifacts and checkpoints stay)");
         table.AddRow("/model [[name]] [[reasoning]]", "Show or switch the model for this process (optionally setting reasoning too)");
+        table.AddRow("/models [[provider]] [[all]] [[refresh]] [[text]]", "List the models a provider offers (copilot, ollama-cloud, ollama-local); an exact id shows its details");
         table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
         table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
         table.AddRow("/session", "Show the active managed session and session statistics");

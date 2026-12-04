@@ -54,7 +54,7 @@ No .NET SDK or runtime installed? Every `vX.Y.Z` [GitHub Release](https://github
 # one-shot task (shorthand for `sharpcoder run "..."`)
 sharpcoder "fix the build"
 
-# interactive REPL (the default) — /help lists /fork, /compact, /session, /config, /model, /reasoning, /context-window, /exit, ...
+# interactive REPL (the default) — /help lists /fork, /compact, /session, /config, /model, /models, /reasoning, /context-window, /exit, ...
 sharpcoder chat
 
 # choose a provider-prefixed model, load a dotenv file and a YAML config

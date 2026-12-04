@@ -36,8 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,227 passed, 0 failed, 0 skipped (993 core, 540 provider, 694 CLI; duration
-1m 22s 514ms). To run a targeted class:
+2,700 passed, 0 failed, 0 skipped (1,023 core, 599 provider, 1,078 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -247,7 +246,8 @@ description in sync; never expose a model-controlled bypass.
   of the immutable `CliOptions`. `/model` goes through `AgentFactory.SwitchModelAsync`, which
   builds the new `IChatClient` first (provider prefix + credential validation), then rebuilds
   `CodingAgent` over the same `AgentOptions` and disposes the previous client; the model name
-  is accepted as given (no provider catalog check); `AgentFactory.IsSameModel` compares the
+  is validated against the provider's list for Copilot and Ollama (see the model-list bullet
+  below) and accepted as given otherwise; `AgentFactory.IsSameModel` compares the
   request with the active model by provider and model id, so an equivalent spelling is a
   no-op that keeps the existing client. Once `SwitchModelAsync` returns the change is
   committed: `ModelCommandHandler` applies the model and any reasoning level together and
@@ -260,6 +260,22 @@ description in sync; never expose a model-controlled bypass.
   `SessionManager.RecordSettingsChangeAsync`. A session's `session.json` records the live
   model only after it ran a turn (`SaveLatestAsync` with `recordLiveModel`) or a compaction,
   never merely because the session was opened or resumed.
+- **Provider model lists are untrusted, read-only data:** `ChatClientFactory.ListModelsAsync`/
+  `GetModelAsync`/`CheckReasoning` (`ProviderModelCatalog`, `ProviderModelInfo`) fetch Copilot
+  `/models` and Ollama `/api/tags` + `/api/show` through their own `HttpClient` (no redirects,
+  10 s deadline, 2 MB cap, defensive parsing, control-character sanitizing, 10-minute cache keyed
+  by a hash of the credential, failures never cached). Never log or return the token. Copilot's
+  `supported_endpoints` decide `/responses` vs `/chat/completions` only when exactly one is
+  listed; otherwise `RequiresResponsesEndpoint` stays the fallback. A bare `/models` lists every
+  *configured* provider (`IsProviderConfigured`: token, key or explicit `OLLAMA_URL`; the active
+  one is always listed first), not just the active one. In the CLI, `/models`,
+  `/model` validation and the startup check share `ModelAvailability.Evaluate`
+  (`ModelListFormatter`); a failed or timed-out lookup only warns and continues, but a model the
+  list proves absent or non-chat is refused (`/model`) or exits 1 (startup). The startup check
+  (`AgentFactory.CheckStartupModelAsync`) runs *before* the container sandbox starts; the
+  sandbox still fails closed before the client is built and before any model turn. Test seams
+  default to `NullModelCatalog` so tests never touch the network. The `github` provider has no
+  list.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only
