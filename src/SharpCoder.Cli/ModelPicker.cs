@@ -185,7 +185,8 @@ internal sealed class ModelPicker : IModelPicker
                     case PickerNodeKind.Model:
                         return PickerExit.Chosen;
                     case PickerNodeKind.Provider:
-                        model.ToggleCurrentProvider();
+                    case PickerNodeKind.Vendor:
+                        model.ToggleCurrentGroup();
                         return null;
                     default:
                         return null;

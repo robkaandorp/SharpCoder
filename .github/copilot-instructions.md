@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,759 passed, 0 failed, 0 skipped (1,023 core, 599 provider, 1,137 CLI). To run a targeted class:
+2,778 passed, 0 failed, 0 skipped (1,023 core, 602 provider, 1,153 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -289,6 +289,8 @@ description in sync; never expose a model-controlled bypass.
   and sets `Console.TreatControlCAsInput` only while it reads keys, restoring it in the same
   `finally`. It must share the REPL's single `ConsoleReplKeySource` (it owns the pending-key queue).
   Every line is clipped to the cell width and remote strings are sanitized, because lines are raw ANSI.
+  A provider whose list reports `ProviderModelInfo.Vendor` (Copilot) gets one vendor level in the tree
+  (sorted, models with none under `Other`); providers with no vendor data stay flat.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only

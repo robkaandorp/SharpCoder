@@ -12,6 +12,9 @@ internal sealed record PickerProvider(string Name, IReadOnlyList<ProviderModelIn
 internal enum PickerNodeKind
 {
     Provider,
+
+    /// <summary>A vendor group under a provider that reports vendors (GitHub Copilot).</summary>
+    Vendor,
     Model,
     Error,
 }
@@ -22,8 +25,9 @@ internal enum PickerNodeKind
 /// <param name="Model">The model of a <see cref="PickerNodeKind.Model"/> row.</param>
 /// <param name="Expanded">Whether a provider row shows its models.</param>
 /// <param name="Active">Whether the row is the model the session currently uses.</param>
-/// <param name="Text">The summary of a provider row, or the reason of an error row (already sanitized).</param>
+/// <param name="Text">The summary of a provider or vendor row, or the reason of an error row (already sanitized).</param>
 /// <param name="Note">Short marks of a model row: <c>hidden</c>, <c>no tools</c>, <c>preview</c>.</param>
+/// <param name="Vendor">The vendor group of a <see cref="PickerNodeKind.Vendor"/> row, or of a model inside one; <see langword="null"/> in a flat provider.</param>
 internal sealed record PickerNode(
     PickerNodeKind Kind,
     string Provider,
@@ -31,10 +35,19 @@ internal sealed record PickerNode(
     bool Expanded = false,
     bool Active = false,
     string? Text = null,
-    string? Note = null)
+    string? Note = null,
+    string? Vendor = null)
 {
     /// <summary>Error rows cannot hold the cursor.</summary>
     public bool Selectable => Kind != PickerNodeKind.Error;
+
+    /// <summary>Nesting level: provider 0, vendor 1, model 1 (flat provider) or 2 (inside a vendor).</summary>
+    public int Depth => Kind switch
+    {
+        PickerNodeKind.Vendor => 1,
+        PickerNodeKind.Model => Vendor is null ? 1 : 2,
+        _ => 0,
+    };
 }
 
 /// <summary>
@@ -50,6 +63,7 @@ internal sealed class ModelPickerModel
     private readonly string _activeProvider;
     private readonly string? _activeModel;
     private readonly HashSet<string> _expanded = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _expandedVendors = new(StringComparer.OrdinalIgnoreCase);
     private List<PickerNode> _visible = [];
     private string _filter = string.Empty;
     private bool _showAll;
@@ -61,6 +75,16 @@ internal sealed class ModelPickerModel
         _activeProvider = activeProvider;
         _activeModel = activeModel;
         _expanded.Add(activeProvider);
+        if (!string.IsNullOrWhiteSpace(activeModel))
+        {
+            var provider = providers.FirstOrDefault(p => ProviderEquals(p.Name, activeProvider));
+            if (provider is not null && ProviderModelInfo.Find(provider.Models, activeProvider, activeModel) is { IsChat: true } active
+                && IsGrouped(provider))
+            {
+                _expandedVendors.Add(VendorKey(activeProvider, VendorOf(active)));
+            }
+        }
+
         Rebuild();
         Cursor = _visible.FindIndex(n => n.Kind == PickerNodeKind.Model && n.Active);
         if (Cursor < 0)
@@ -91,7 +115,9 @@ internal sealed class ModelPickerModel
     /// The most rows the tree can ever have (everything expanded, nothing filtered, hidden models
     /// shown): used to size the picker region once, so it does not change height while typing.
     /// </summary>
-    public int MaxRows => _providers.Sum(p => p.Error is not null ? 1 : 1 + p.Models.Count(m => m.IsChat));
+    public int MaxRows => _providers.Sum(p => p.Error is not null
+        ? 1
+        : 1 + p.Models.Count(m => m.IsChat) + (IsGrouped(p) ? p.Models.Where(m => m.IsChat).Select(VendorOf).Distinct(StringComparer.OrdinalIgnoreCase).Count() : 0));
 
     // ------------------------------------------------------------------ movement
 
@@ -143,62 +169,78 @@ internal sealed class ModelPickerModel
         else if (Cursor >= Top + windowRows)
             Top = Cursor - windowRows + 1;
 
-        // The first model under a provider shows its provider header too.
-        if (Top == Cursor && Cursor > 0 && _visible[Cursor].Kind == PickerNodeKind.Model && _visible[Cursor - 1].Kind == PickerNodeKind.Provider)
-            Top = Cursor - 1;
+        // A row at the top of the window brings along the group headers directly above it, so the first
+        // model of a vendor shows its vendor and provider too.
+        if (Top == Cursor)
+        {
+            while (Top > 0 && _visible[Top - 1].Kind != PickerNodeKind.Error && _visible[Top - 1].Depth < _visible[Top].Depth)
+                Top--;
+        }
 
         Top = Math.Clamp(Top, 0, Math.Max(0, _visible.Count - windowRows));
     }
 
     // ------------------------------------------------------------------ folding
 
-    /// <summary>Right: expands a collapsed provider; on an expanded one it moves to its first model.</summary>
+    /// <summary>Right: unfolds a collapsed provider or vendor; on an unfolded one it steps into its first child.</summary>
     public void Expand()
     {
-        if (Current is not { Kind: PickerNodeKind.Provider } node || _filter.Length > 0)
+        if (Current is not { } node || node.Kind is not (PickerNodeKind.Provider or PickerNodeKind.Vendor) || _filter.Length > 0)
             return;
 
         if (!node.Expanded)
         {
-            _expanded.Add(node.Provider);
+            SetFolded(node, expanded: true);
             RebuildKeepingCursor();
         }
-        else if (Cursor + 1 < _visible.Count && _visible[Cursor + 1].Kind == PickerNodeKind.Model)
+        else if (Cursor + 1 < _visible.Count && _visible[Cursor + 1].Depth > node.Depth && _visible[Cursor + 1].Kind != PickerNodeKind.Error)
         {
             Cursor++;
         }
     }
 
-    /// <summary>Left: collapses an expanded provider; on a model it moves to the provider row.</summary>
+    /// <summary>Left: folds an unfolded provider or vendor; otherwise it moves to the parent row.</summary>
     public void Collapse()
     {
         if (Current is not { } node)
             return;
 
-        if (node.Kind == PickerNodeKind.Model)
+        if (node.Kind is PickerNodeKind.Provider or PickerNodeKind.Vendor && node.Expanded && _filter.Length == 0)
         {
-            var provider = _visible.FindLastIndex(Cursor, n => n.Kind == PickerNodeKind.Provider);
-            if (provider >= 0)
-                Cursor = provider;
-        }
-        else if (node.Kind == PickerNodeKind.Provider && node.Expanded && _filter.Length == 0)
-        {
-            _expanded.Remove(node.Provider);
+            SetFolded(node, expanded: false);
             RebuildKeepingCursor();
+            return;
+        }
+
+        // The parent is the nearest row above with a smaller depth.
+        for (var i = Cursor - 1; i >= 0; i--)
+        {
+            if (_visible[i].Kind != PickerNodeKind.Error && _visible[i].Depth < node.Depth)
+            {
+                Cursor = i;
+                return;
+            }
         }
     }
 
-    /// <summary>Enter on a provider: expands or collapses it.</summary>
-    public void ToggleCurrentProvider()
+    /// <summary>Enter on a provider or vendor row: unfolds or folds it.</summary>
+    public void ToggleCurrentGroup()
     {
-        if (Current is not { Kind: PickerNodeKind.Provider } node || _filter.Length > 0)
+        if (Current is not { } node || node.Kind is not (PickerNodeKind.Provider or PickerNodeKind.Vendor) || _filter.Length > 0)
             return;
 
-        if (node.Expanded)
-            _expanded.Remove(node.Provider);
-        else
-            _expanded.Add(node.Provider);
+        SetFolded(node, expanded: !node.Expanded);
         RebuildKeepingCursor();
+    }
+
+    private void SetFolded(PickerNode node, bool expanded)
+    {
+        var set = node.Kind == PickerNodeKind.Vendor ? _expandedVendors : _expanded;
+        var key = node.Kind == PickerNodeKind.Vendor ? VendorKey(node.Provider, node.Vendor!) : node.Provider;
+        if (expanded)
+            set.Add(key);
+        else
+            set.Remove(key);
     }
 
     // ------------------------------------------------------------------ filter and "all"
@@ -262,15 +304,16 @@ internal sealed class ModelPickerModel
             Cursor = Math.Clamp(Cursor, 0, Math.Max(0, _visible.Count - 1));
     }
 
-    private (PickerNodeKind Kind, string Provider, string? Id)? CurrentKey()
-        => Current is { } n ? (n.Kind, n.Provider, n.Model?.Id) : null;
+    private (PickerNodeKind Kind, string Provider, string? Vendor, string? Id)? CurrentKey()
+        => Current is { } n ? (n.Kind, n.Provider, n.Vendor, n.Model?.Id) : null;
 
-    private bool Restore((PickerNodeKind Kind, string Provider, string? Id)? key)
+    private bool Restore((PickerNodeKind Kind, string Provider, string? Vendor, string? Id)? key)
     {
         if (key is null)
             return false;
         var index = _visible.FindIndex(n =>
-            n.Kind == key.Value.Kind && ProviderEquals(n.Provider, key.Value.Provider) && n.Model?.Id == key.Value.Id);
+            n.Kind == key.Value.Kind && ProviderEquals(n.Provider, key.Value.Provider)
+            && string.Equals(n.Vendor, key.Value.Vendor, StringComparison.OrdinalIgnoreCase) && n.Model?.Id == key.Value.Id);
         if (index < 0)
             return false;
         Cursor = index;
@@ -315,19 +358,57 @@ internal sealed class ModelPickerModel
                 ? ProviderModelInfo.Find(provider.Models, provider.Name, _activeModel)?.Id
                 : null;
 
-            foreach (var model in shown)
-                rows.Add(ModelRow(provider.Name, model, activeId, leftOutShown: false));
-            if (_showAll)
+            // The models in display order: the shown ones, then (with Tab) the left-out ones marked as such.
+            var ordered = shown.Select(m => (Model: m, LeftOut: false))
+                .Concat(_showAll ? leftOut.Select(m => (Model: m, LeftOut: true)) : []).ToList();
+
+            if (!IsGrouped(provider))
             {
-                foreach (var model in leftOut)
-                    rows.Add(ModelRow(provider.Name, model, activeId, leftOutShown: true));
+                foreach (var (model, isLeftOut) in ordered)
+                    rows.Add(ModelRow(provider.Name, model, activeId, isLeftOut, vendor: null));
+                continue;
+            }
+
+            // Copilot: one vendor level between the provider and its models. Vendors are sorted by name
+            // (a model with no vendor is grouped as "Other" and listed last); inside a vendor the shown
+            // models come first, then the left-out ones, each group sorted by id.
+            foreach (var group in ordered.GroupBy(o => VendorOf(o.Model), StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(g => string.Equals(g.Key, OtherVendor, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                         .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                var vendorExpanded = _filter.Length > 0 || _expandedVendors.Contains(VendorKey(provider.Name, group.Key));
+                var inVendor = group.Count();
+                rows.Add(new PickerNode(
+                    PickerNodeKind.Vendor, provider.Name, Expanded: vendorExpanded, Vendor: group.Key,
+                    Text: $"{inVendor} model{(inVendor == 1 ? string.Empty : "s")}"));
+                if (!vendorExpanded)
+                    continue;
+
+                foreach (var (model, isLeftOut) in group.OrderBy(o => o.LeftOut ? 1 : 0).ThenBy(o => o.Model.Id, StringComparer.OrdinalIgnoreCase))
+                    rows.Add(ModelRow(provider.Name, model, activeId, isLeftOut, group.Key));
             }
         }
 
         _visible = rows;
     }
 
-    private static PickerNode ModelRow(string provider, ProviderModelInfo model, string? activeId, bool leftOutShown)
+    /// <summary>Whether a provider is shown with a vendor level (used by the view for the group labels).</summary>
+    public bool IsProviderGrouped(string provider)
+        => _providers.FirstOrDefault(p => ProviderEquals(p.Name, provider)) is { } p && IsGrouped(p);
+
+    /// <summary>The vendor name used for models that report none, in a provider that groups by vendor.</summary>
+    internal const string OtherVendor = "Other";
+
+    /// <summary>Only a provider whose list reports vendors is grouped: today GitHub Copilot, and only when at least one chat model names one.</summary>
+    private static bool IsGrouped(PickerProvider provider)
+        => provider.Error is null && provider.Models.Any(m => m.IsChat && !string.IsNullOrWhiteSpace(m.Vendor));
+
+    private static string VendorOf(ProviderModelInfo model)
+        => string.IsNullOrWhiteSpace(model.Vendor) ? OtherVendor : ModelListFormatter.Clean(model.Vendor).Trim();
+
+    private static string VendorKey(string provider, string vendor) => provider + "\u0001" + vendor;
+
+    private static PickerNode ModelRow(string provider, ProviderModelInfo model, string? activeId, bool leftOutShown, string? vendor)
     {
         var notes = new List<string>();
         if (leftOutShown)
@@ -337,7 +418,8 @@ internal sealed class ModelPickerModel
         return new PickerNode(
             PickerNodeKind.Model, provider, model,
             Active: activeId is not null && model.Id == activeId,
-            Note: notes.Count == 0 ? null : string.Join(", ", notes));
+            Note: notes.Count == 0 ? null : string.Join(", ", notes),
+            Vendor: vendor);
     }
 
     private bool Matches(ProviderModelInfo model)

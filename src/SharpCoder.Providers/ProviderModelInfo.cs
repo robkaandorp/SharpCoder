@@ -22,6 +22,7 @@ namespace SharpCoder.Providers;
 /// </param>
 /// <param name="SupportedEndpoints">API paths the model accepts (GitHub Copilot only); <see langword="null"/> when not reported.</param>
 /// <param name="Hidden">GitHub Copilot <c>model_picker_enabled == false</c>: valid, but not offered in the model picker.</param>
+/// <param name="Vendor">Who provides the model, as the provider reports it (GitHub Copilot: <c>Anthropic</c>, <c>OpenAI</c>, <c>Google</c>, …); <see langword="null"/> when not reported (Ollama).</param>
 public sealed record ProviderModelInfo(
     string Id,
     string? DisplayName = null,
@@ -34,7 +35,8 @@ public sealed record ProviderModelInfo(
     bool? Preview = null,
     string? Type = null,
     IReadOnlyList<string>? SupportedEndpoints = null,
-    bool Hidden = false)
+    bool Hidden = false,
+    string? Vendor = null)
 {
     /// <summary>The reasoning information; never <see langword="null"/>.</summary>
     public ProviderReasoningInfo ReasoningInfo => Reasoning ?? ProviderReasoningInfo.Unknown;

@@ -316,6 +316,7 @@ internal static class ModelListFormatter
 
         Add("Model", $"{provider}/{model.Id}");
         Add("Name", model.DisplayName);
+        Add("Vendor", model.Vendor);
         Add("Type", model.Type);
         Add("Context window", model.ContextWindowTokens is { } c ? $"{FormatTokens(c)} tokens" : null);
         Add("Prompt budget", model.MaxPromptTokens is { } p ? $"{FormatTokens(p)} tokens" : null);

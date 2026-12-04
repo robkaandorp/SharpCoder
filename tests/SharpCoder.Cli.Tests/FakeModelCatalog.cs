@@ -104,9 +104,9 @@ internal sealed class FakeModelCatalog : IModelCatalog
 
     public static ProviderModelInfo Chat(
         string id, bool hidden = false, int? context = null, int? prompt = null, bool? tools = true,
-        ProviderReasoningInfo? reasoning = null, bool preview = false)
+        ProviderReasoningInfo? reasoning = null, bool preview = false, string? vendor = null)
         => new(id, null, context, prompt, null, reasoning ?? ProviderReasoningInfo.Unknown,
-            tools == true ? ["tools"] : [], tools, preview ? true : null, "chat", null, hidden);
+            tools == true ? ["tools"] : [], tools, preview ? true : null, "chat", null, hidden, vendor);
 
     public static ProviderModelInfo OfType(string id, string type) => new(id, Type: type);
 

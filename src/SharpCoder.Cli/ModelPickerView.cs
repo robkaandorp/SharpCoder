@@ -106,13 +106,17 @@ internal static class ModelPickerView
                 text = $"{marker}{(node.Expanded ? "▾" : "▸")} {ModelListFormatter.Clean(node.Provider)} — {node.Text}";
                 style = Bold;
                 break;
+            case PickerNodeKind.Vendor:
+                text = $"{marker}  {(node.Expanded ? "▾" : "▸")} {ModelListFormatter.Clean(node.Vendor)} — {node.Text}";
+                break;
             case PickerNodeKind.Error:
                 text = $"{marker}  ! {ModelListFormatter.Clean(node.Provider)} — error: {ModelListFormatter.Clean(node.Text)}";
                 style = Red;
                 break;
             default:
                 var tags = string.Join(" · ", new[] { node.Active ? "active" : null, node.Note }.Where(t => t is not null));
-                text = $"{marker}    {ModelListFormatter.Clean(node.Model!.Id)}{(tags.Length == 0 ? string.Empty : "   " + tags)}";
+                var indent = node.Vendor is null ? "    " : "      ";
+                text = $"{marker}{indent}{ModelListFormatter.Clean(node.Model!.Id)}{(tags.Length == 0 ? string.Empty : "   " + tags)}";
                 break;
         }
 
@@ -126,6 +130,8 @@ internal static class ModelPickerView
             return string.Empty;
         if (node.Kind == PickerNodeKind.Provider)
             return $"{ModelListFormatter.Clean(node.Provider)} · {node.Text} · Enter or →/← to {(node.Expanded ? "collapse" : "expand")}";
+        if (node.Kind == PickerNodeKind.Vendor)
+            return $"{ModelListFormatter.Clean(node.Provider)} · {ModelListFormatter.Clean(node.Vendor)} · {node.Text} · Enter or →/← to {(node.Expanded ? "collapse" : "expand")}";
         if (node.Model is not { } m)
             return string.Empty;
 

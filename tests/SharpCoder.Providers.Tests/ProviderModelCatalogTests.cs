@@ -319,6 +319,66 @@ public sealed class ProviderModelCatalogTests : IDisposable
     }
 
     [Fact]
+    public async Task Copilot_Sample_ReadsTheVendor_OfEveryEntry_AsRecorded()
+    {
+        var models = await CopilotModelsAsync();
+
+        Assert.All(models, m => Assert.False(string.IsNullOrWhiteSpace(m.Vendor), m.Id));
+        var counts = models.GroupBy(m => m.Vendor!).ToDictionary(g => g.Key, g => g.Count());
+        Assert.Equal(
+            new Dictionary<string, int>
+            {
+                ["Anthropic"] = 4, ["Azure OpenAI"] = 17, ["Experimental"] = 1, ["Google"] = 5,
+                ["Microsoft"] = 4, ["Moonshot AI"] = 1, ["OpenAI"] = 11, ["xAI"] = 1,
+            },
+            counts);
+        Assert.Equal("Anthropic", Assert.Single(models, m => m.Id == "claude-opus-5.5").Vendor);
+        Assert.Equal("xAI", Assert.Single(models, m => m.Id == "grok-4.7").Vendor);
+    }
+
+    [Fact]
+    public async Task Copilot_Sample_ChatModelsPerVendor_AreWhatThePickerGroupsOn()
+    {
+        // The picker groups the *chat* models only. The one "Experimental" entry is not a chat model, so that
+        // vendor never becomes a group; counts below were taken from the recorded file with a script.
+        var chat = (await CopilotModelsAsync()).Where(m => m.IsChat).ToList();
+
+        var perVendor = chat.GroupBy(m => m.Vendor!).OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => $"{g.Key}={g.Count()}").ToArray();
+
+        Assert.Equal(
+            new[] { "Anthropic=4", "Azure OpenAI=13", "Google=5", "Microsoft=3", "Moonshot AI=1", "OpenAI=10", "xAI=1" },
+            perVendor);
+        Assert.Equal(37, chat.Count);
+    }
+
+    [Fact]
+    public async Task Vendor_IsSanitizedCappedAndOptional_AndOllamaHasNone()
+    {
+        ProviderModelCatalog.Handler = new Responder(_ => Json(
+            "{\"data\":[" +
+            "{\"id\":\"a\",\"vendor\":\"Evil\\u001b[2JCo\",\"capabilities\":{\"type\":\"chat\"}}," +
+            "{\"id\":\"b\",\"capabilities\":{\"type\":\"chat\"}}," +
+            "{\"id\":\"c\",\"vendor\":42,\"capabilities\":{\"type\":\"chat\"}}," +
+            "{\"id\":\"d\",\"vendor\":\"" + new string('v', 500) + "\",\"capabilities\":{\"type\":\"chat\"}}," +
+            "{\"id\":\"e\",\"vendor\":\"   \",\"capabilities\":{\"type\":\"chat\"}}]}"));
+
+        var models = await ChatClientFactory.ListModelsAsync("copilot", cancellationToken: Ct);
+
+        Assert.DoesNotContain('\u001b', models[0].Vendor!);
+        Assert.Contains("EvilCo", models[0].Vendor!.Replace("[2J", string.Empty));
+        Assert.Null(models[1].Vendor);
+        Assert.Null(models[2].Vendor);
+        Assert.InRange(models[3].Vendor!.Length, 1, 64);
+        Assert.Null(models[4].Vendor);
+
+        ProviderModelCatalog.ResetCache();
+        Environment.SetEnvironmentVariable("OLLAMA_API_KEY", "k"); // restored by Dispose
+        ProviderModelCatalog.Handler = new Responder(_ => Json(Fixture("ollama-cloud-tags.json")));
+        Assert.All(await ChatClientFactory.ListModelsAsync("ollama-cloud", cancellationToken: Ct), m => Assert.Null(m.Vendor));
+    }
+
+    [Fact]
     public async Task Copilot_Sample_ReasoningFormCounts_MatchTheRecordedFile()
     {
         var chat = (await CopilotModelsAsync()).Where(m => m.IsChat).ToList();

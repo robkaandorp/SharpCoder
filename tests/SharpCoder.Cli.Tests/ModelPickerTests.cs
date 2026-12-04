@@ -337,6 +337,71 @@ public class ModelPickerTests
         Assert.Contains("extra-high  ✗ not offered", first[6]);
     }
 
+    // ── vendor grouping (phase 2) ───────────────────────────────────────────
+
+    private static ModelPickerModel VendorTree(string model = "claude-sonnet-4.6") => new(
+        [
+            new PickerProvider("copilot",
+            [
+                Chat("claude-sonnet-4.6", vendor: "Anthropic"), Chat("claude-opus-5.5", vendor: "Anthropic"),
+                Chat("gpt-5.2", vendor: "OpenAI"), Chat("grok-4.7", vendor: "xAI"),
+            ]),
+        ],
+        "copilot", model);
+
+    [Fact]
+    public void Vendors_RealKeys_UnfoldAVendorWithRight_AndPickAModelInsideIt()
+    {
+        var rig = new Rig();
+        var tree = VendorTree();
+
+        // Rows: copilot, Anthropic, opus, sonnet (cursor), OpenAI, xAI. Down reaches the OpenAI vendor row,
+        // Right unfolds it, a second Right steps into its first model, Enter picks.
+        var exit = rig.Picker(new Script([Down, Right, Right, Enter])).ChooseModel(tree, "copilot/claude-sonnet-4.6", "high");
+
+        Assert.Equal(PickerExit.Chosen, exit);
+        Assert.Equal("gpt-5.2", tree.Current!.Model!.Id);
+        Assert.Equal("OpenAI", tree.Current.Vendor);
+    }
+
+    [Fact]
+    public void Vendors_EnterOnAVendorRow_FoldsItInsteadOfChoosing_AndTheScreenShowsTheLevels()
+    {
+        var rig = new Rig();
+        var tree = VendorTree();
+        var screens = new List<string[]>();
+        var keys = new Script([Up, Up, Up, Enter, Esc])
+        {
+            OnRead = _ => { rig.Flush(); screens.Add(Enumerable.Range(0, 12).Select(rig.Row).ToArray()); },
+        };
+
+        var exit = rig.Picker(keys).ChooseModel(tree, "copilot/claude-sonnet-4.6", "high");
+
+        Assert.Equal(PickerExit.Cancelled, exit);
+        var before = string.Join('\n', screens[0]);
+        Assert.Contains("▾ copilot — 4 models", before);
+        Assert.Contains("  ▾ Anthropic — 2 models", before);
+        Assert.Contains("▶       claude-sonnet-4.6   active", before);
+        Assert.Contains("  ▸ OpenAI — 1 model", before);
+        Assert.Contains("  ▸ xAI — 1 model", before);
+        Assert.Contains("▶       claude-opus-5.5", string.Join('\n', screens[1])); // after the first Up
+        Assert.Contains("▶   ▾ Anthropic", string.Join('\n', screens[2])); // after the second: the vendor row
+        Assert.Contains("▶ ▾ copilot", string.Join('\n', screens[3])); // after the third: the provider row
+        Assert.Contains("▸ copilot", string.Join('\n', screens[4])); // Enter on the provider folded it
+    }
+
+    [Fact]
+    public void Vendors_EnterOnTheVendorRow_FoldsIt()
+    {
+        var rig = new Rig();
+        var tree = VendorTree();
+
+        rig.Picker(new Script([Up, Up, Enter, Esc])).ChooseModel(tree, "m", "high");
+
+        Assert.False(tree.Visible.Single(n => n.Kind == PickerNodeKind.Vendor && n.Vendor == "Anthropic").Expanded);
+        Assert.DoesNotContain(tree.Visible, n => n.Model?.Id == "claude-opus-5.5");
+    }
+
     // ── eligibility ─────────────────────────────────────────────────────────
 
     [Fact]
@@ -580,6 +645,24 @@ public class ModelPickerCommandTests
         Assert.Equal(["tree", "reasoning", "tree", "reasoning"], h.Picker.Log);
         Assert.Same(h.Picker.Trees[0], h.Picker.Trees[1]);
         Assert.Equal(["copilot/gpt-5.2"], h.SwitchRequests.ToArray());
+        Assert.Equal([ReasoningEffort.Medium], h.ReasoningApplied);
+    }
+
+    [Fact]
+    public async Task Bare_PickingFromAVendorGroup_AppliesTheProviderAndModelIdNotTheVendor()
+    {
+        var h = new Harness();
+        h.Catalog.Lists["copilot"] =
+        [
+            Chat("claude-sonnet-4.6", vendor: "Anthropic", reasoning: Levels("low", "medium", "high")),
+            Chat("grok-4.7", vendor: "xAI", reasoning: Levels("low", "medium", "high")),
+        ];
+        h.Picker.TreeSteps.Enqueue(Pick("grok-4.7"));
+        h.Picker.ReasoningSteps.Enqueue(Level(ReasoningEffort.Medium));
+
+        await h.Handler.HandleModelAsync(null, Ct);
+
+        Assert.Equal(["copilot/grok-4.7"], h.SwitchRequests.ToArray());
         Assert.Equal([ReasoningEffort.Medium], h.ReasoningApplied);
     }
 

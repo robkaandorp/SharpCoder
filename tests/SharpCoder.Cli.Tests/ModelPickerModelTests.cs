@@ -158,9 +158,9 @@ public class ModelPickerModelTests
         m.MoveToStart();
         Assert.Equal(PickerNodeKind.Provider, m.Current!.Kind);
 
-        m.ToggleCurrentProvider();
+        m.ToggleCurrentGroup();
         Assert.Equal(["> copilot", "> ollama-cloud"], Rows(m));
-        m.ToggleCurrentProvider();
+        m.ToggleCurrentGroup();
         Assert.Equal(4, m.Visible.Count);
     }
 
@@ -225,7 +225,7 @@ public class ModelPickerModelTests
         var before = Rows(m);
         m.MoveToStart();
         m.Collapse();
-        m.ToggleCurrentProvider();
+        m.ToggleCurrentGroup();
         Assert.Equal(before, Rows(m));
 
         Assert.True(m.ClearFilter());
@@ -414,5 +414,243 @@ public class ModelPickerModelTests
         Assert.Contains("extra-high  ✗ not offered", Plain(lines[6]));
         Assert.Contains("Enter apply", Plain(lines[^1]));
         Assert.All(lines, l => Assert.True(ToolDisplayFormatters.CellWidth(Plain(l)) <= 79, Plain(l)));
+    }
+
+    // ── vendor grouping (phase 2) ───────────────────────────────────────────
+
+    /// <summary>A small catalog shaped like the recorded Copilot one: several vendors, hidden entries, one model with no vendor.</summary>
+    private static IReadOnlyList<PickerProvider> VendorProviders() =>
+    [
+        new("copilot",
+        [
+            Chat("gpt-5.2", vendor: "OpenAI"),
+            Chat("claude-sonnet-4.6", vendor: "Anthropic"),
+            Chat("claude-opus-5.5", vendor: "Anthropic"),
+            Chat("gemini-4-argon", vendor: "Google"),
+            Chat("grok-4.7", vendor: "xAI"),
+            Chat("gpt-4o", hidden: true, vendor: "Azure OpenAI"),
+            Chat("gpt-5.4-nano", hidden: true, vendor: "OpenAI"),
+            Chat("mystery"),
+            OfType("text-embedding-3-small", "embeddings"),
+        ]),
+        new("ollama-cloud", [Chat("glm-5.4"), Chat("gpt-oss:120b")]),
+    ];
+
+    private static ModelPickerModel VendorTree(string active = "copilot", string? model = "claude-sonnet-4.6")
+        => new(VendorProviders(), active, model);
+
+    private static string[] VRows(ModelPickerModel m) => m.Visible.Select(n => n.Kind switch
+    {
+        PickerNodeKind.Provider => (n.Expanded ? "v " : "> ") + n.Provider,
+        PickerNodeKind.Vendor => (n.Expanded ? "  v " : "  > ") + n.Vendor,
+        PickerNodeKind.Error => "! " + n.Provider,
+        _ => new string(' ', n.Depth * 2 + 2) + n.Model!.Id,
+    }).ToArray();
+
+    [Fact]
+    public void Vendors_CopilotIsGroupedByVendor_SortedByName_OtherLast_AndOllamaStaysFlat()
+    {
+        var m = VendorTree();
+
+        Assert.Equal(
+            [
+                "v copilot",
+                "  v Anthropic", "      claude-opus-5.5", "      claude-sonnet-4.6",
+                "  > Google", "  > OpenAI", "  > xAI", "  > Other",
+                "> ollama-cloud",
+            ],
+            VRows(m));
+        Assert.Equal("1 model", m.Visible.First(n => n.Vendor == "Google").Text);
+        Assert.Equal("1 model", m.Visible.First(n => n.Vendor == "Other").Text);
+        Assert.Equal("6 models, +2 hidden", m.Visible[0].Text); // 4 vendors' worth shown (5 + the vendor-less one), 2 hidden
+    }
+
+    [Fact]
+    public void Vendors_OnlyTheActiveModelsVendorStartsUnfolded_AndTheCursorIsOnTheModel()
+    {
+        var m = VendorTree(model: "grok-4.7");
+
+        Assert.Equal(["v copilot", "  > Anthropic", "  > Google", "  > OpenAI", "  v xAI", "      grok-4.7", "  > Other", "> ollama-cloud"], VRows(m));
+        Assert.Equal("grok-4.7", m.Current!.Model!.Id);
+        Assert.True(m.Current.Active);
+        Assert.Equal("xAI", m.Current.Vendor);
+        Assert.Equal(2, m.Current.Depth);
+    }
+
+    [Fact]
+    public void Vendors_RightLeftAndEnter_FoldAtEachLevel_AndLeftWalksUpOneLevelAtATime()
+    {
+        var m = VendorTree();
+        var anthropic = m.Visible.ToList().FindIndex(n => n.Vendor == "Anthropic" && n.Kind == PickerNodeKind.Vendor);
+        m.MoveToStart();
+        m.Move(anthropic);
+        Assert.Equal(PickerNodeKind.Vendor, m.Current!.Kind);
+
+        m.Collapse(); // fold the vendor
+        Assert.DoesNotContain("claude-opus-5.5", VRows(m).Select(r => r.Trim()));
+        m.Expand();
+        m.Expand(); // already unfolded: step into the first model
+        Assert.Equal("claude-opus-5.5", m.Current!.Model!.Id);
+
+        m.Collapse(); // model -> its vendor
+        Assert.Equal(PickerNodeKind.Vendor, m.Current!.Kind);
+        m.Collapse(); // fold it
+        m.Collapse(); // vendor already folded -> provider
+        Assert.Equal(PickerNodeKind.Provider, m.Current!.Kind);
+        m.Collapse(); // fold the provider
+        Assert.Equal(["> copilot", "> ollama-cloud"], VRows(m));
+
+        m.ToggleCurrentGroup(); // Enter on the provider unfolds it again, keeping the vendor state
+        Assert.Equal("v copilot", VRows(m)[0]);
+        m.Move(1);
+        Assert.Equal(PickerNodeKind.Vendor, m.Current!.Kind);
+        m.ToggleCurrentGroup();
+        Assert.Equal("  v Anthropic", VRows(m)[1]);
+    }
+
+    [Fact]
+    public void Vendors_AFilterUnfoldsEveryMatchingVendor_HidesTheOthers_AndFoldKeysAreInert()
+    {
+        var m = VendorTree();
+
+        m.AppendFilter("gpt");
+
+        Assert.Equal(
+            ["v copilot", "  v OpenAI", "      gpt-5.2", "v ollama-cloud", "    gpt-oss:120b"],
+            VRows(m));
+        Assert.DoesNotContain(m.Visible, n => n.Vendor == "Anthropic");
+
+        var before = VRows(m);
+        m.MoveToStart();
+        m.Move(1);
+        Assert.Equal(PickerNodeKind.Vendor, m.Current!.Kind);
+        m.Collapse();
+        m.ToggleCurrentGroup();
+        Assert.Equal(before, VRows(m));
+    }
+
+    [Fact]
+    public void Vendors_ShowAll_AddsHiddenModelsInsideTheirVendor_AfterTheShownOnes_AndCreatesVendorsOnlyTheyHave()
+    {
+        var m = VendorTree();
+        m.ToggleShowAll();
+
+        var vendors = m.Visible.Where(n => n.Kind == PickerNodeKind.Vendor).Select(n => n.Vendor).ToArray();
+        Assert.Equal(["Anthropic", "Azure OpenAI", "Google", "OpenAI", "xAI", "Other"], vendors); // Azure OpenAI exists only through a hidden model
+
+        var openAi = m.Visible.ToList().FindIndex(n => n.Kind == PickerNodeKind.Vendor && n.Vendor == "OpenAI");
+        m.MoveToStart();
+        m.Move(openAi);
+        m.Expand();
+        var shown = m.Visible.Where(n => n.Kind == PickerNodeKind.Model && n.Vendor == "OpenAI").Select(n => n.Model!.Id).ToArray();
+        Assert.Equal(["gpt-5.2", "gpt-5.4-nano"], shown); // shown first, then the hidden one
+        Assert.Equal("hidden", m.Visible.First(n => n.Model?.Id == "gpt-5.4-nano").Note);
+    }
+
+    [Fact]
+    public void Vendors_ALeftOutModelStaysAfterEveryShownOne_EvenWhenItsIdSortsFirst()
+    {
+        // "aaa-old" is hidden but sorts before "zzz-new": shown models must still come first.
+        var providers = new List<PickerProvider>
+        {
+            new("copilot", [Chat("zzz-new", vendor: "Acme"), Chat("aaa-old", hidden: true, vendor: "Acme"), Chat("mmm", vendor: "Acme")]),
+        };
+        var m = new ModelPickerModel(providers, "copilot", "mmm");
+
+        m.ToggleShowAll();
+
+        var ids = m.Visible.Where(n => n.Kind == PickerNodeKind.Model).Select(n => n.Model!.Id).ToArray();
+        Assert.Equal(["mmm", "zzz-new", "aaa-old"], ids);
+        Assert.Equal("hidden", m.Visible.Last().Note);
+    }
+
+    [Fact]
+    public void Vendors_APreviouslyChosenCursor_SurvivesFoldingAndTheTabToggle()
+    {
+        var m = VendorTree();
+        Assert.Equal("claude-sonnet-4.6", m.Current!.Model!.Id);
+
+        m.ToggleShowAll();
+        Assert.Equal("claude-sonnet-4.6", m.Current!.Model!.Id);
+        m.ToggleShowAll();
+        Assert.Equal("claude-sonnet-4.6", m.Current!.Model!.Id);
+    }
+
+    [Fact]
+    public void Vendors_AProviderWithoutAnyVendor_StaysFlat_EvenWhenItIsCopilot()
+    {
+        var m = Tree(); // the original fixture: Copilot entries with no vendor at all
+
+        Assert.DoesNotContain(m.Visible, n => n.Kind == PickerNodeKind.Vendor);
+        Assert.Equal(1, m.Visible.First(n => n.Kind == PickerNodeKind.Model).Depth);
+    }
+
+    [Fact]
+    public void Vendors_VendorNamesAreSanitized_AndGroupedCaseInsensitively()
+    {
+        var providers = new List<PickerProvider>
+        {
+            new("copilot", [Chat("a", vendor: "Acme\u001b[2J"), Chat("b", vendor: "ACME[2J"), Chat("c", vendor: "  ")]),
+        };
+
+        var m = new ModelPickerModel(providers, "copilot", "a");
+
+        var vendors = m.Visible.Where(n => n.Kind == PickerNodeKind.Vendor).Select(n => n.Vendor).ToArray();
+        Assert.Equal(2, vendors.Length); // "Acme[2J" and "ACME[2J" are one vendor; the blank one is Other
+        Assert.All(vendors, v => Assert.DoesNotContain('\u001b', v!));
+        Assert.Equal("Other", vendors[^1]);
+    }
+
+    [Fact]
+    public void Vendors_MaxRows_CoversTheFullyUnfoldedTree()
+    {
+        var m = VendorTree();
+
+        m.ToggleShowAll();
+        m.AppendFilter("o"); // matches nearly everything: every vendor is unfolded
+        var unfolded = m.Visible.Count;
+
+        Assert.True(m.MaxRows >= unfolded, $"{m.MaxRows} < {unfolded}");
+        // copilot: 1 provider + 6 vendors + 8 chat models (the embedding is not chat); ollama-cloud: 1 + 2 models.
+        Assert.Equal(1 + 6 + 8 + 1 + 2, m.MaxRows);
+    }
+
+    [Fact]
+    public void Vendors_ViewIndentsModelsUnderTheirVendor_AndShowsTheVendorInTheFooter()
+    {
+        var m = VendorTree();
+        const int Width = 90, Window = 12;
+
+        var lines = ModelPickerView.RenderTree(m, "copilot/claude-sonnet-4.6", "high", Width, Window).Select(Plain).ToArray();
+
+        Assert.Contains("▾ copilot", lines[1]);
+        Assert.Contains("  ▾ Anthropic — 2 models", lines[2]);
+        Assert.Contains("▶       claude-sonnet-4.6   active", lines.First(l => l.Contains("claude-sonnet-4.6 ") && l.Contains("▶")));
+        Assert.Contains("  ▸ Google — 1 model", string.Join('\n', lines));
+        Assert.All(lines, l => Assert.True(ToolDisplayFormatters.CellWidth(l) <= Width - 1, l));
+
+        m.MoveToStart();
+        m.Move(1); // the Anthropic row
+        var detail = Plain(ModelPickerView.RenderTree(m, "m", "high", Width, Window)[^2]);
+        Assert.Equal("copilot · Anthropic · 2 models · Enter or →/← to collapse", detail);
+    }
+
+    [Fact]
+    public void Vendors_ScrollingKeepsTheVendorAndProviderHeadersAboveTheFirstModelInTheWindow()
+    {
+        var models = Enumerable.Range(0, 20).Select(i => Chat($"m{i:D2}", vendor: "Acme")).ToList();
+        var m = new ModelPickerModel([new PickerProvider("copilot", models)], "copilot", "m00");
+
+        m.MoveToEnd();
+        m.EnsureVisible(5);
+        Assert.Equal("m19", m.Current!.Model!.Id);
+
+        m.MoveToStart();
+        m.Move(2); // first model: provider, vendor, then it
+        m.EnsureVisible(5);
+        Assert.Equal(0, m.Top);
+        m.Move(10);
+        m.EnsureVisible(5);
+        Assert.InRange(m.Cursor, m.Top, m.Top + 4);
     }
 }

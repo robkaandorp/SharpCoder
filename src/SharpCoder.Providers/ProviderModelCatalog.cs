@@ -550,7 +550,8 @@ internal static class ProviderModelCatalog
                 Bool(item, "preview"),
                 type,
                 Strings(item, "supported_endpoints", 64),
-                Hidden: Bool(item, "model_picker_enabled") == false));
+                Hidden: Bool(item, "model_picker_enabled") == false,
+                Vendor: Text(item, "vendor", 64)));
         }
 
         return result;
