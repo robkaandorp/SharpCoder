@@ -36,7 +36,8 @@ public class InlineStatusBarPromptTests
         Assert.True(barIndex >= 0, "expected idle status bar frame");
         Assert.True(promptIndex > barIndex, "expected idle status bar above the prompt row");
         Assert.Contains("ctx 12k/100k", output, StringComparison.Ordinal);
-        Assert.Contains("\u001b[0m\n\r", output, StringComparison.Ordinal);
+        // Spectre writes the raw "\n" as Environment.NewLine (CRLF on Windows); normalize it.
+        Assert.Contains("\u001b[0m\n\r", output.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
         Assert.EndsWith(Reset + TrueColorDarkNavy + BrightWhiteText, output, StringComparison.Ordinal);
 
         var beforeEnd = console.Output.Length;

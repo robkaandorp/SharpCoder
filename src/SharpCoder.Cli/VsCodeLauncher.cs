@@ -148,14 +148,15 @@ internal static class VsCodeLauncher
         string? path = null,
         string? commandOverride = null,
         ProcessRunner? runner = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool? isWindows = null)
     {
         runner ??= RunAsync;
         try
         {
             var target = ResolveTarget(workDirectory, path);
             var command = ResolveCodeCommand(commandOverride);
-            var psi = BuildProcessStartInfo(command, target, Path.GetFullPath(workDirectory));
+            var psi = BuildProcessStartInfo(command, target, Path.GetFullPath(workDirectory), isWindows);
             var exitCode = await runner(psi, cancellationToken).ConfigureAwait(false);
             return exitCode == 0
                 ? new LaunchResult(true)

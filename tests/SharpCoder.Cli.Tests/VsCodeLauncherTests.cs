@@ -80,7 +80,8 @@ public class VsCodeLauncherTests
         var comSpec = Environment.GetEnvironmentVariable("COMSPEC");
         Assert.Equal(string.IsNullOrWhiteSpace(comSpec) ? "cmd.exe" : comSpec, psi.FileName);
         Assert.StartsWith("/d /s /c \"", psi.Arguments, StringComparison.Ordinal);
-        Assert.Contains(Path.Combine(bin.Path, "code.cmd"), psi.Arguments, StringComparison.Ordinal);
+        // Windows' case-insensitive file system may resolve the shim as code.CMD.
+        Assert.Contains(Path.Combine(bin.Path, "code.cmd"), psi.Arguments, StringComparison.OrdinalIgnoreCase);
         Assert.EndsWith("C:\\repo\"", psi.Arguments, StringComparison.Ordinal);
         Assert.False(psi.UseShellExecute);
         Assert.Equal(@"C:\repo", psi.WorkingDirectory);
@@ -101,22 +102,22 @@ public class VsCodeLauncherTests
             @"C:\repo",
             @"C:\repo",
             isWindows: true,
-            pathEnv: null,
-            pathExtEnv: null,
-            localAppDataEnv: null,
+            pathEnv: string.Empty,
+            pathExtEnv: ".CMD",
+            localAppDataEnv: string.Empty,
             programFilesEnv: programFiles,
             fileExists: File.Exists);
-        Assert.Contains(shim, psi.Arguments, StringComparison.Ordinal);
+        Assert.Contains(shim, psi.Arguments, StringComparison.OrdinalIgnoreCase);
 
         var ex = Assert.Throws<FileNotFoundException>(() => VsCodeLauncher.BuildProcessStartInfo(
             "code",
             @"C:\repo",
             @"C:\repo",
             isWindows: true,
-            pathEnv: null,
-            pathExtEnv: null,
-            localAppDataEnv: null,
-            programFilesEnv: null,
+            pathEnv: string.Empty,
+            pathExtEnv: ".CMD",
+            localAppDataEnv: string.Empty,
+            programFilesEnv: string.Empty,
             fileExists: _ => false));
         Assert.Contains(VsCodeLauncher.CodeEnvVariable, ex.Message, StringComparison.Ordinal);
     }
@@ -137,7 +138,8 @@ public class VsCodeLauncherTests
                 started = psi;
                 return Task.FromResult(0);
             },
-            cancellationToken: TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken,
+            isWindows: false);
 
         Assert.True(result.Succeeded);
         Assert.Null(result.ErrorMessage);
