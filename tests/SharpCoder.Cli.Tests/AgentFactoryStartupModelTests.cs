@@ -112,20 +112,6 @@ public class AgentFactoryStartupModelTests : IDisposable
         Assert.Contains("fetching ollama-cloud model list (5 s timeout)…", rig.Output);
     }
 
-    [Theory]
-    [InlineData("github/openai/gpt-4.1")]
-    public async Task Github_IsNeverFetched(string model)
-    {
-        var rig = new Rig();
-
-        await using var factory = rig.Create(Options(model));
-        await factory.CreateAsync();
-
-        Assert.Empty(rig.Catalog.Calls);
-        Assert.DoesNotContain("fetching", rig.Output);
-        Assert.Equal(["client"], rig.Order);
-    }
-
     [Fact]
     public async Task MissingCredentials_NoRequestAndNoLine_TheClientReportsIt()
     {

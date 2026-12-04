@@ -34,8 +34,6 @@ namespace SharpCoder.Providers;
 internal static class ProviderModelCatalog
 {
     internal const string CopilotApiVersion = "2025-04-01";
-    internal const string GithubRetiredMessage =
-        "the github provider (GitHub Models) was retired on 2026-07-30 and has no model list.";
 
     private const int MaxResponseBytes = 2 * 1024 * 1024;
     private const int MaxEntries = 2000;
@@ -328,9 +326,6 @@ internal static class ProviderModelCatalog
 
             case "ollama-local":
                 return DescribeKey(provider);
-
-            case "github":
-                throw new InvalidOperationException(GithubRetiredMessage);
 
             default:
                 throw new InvalidOperationException($"Unknown LLM provider: '{provider}'");

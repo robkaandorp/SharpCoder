@@ -328,17 +328,6 @@ public class ModelListCommandTests
     }
 
     [Fact]
-    public async Task Models_GithubIsRetired_NoRequest()
-    {
-        var h = new Harness();
-
-        await h.Handler.HandleModelsAsync("github", Ct);
-
-        Assert.Contains("retired on 2026-07-30", h.Output);
-        Assert.Empty(h.Catalog.Calls);
-    }
-
-    [Fact]
     public async Task Models_FailuresAreOneErrorLine_AndCancellationPropagates()
     {
         var h = new Harness();

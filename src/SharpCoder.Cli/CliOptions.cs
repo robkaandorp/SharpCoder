@@ -18,7 +18,7 @@ public enum Command
 
 /// <summary>
 /// Parsed command-line options. Providers are selected through a provider-prefixed model string
-/// (<c>copilot/...</c>, <c>github/...</c>, <c>ollama-cloud/...</c>, <c>ollama-local/...</c>);
+/// (<c>copilot/...</c>, <c>ollama-cloud/...</c>, <c>ollama-local/...</c>);
 /// see <see cref="SharpCoder.Providers.ChatClientFactory"/>. Credentials are read from the
 /// environment by the factory (<c>GITHUB_TOKEN</c>/<c>GH_TOKEN</c>, <c>OLLAMA_API_KEY</c>,
 /// <c>OLLAMA_URL</c>, <c>LLM_PROVIDER</c>). <c>--env</c> values are applied before this object is
@@ -272,7 +272,7 @@ public sealed class CliOptions
 
         OPTIONS
             -m, --model <model>       Provider-prefixed model, e.g. copilot/<model>,
-                                      github/<model>, ollama-cloud/<model>, ollama-local/<model>.
+                                      ollama-cloud/<model>, ollama-local/<model>.
                                       Defaults to $LLM_PROVIDER (provider default 'copilot').
             -w, --workdir <dir>       Working directory for the agent (default: current directory).
             -n, --max-steps <n>       Max tool-call iterations per execution (default: 25).
@@ -369,7 +369,7 @@ public sealed class CliOptions
 
         ENVIRONMENT
             LLM_PROVIDER              Default provider when --model is absent (default: copilot).
-            GITHUB_TOKEN / GH_TOKEN   Token for the copilot and github providers.
+            GITHUB_TOKEN / GH_TOKEN   Token for the copilot provider.
             OLLAMA_API_KEY            Required for the ollama-cloud provider. Also enables
                                       web_search/web_fetch against https://ollama.com when set.
             OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool

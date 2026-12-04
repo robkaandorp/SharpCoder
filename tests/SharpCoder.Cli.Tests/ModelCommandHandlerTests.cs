@@ -150,7 +150,7 @@ public class ModelCommandHandlerTests
     {
         var h = new Harness { SwitchException = new InvalidOperationException("GH_TOKEN or GITHUB_TOKEN is required for copilot provider") };
 
-        await h.Handler.HandleModelAsync("github/x", TestContext.Current.CancellationToken);
+        await h.Handler.HandleModelAsync("copilot/x", TestContext.Current.CancellationToken);
 
         Assert.Contains("error: GH_TOKEN or GITHUB_TOKEN is required", h.Console.Output, StringComparison.Ordinal);
         Assert.Empty(h.Recorded);

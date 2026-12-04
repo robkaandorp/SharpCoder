@@ -67,8 +67,7 @@ namespace SharpCoder.Providers;
 /// <b>Scope of mutation:</b> only <see cref="ReasoningEffort.ExtraHigh"/> is intercepted, and only
 /// when the caller has not already expressed an explicit <c>think</c> through either mechanism —
 /// an explicit caller value always wins. The caller's <see cref="ChatOptions"/> is never mutated:
-/// a clone carries the composed factory, matching the contract of
-/// <see cref="ReasoningEffortClampingClient"/>.
+/// a clone carries the composed factory.
 /// </para>
 /// </remarks>
 internal sealed class OllamaExtraHighReasoningClient : IChatClient

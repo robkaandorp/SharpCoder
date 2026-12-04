@@ -288,196 +288,6 @@ public sealed class ReasoningEffortMappingHandlerTests
 }
 
 /// <summary>
-/// Tests for <see cref="ReasoningEffortClampingClient"/>: the provider-boundary clamp that
-/// lowers <see cref="ReasoningEffort.ExtraHigh"/> for providers that reject it.
-/// </summary>
-public sealed class ReasoningEffortClampingClientTests
-{
-    /// <summary><see cref="ReasoningEffort.ExtraHigh"/> is lowered to the configured maximum.</summary>
-    [Fact]
-    public async Task ExtraHigh_IsClampedToHigh()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-        var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } };
-
-        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], options, TestContext.Current.CancellationToken);
-
-        Assert.Equal(ReasoningEffort.High, inner.LastOptions!.Reasoning!.Effort);
-    }
-
-    /// <summary>Values at or below the maximum are forwarded without cloning.</summary>
-    [Theory]
-    [InlineData(ReasoningEffort.High)]
-    [InlineData(ReasoningEffort.Medium)]
-    [InlineData(ReasoningEffort.Low)]
-    [InlineData(ReasoningEffort.None)]
-    public async Task NonExtraHighEfforts_ForwardOriginalInstance(ReasoningEffort effort)
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-        var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = effort } };
-
-        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], options, TestContext.Current.CancellationToken);
-
-        Assert.Same(options, inner.LastOptions);
-        Assert.Same(options.Reasoning, inner.LastOptions!.Reasoning);
-        Assert.Equal(effort, inner.LastOptions.Reasoning!.Effort);
-    }
-
-    /// <summary>Null options and options without reasoning are forwarded unchanged.</summary>
-    [Fact]
-    public void NullOrReasoninglessOptions_AreReturnedUnchanged()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        Assert.Null(client.ClampReasoning(null));
-
-        var noReasoning = new ChatOptions();
-        Assert.Same(noReasoning, client.ClampReasoning(noReasoning));
-
-        var emptyReasoning = new ChatOptions { Reasoning = new ReasoningOptions() };
-        Assert.Same(emptyReasoning, client.ClampReasoning(emptyReasoning));
-    }
-
-    /// <summary>The caller's options and reasoning options are never mutated by a clamp.</summary>
-    [Fact]
-    public void ClampReasoning_DoesNotMutateCallerOptions()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-        var reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh, Output = ReasoningOutput.Full };
-        var options = new ChatOptions { Reasoning = reasoning, Temperature = 0.25f, ModelId = "gpt-5" };
-
-        var clamped = client.ClampReasoning(options);
-
-        Assert.NotSame(options, clamped);
-        Assert.NotSame(reasoning, clamped!.Reasoning);
-        Assert.Equal(ReasoningEffort.ExtraHigh, reasoning.Effort);
-        Assert.Same(reasoning, options.Reasoning);
-        Assert.Equal(ReasoningEffort.High, clamped.Reasoning!.Effort);
-    }
-
-    /// <summary>All other options members survive the clamp clone.</summary>
-    [Fact]
-    public void ClampReasoning_PreservesOtherMembers()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-        var options = new ChatOptions
-        {
-            Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh, Output = ReasoningOutput.Summary },
-            Temperature = 0.5f,
-            MaxOutputTokens = 1234,
-            ModelId = "gpt-5",
-            TopP = 0.9f,
-            Seed = 42,
-            StopSequences = ["stop"],
-        };
-
-        var clamped = client.ClampReasoning(options)!;
-
-        Assert.Equal(0.5f, clamped.Temperature);
-        Assert.Equal(1234, clamped.MaxOutputTokens);
-        Assert.Equal("gpt-5", clamped.ModelId);
-        Assert.Equal(0.9f, clamped.TopP);
-        Assert.Equal(42, clamped.Seed);
-        Assert.Equal(["stop"], clamped.StopSequences);
-        Assert.Equal(ReasoningOutput.Summary, clamped.Reasoning!.Output);
-        Assert.Equal(ReasoningEffort.High, clamped.Reasoning.Effort);
-    }
-
-    /// <summary>Streaming calls clamp too.</summary>
-    [Fact]
-    public async Task GetStreamingResponseAsync_ClampsEffort()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-        var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } };
-
-        await foreach (var _ in client.GetStreamingResponseAsync(
-            [new ChatMessage(ChatRole.User, "hi")], options, TestContext.Current.CancellationToken))
-        {
-            // drain
-        }
-
-        Assert.Equal(ReasoningEffort.High, inner.LastOptions!.Reasoning!.Effort);
-    }
-
-    /// <summary><see cref="ReasoningEffortClampingClient.Metadata"/> comes from the inner client.</summary>
-    [Fact]
-    public void Metadata_IsForwardedToInner()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        Assert.Same(inner.Metadata, client.Metadata);
-    }
-
-    /// <summary><c>GetService</c> delegates verbatim to the inner client.</summary>
-    [Fact]
-    public void GetService_IsForwardedToInner()
-    {
-        var inner = new RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        Assert.Same(inner, client.GetService(typeof(RecordingChatClient)));
-        Assert.Same(inner.Metadata, client.GetService(typeof(ChatClientMetadata)));
-        Assert.Null(client.GetService(typeof(string), "key"));
-        Assert.Equal((typeof(string), (object?)"key"), inner.LastServiceRequest);
-    }
-
-    /// <summary>Disposing the wrapper disposes the inner client it owns.</summary>
-    [Fact]
-    public void Dispose_ForwardsToInner()
-    {
-        var inner = new RecordingChatClient();
-        var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        client.Dispose();
-
-        Assert.True(inner.Disposed);
-    }
-
-    /// <summary>A minimal <see cref="IChatClient"/> that records what it was handed.</summary>
-    internal sealed class RecordingChatClient : IChatClient
-    {
-        public ChatOptions? LastOptions { get; private set; }
-        public bool Disposed { get; private set; }
-        public (Type, object?)? LastServiceRequest { get; private set; }
-        public ChatClientMetadata Metadata { get; } = new("recording", new Uri("https://example.invalid"), "test-model");
-
-        public Task<ChatResponse> GetResponseAsync(
-            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-        {
-            LastOptions = options;
-            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "ok")));
-        }
-
-        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
-            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
-            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-        {
-            LastOptions = options;
-            await Task.Yield();
-            yield return new ChatResponseUpdate(ChatRole.Assistant, "ok");
-        }
-
-        public object? GetService(Type serviceType, object? serviceKey = null)
-        {
-            LastServiceRequest = (serviceType, serviceKey);
-            if (serviceKey is not null) return null;
-            if (serviceType == typeof(ChatClientMetadata)) return Metadata;
-            if (serviceType == typeof(RecordingChatClient)) return this;
-            return null;
-        }
-
-        public void Dispose() => Disposed = true;
-    }
-}
-
-/// <summary>
 /// Wiring tests that exercise the FULL production handler chains (including the resilience
 /// handler) through <see cref="ChatClientFactory.CreateCopilotClientForTest(bool, string, HttpMessageHandler)"/> and the
 /// provider wrappers, without any network access.
@@ -604,24 +414,6 @@ public sealed class ReasoningEffortWiringTests
     [Fact]
     public void BuildHandlerChain_NoHandlers_Throws()
         => Assert.Throws<ArgumentException>(() => ChatClientFactory.BuildHandlerChain());
-
-    /// <summary>
-    /// GitHub provider: the clamping wrapper lowers <see cref="ReasoningEffort.ExtraHigh"/> to
-    /// <see cref="ReasoningEffort.High"/> before the inner client sees it.
-    /// </summary>
-    [Fact]
-    public async Task GitHubClampingWrapper_ExtraHigh_InnerReceivesHigh()
-    {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
-        using IChatClient client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        await client.GetResponseAsync(
-            [new ChatMessage(ChatRole.User, "hi")],
-            new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } },
-            TestContext.Current.CancellationToken);
-
-        Assert.Equal(ReasoningEffort.High, inner.LastOptions!.Reasoning!.Effort);
-    }
 
     /// <summary>
     /// REAL PATH: <c>ChatOptions.ExtraHigh → OllamaApiClient → handler chain → terminal</c>.
@@ -1013,56 +805,6 @@ internal sealed class CapturingTerminalHandler : HttpMessageHandler
 public sealed class ReasoningEffortIntegrationTests
 {
     /// <summary>
-    /// When a derived <see cref="ChatOptions"/> clones itself sharing the same
-    /// <see cref="ReasoningOptions"/> instance, the clamping client must detect the shared
-    /// reference and allocate a fresh <see cref="ReasoningOptions"/> rather than mutating
-    /// the caller's reasoning instance.
-    /// </summary>
-    [Fact]
-    public void ClampReasoning_SharedReasoningOnClone_CreatesFreshReasoningOptions()
-    {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        var sharedReasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh, Output = ReasoningOutput.Full };
-        var options = new SharedReasoningChatOptions(sharedReasoning, 0.5f, "gpt-5");
-
-        var clamped = client.ClampReasoning(options)!;
-
-        Assert.NotSame(sharedReasoning, clamped.Reasoning);
-        Assert.NotSame(options.Reasoning, clamped.Reasoning);
-        Assert.Equal(ReasoningEffort.ExtraHigh, sharedReasoning.Effort);
-        Assert.Equal(ReasoningEffort.High, clamped.Reasoning!.Effort);
-        Assert.Equal(ReasoningOutput.Full, clamped.Reasoning.Output);
-        Assert.Equal(0.5f, clamped.Temperature);
-        Assert.Equal("gpt-5", clamped.ModelId);
-    }
-
-    /// <summary>
-    /// A <see cref="ChatOptions"/> subclass whose <see cref="ChatOptions.Clone"/> returns a
-    /// clone with a null <see cref="ReasoningOptions"/> — the defensive guard must allocate
-    /// a fresh one rather than NRE on <c>clone.Reasoning.Effort</c>.
-    /// </summary>
-    [Fact]
-    public void ClampReasoning_NullReasoningOnClone_CreatesFreshReasoningOptions()
-    {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
-        using var client = new ReasoningEffortClampingClient(inner, ReasoningEffort.High);
-
-        var reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh, Output = ReasoningOutput.Summary };
-        var options = new NullReasoningCloneChatOptions(reasoning, "test-model");
-
-        var clamped = client.ClampReasoning(options)!;
-
-        Assert.NotNull(clamped.Reasoning);
-        Assert.Equal(ReasoningEffort.High, clamped.Reasoning!.Effort);
-        Assert.Equal(ReasoningOutput.Summary, clamped.Reasoning.Output);
-        Assert.NotSame(reasoning, clamped.Reasoning);
-        Assert.Equal(ReasoningEffort.ExtraHigh, reasoning.Effort);
-        Assert.Equal("test-model", clamped.ModelId);
-    }
-
-    /// <summary>
     /// Full Copilot chain round-trip with both target properties present in the same body:
     /// both <c>reasoning_effort</c> and <c>reasoning.effort</c> must be mapped to
     /// <c>xhigh</c> independently.
@@ -1168,50 +910,6 @@ public sealed class ReasoningEffortIntegrationTests
         var sent = JsonNode.Parse(terminal.LastBody!)!;
         Assert.Equal("max", sent["reasoning_effort"]!.GetValue<string>());
         Assert.Equal("max", sent["think"]!.GetValue<string>());
-    }
-
-    /// <summary>
-    /// A <see cref="ChatOptions"/> subclass whose <see cref="ChatOptions.Clone"/> shares the
-    /// same <see cref="ReasoningOptions"/> instance, exercising the defensive guard.
-    /// </summary>
-    private sealed class SharedReasoningChatOptions : ChatOptions
-    {
-        private readonly ReasoningOptions _sharedReasoning;
-
-        public SharedReasoningChatOptions(ReasoningOptions reasoning, float temperature, string modelId)
-        {
-            _sharedReasoning = reasoning;
-            Reasoning = reasoning;
-            Temperature = temperature;
-            ModelId = modelId;
-        }
-
-        public override ChatOptions Clone()
-        {
-            // Clone shares the same Reasoning instance (simulating a buggy/derived Clone).
-            var clone = new SharedReasoningChatOptions(_sharedReasoning, Temperature ?? 0f, ModelId ?? string.Empty);
-            return clone;
-        }
-    }
-
-    /// <summary>
-    /// A <see cref="ChatOptions"/> subclass whose <see cref="ChatOptions.Clone"/> returns a
-    /// clone with a null <see cref="ReasoningOptions"/>, exercising the null branch of the guard.
-    /// </summary>
-    private sealed class NullReasoningCloneChatOptions : ChatOptions
-    {
-        public NullReasoningCloneChatOptions(ReasoningOptions reasoning, string modelId)
-        {
-            Reasoning = reasoning;
-            ModelId = modelId;
-        }
-
-        public override ChatOptions Clone()
-        {
-            // Clone has null Reasoning — simulating a Clone that drops the reasoning instance.
-            var clone = new NullReasoningCloneChatOptions(null!, ModelId!);
-            return clone;
-        }
     }
 }
 
@@ -2275,7 +1973,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_ExtraHigh_AddsThinkMax()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } };
 
@@ -2297,7 +1995,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [InlineData(ReasoningEffort.None)]
     public void ApplyExtraHighThink_OtherEfforts_ReturnOriginalInstance(ReasoningEffort effort)
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = effort } };
 
@@ -2308,7 +2006,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_NullOrReasoninglessOptions_AreUnchanged()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
 
         Assert.Null(client.ApplyExtraHighThink(null));
@@ -2324,7 +2022,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_ExplicitThink_IsPreserved()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } };
         options.AdditionalProperties = new AdditionalPropertiesDictionary { ["think"] = false };
@@ -2336,7 +2034,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_PreservesOtherAdditionalProperties()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions { Reasoning = new ReasoningOptions { Effort = ReasoningEffort.ExtraHigh } };
         options.AdditionalProperties = new AdditionalPropertiesDictionary { ["keep_alive"] = "5m" };
@@ -2355,7 +2053,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void MetadataGetServiceAndDispose_ForwardToInner()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         var client = new OllamaExtraHighReasoningClient(inner);
 
         Assert.Same(inner.Metadata, client.Metadata);
@@ -2373,7 +2071,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void Dispose_DisposesOwnedTransport()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         var transport = new DisposalTrackingDisposable();
         var client = new OllamaExtraHighReasoningClient(inner, transport);
 
@@ -2406,7 +2104,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void Dispose_TransportThrows_PropagatesAndStillDisposesInner()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         var transport = new ThrowingDisposable("transport disposal failed");
         var client = new OllamaExtraHighReasoningClient(inner, transport);
 
@@ -2451,7 +2149,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void Dispose_WithoutOwnedTransport_DisposesOnlyInner()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         var client = new OllamaExtraHighReasoningClient(inner);
 
         client.Dispose();
@@ -2463,7 +2161,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_ExplicitRawThink_IsPreserved()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions
         {
@@ -2483,7 +2181,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_RawRepresentationWithoutThink_StillInjects()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
         var options = new ChatOptions
         {
@@ -2510,7 +2208,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_InvokesCallerFactoryExactlyOncePerRequest()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
 
         var invocations = 0;
@@ -2541,7 +2239,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_ForwardsSuppliedClientToCallerFactory()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
 
         IChatClient? observed = null;
@@ -2571,7 +2269,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_NonDeterministicFactory_RespectsTheServializedValue()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
 
         var call = 0;
@@ -2607,7 +2305,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public void ApplyExtraHighThink_UnusableFactoryResult_StillSuppliesThinkMax()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using var client = new OllamaExtraHighReasoningClient(inner);
 
         foreach (var factory in new Func<IChatClient, object?>[] { _ => null, _ => "not-a-chat-request" })
@@ -2650,7 +2348,7 @@ public sealed class OllamaExtraHighReasoningClientTests
     [Fact]
     public async Task GetStreamingResponseAsync_AppliesThinkMax()
     {
-        var inner = new ReasoningEffortClampingClientTests.RecordingChatClient();
+        var inner = new RecordingChatClient();
         using IChatClient client = new OllamaExtraHighReasoningClient(inner);
 
         await foreach (var _ in client.GetStreamingResponseAsync(

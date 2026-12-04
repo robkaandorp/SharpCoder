@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,783 passed, 0 failed, 0 skipped (1,023 core, 602 provider, 1,158 CLI). To run a targeted class:
+2,762 passed, 0 failed, 0 skipped (1,023 core, 583 provider, 1,156 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -274,8 +274,7 @@ description in sync; never expose a model-controlled bypass.
   list proves absent or non-chat is refused (`/model`) or exits 1 (startup). The startup check
   (`AgentFactory.CheckStartupModelAsync`) runs *before* the container sandbox starts; the
   sandbox still fails closed before the client is built and before any model turn. Test seams
-  default to `NullModelCatalog` so tests never touch the network. The `github` provider has no
-  list.
+  default to `NullModelCatalog` so tests never touch the network.
 - **The model picker is a chooser only:** a bare `/model` opens `ModelPicker` (pure state in
   `ModelPickerModel`/`ReasoningStepModel`, pure lines in `ModelPickerView`) only when
   `IModelPicker.CanOpen` (interactive ANSI terminal, not raw or redirected, at least 40×12) and a

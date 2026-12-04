@@ -1,7 +1,7 @@
 # SharpCoder.Providers
 
 `SharpCoder.Providers` supplies the `IChatClient` factory used by SharpCoder. It
-creates clients for GitHub Copilot, GitHub Models, and Ollama. Keep the
+creates clients for GitHub Copilot and Ollama. Keep the
 `SharpCoder` and `SharpCoder.Providers` package versions aligned when using them
 together.
 
@@ -28,14 +28,13 @@ and the remainder, if supplied, is treated as the model identifier.
 
 ## Providers and configuration
 
-Supported prefixes are `copilot`, `github`, `ollama-cloud`, and `ollama-local`.
+Supported prefixes are `copilot`, `ollama-cloud`, and `ollama-local`.
 A provider prefix is case-insensitive; only these recognized prefixes before
 `/` select a provider.
 
 | Prefix | Credentials and environment variables | Default model when none is supplied |
 | --- | --- | --- |
 | `copilot` | A token from `SetTokenProvider`, `GH_TOKEN`, or `GITHUB_TOKEN` | `COPILOT_MODEL`, otherwise `claude-sonnet-4.6` |
-| `github` (GitHub Models) | `GH_TOKEN`, then `GITHUB_TOKEN` | `GITHUB_MODEL`, otherwise `openai/gpt-4.1` |
 | `ollama-cloud` | Required `OLLAMA_API_KEY` | `OLLAMA_MODEL`, otherwise `gpt-oss:120b` |
 | `ollama-local` | `OLLAMA_URL` (otherwise `http://localhost:11434`) | `OLLAMA_MODEL`, otherwise `llama3` |
 
@@ -43,8 +42,7 @@ For Copilot, `ChatClientFactory.SetTokenProvider(Func<string?>)` takes
 precedence when it returns a non-whitespace token; otherwise the factory checks
 `GH_TOKEN`, then `GITHUB_TOKEN`. Whitespace values are treated as absent.
 `ChatClientFactory.IsTokenAvailable()` reports whether a non-whitespace Copilot
-token is available using that same precedence. The GitHub Models provider uses
-`GH_TOKEN` and `GITHUB_TOKEN` only; it does not use the token provider.
+token is available using that same precedence.
 
 ## Copilot endpoint discovery
 
@@ -59,14 +57,13 @@ exposes the lookup. GitHub Enterprise (`*.ghe.com`) is not supported.
 ## Built-in behavior
 
 - Copilot and both Ollama providers use a resilience pipeline with up to three
-  exponential-backoff retries and a 20-minute pipeline timeout; GitHub Models
-  does not use this pipeline.
+  exponential-backoff retries and a 20-minute pipeline timeout.
 - Reasoning effort is mapped at the provider boundary: `extra_high` maps to
-  `xhigh` for Copilot and `max` for Ollama; GitHub Models clamps it to `high`.
+  `xhigh` for Copilot and `max` for Ollama.
 - Copilot request/response diagnostics are opt-in. Use
   `ChatClientFactory.SetDiagnosticsDirectory(path)` or set
   `SHARPCODER_DIAGNOSTICS_DIR`; an explicit method setting takes precedence.
-  These diagnostic files are not produced by GitHub Models or either Ollama provider.
+  These diagnostic files are not produced by either Ollama provider.
 
 ## License and source
 
