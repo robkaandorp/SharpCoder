@@ -84,13 +84,14 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         try
         {
             ct.ThrowIfCancellationRequested();
-            _ui.BeginInteractivePromptAction();
+            var useRich = CanUseRichRegion;
+            _ui.BeginInteractivePrompt(showCursor: !useRich);
             try
             {
                 SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
                 SpectreWidgets.WriteWidget(_ui.RenderConsole, QuestionPromptView.BuildQuestionPanel(request));
 
-                if (CanUseRichRegion)
+                if (useRich)
                 {
                     return request.Kind switch
                     {
@@ -491,8 +492,18 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
                         _ui.EndBracketedPaste();
                         pasteEnabled = false;
                         _setTreatControlCAsInput?.Invoke(false);
+                        _ui.SetPromptCursorVisible(true);
 
-                        var editResult = await _openEditor!(model.Buffer.Expand(), ct).ConfigureAwait(false);
+                        ExternalEditorLauncher.EditResult editResult;
+                        try
+                        {
+                            editResult = await _openEditor!(model.Buffer.Expand(), ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _ui.SetPromptCursorVisible(false);
+                        }
+
                         _setTreatControlCAsInput?.Invoke(true);
                         _ui.BeginBracketedPaste();
                         pasteEnabled = true;
@@ -515,18 +526,19 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
                         continue;
                     }
 
-                    // Enter / Shift+Enter / Alt+Enter / Ctrl+J
-                    if (key.Key == ConsoleKey.Enter || key.KeyChar == '\r' ||
-                        (ctrl && !alt && key.Key == ConsoleKey.J))
+                    // Multiline newline shortcuts: Shift+Enter, Alt+Enter, Ctrl+Enter, and Ctrl+J.
+                    if (model.Multiline && ConsoleReplKeySource.IsMultilineNewlineKey(key))
                     {
-                        if (model.Multiline && (shift || alt || (ctrl && key.Key == ConsoleKey.J)))
-                        {
-                            model.Buffer.InsertNewline();
-                            model.ClearNotice();
-                            _ui.RepaintPickerRegion(QuestionPromptView.RenderText(model, Width, Colors, hasEditor));
-                            continue;
-                        }
+                        model.Buffer.InsertNewline();
+                        model.ClearNotice();
+                        _ui.RepaintPickerRegion(QuestionPromptView.RenderText(model, Width, Colors, hasEditor));
+                        continue;
+                    }
 
+                    // Plain Enter submits (or continues trailing '\' + Enter when multiline).
+                    if (key.Key == ConsoleKey.Enter || key.KeyChar == '\r' ||
+                        (!model.Multiline && key.KeyChar == '\n'))
+                    {
                         if (model.Multiline && model.Buffer.TryContinueBackslashNewline())
                         {
                             model.ClearNotice();

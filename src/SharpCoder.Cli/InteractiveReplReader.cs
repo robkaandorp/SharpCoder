@@ -158,18 +158,18 @@ internal sealed class InteractiveReplReader
                     continue;
                 }
 
-                // Enter / Shift+Enter / Alt+Enter / Ctrl+J
-                if (key.Key == ConsoleKey.Enter || key.KeyChar == '\r' ||
-                    (ctrl && !alt && key.Key == ConsoleKey.J))
+                // Multiline newline shortcuts: Shift+Enter, Alt+Enter, Ctrl+Enter, and Ctrl+J.
+                if (ConsoleReplKeySource.IsMultilineNewlineKey(key))
                 {
-                    if (shift || alt || (ctrl && key.Key == ConsoleKey.J))
-                    {
-                        _history.ResetNavigation();
-                        buffer.InsertNewline();
-                        Render(buffer);
-                        continue;
-                    }
+                    _history.ResetNavigation();
+                    buffer.InsertNewline();
+                    Render(buffer);
+                    continue;
+                }
 
+                // Plain Enter submits (or continues trailing '\' + Enter).
+                if (key.Key == ConsoleKey.Enter || key.KeyChar == '\r')
+                {
                     if (buffer.TryContinueBackslashNewline())
                     {
                         _history.ResetNavigation();

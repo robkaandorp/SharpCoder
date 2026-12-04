@@ -454,7 +454,7 @@ public class InlineStatusBarPromptTests
                     TimeSpan.FromSeconds(10),
                     "initial REPL prompt");
 
-                await proc.StandardInput.WriteAsync("/statusbar on\n");
+                await proc.StandardInput.WriteAsync("/statusbar on\r");
                 await proc.StandardInput.FlushAsync(ct);
 
                 // Verify the status bar displayed the environment-selected OLLAMA_MODEL right below

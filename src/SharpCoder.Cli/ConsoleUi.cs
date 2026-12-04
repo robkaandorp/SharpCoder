@@ -937,15 +937,39 @@ public sealed class ConsoleUi
     /// is drawn on the global confirmation console while the streaming loop may still be awaiting
     /// its next update, so its heartbeat must stay silent until the human has answered.
     /// </summary>
-    private void BeginInteractivePrompt()
+    private void BeginInteractivePrompt() => BeginInteractivePrompt(showCursor: true);
+
+    /// <summary>
+    /// Clears transient status before an interactive prompt. Rich ANSI regions that draw their own
+    /// inline caret pass <paramref name="showCursor"/> as <see langword="false"/> so the terminal's
+    /// hardware cursor does not blink at row 0 column 0 alongside the inline caret.
+    /// </summary>
+    internal void BeginInteractivePrompt(bool showCursor)
     {
         lock (_turnOutputGate)
         {
-            // The authorization prompt is a direct input request; force the cursor visible even
-            // if an earlier REPL-input ownership counter was not perfectly balanced.
             if (CanControlCursor)
-                CursorVisibility.ShowForInput(force: true);
+            {
+                if (showCursor)
+                    CursorVisibility.ShowForInput(force: true);
+                else
+                    CursorVisibility.HideAfterInput(force: true);
+            }
             Status.BeginPromptPause();
+        }
+    }
+
+    /// <summary>Toggles hardware cursor visibility during an active prompt (e.g. launching an external editor).</summary>
+    internal void SetPromptCursorVisible(bool visible)
+    {
+        if (!CanControlCursor)
+            return;
+        lock (_turnOutputGate)
+        {
+            if (visible)
+                CursorVisibility.ShowForInput(force: true);
+            else
+                CursorVisibility.HideAfterInput(force: true);
         }
     }
 

@@ -333,6 +333,16 @@ internal static class Program
             statusBarCache.RefreshIfEligible(
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                 factory.ModelSettings);
+            var useInteractiveEditor = ui.CanUseInteractiveReplEditor &&
+                                       !Console.IsInputRedirected &&
+                                       !Console.IsOutputRedirected;
+            if (useInteractiveEditor)
+            {
+                // Prime .NET's console input mode (disables Unix ECHO/ICRNL) BEFORE printing "❯ "
+                // so keystrokes arriving immediately at the prompt are not echoed by the kernel or
+                // translated from CR ('\r') to LF ('\n').
+                try { _ = Console.KeyAvailable; } catch { }
+            }
             ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line = null;
@@ -340,9 +350,6 @@ internal static class Program
             var endedWithNewline = false;
             int? renderedRows = null;
             var readSucceeded = false;
-            var useInteractiveEditor = ui.CanUseInteractiveReplEditor &&
-                                       !Console.IsInputRedirected &&
-                                       !Console.IsOutputRedirected;
             try
             {
                 if (useInteractiveEditor)

@@ -222,6 +222,94 @@ public class TerminalQuestionPrompterTests
         Assert.False(rig.CtrlCInput[^1]); // always restored false on exit
     }
 
+    [Fact]
+    public async Task Text_Multiline_CtrlJ_AndCtrlEnter_InsertNewlineAcrossAllTerminalEncodings()
+    {
+        var rig = new Rig();
+        var (req, _) = QuestionRequestValidator.TryValidate("text", "Enter lines", multiline: true);
+
+        var ctrlJWin32 = K(ConsoleKey.J, '\n', ctrl: true);
+        var ctrlJConPty = K(ConsoleKey.Enter, '\n', ctrl: true);
+        var ctrlJRawLf = K(ConsoleKey.Enter, '\n', ctrl: false);
+
+        var script = new Script([
+            ..Type("a"),
+            ctrlJWin32,
+            ..Type("b"),
+            ctrlJConPty,
+            ..Type("c"),
+            ctrlJRawLf,
+            ..Type("d"),
+            Enter,
+        ]);
+
+        var result = await rig.Prompter(script).AskAsync(req!, TestContext.Current.CancellationToken);
+
+        Assert.Equal(UserQuestionStatus.Answered, result.Status);
+        Assert.Equal("a\nb\nc\nd", result.TextValue);
+    }
+
+    [Fact]
+    public async Task RichRegion_KeepsHardwareCursorHidden_AndShowsItOnlyForExternalEditor()
+    {
+        const string ShowCursor = "\x1b[?25h";
+        const string HideCursor = "\x1b[?25l";
+
+        var console = new TestConsole();
+        console.Profile.Width = 80;
+        console.Profile.Height = 24;
+        console.Profile.Capabilities.Interactive = true;
+        console.Profile.Capabilities.Ansi = true;
+        console.Profile.Capabilities.ColorSystem = ColorSystem.TrueColor;
+        var ui = new ConsoleUi
+        {
+            RenderConsole = console,
+            StatusInteractiveOverride = true,
+            EnableCursorVisibility = true,
+            CursorVisibilityOverride = true,
+        };
+
+        var acquired = ui.BeginCursorHiddenTurn();
+        try
+        {
+            var beforePrompt = console.Output.Length;
+            var showedBeforeEditor = false;
+            var showedDuringEditor = false;
+
+            Task<ExternalEditorLauncher.EditResult> FakeEditor(string initial, CancellationToken _)
+            {
+                var segment = console.Output[beforePrompt..];
+                showedDuringEditor = segment.LastIndexOf(ShowCursor, StringComparison.Ordinal) >
+                                     segment.LastIndexOf(HideCursor, StringComparison.Ordinal);
+                return Task.FromResult(new ExternalEditorLauncher.EditResult(true, initial + " edited"));
+            }
+
+            var keys = new Script([..Type("hi"), CtrlE, Enter])
+            {
+                OnRead = readCount =>
+                {
+                    if (readCount == 1)
+                        showedBeforeEditor = console.Output[beforePrompt..].Contains(ShowCursor, StringComparison.Ordinal);
+                },
+            };
+
+            var (req, _) = QuestionRequestValidator.TryValidate("text", "Feedback?");
+            var prompter = new TerminalQuestionPrompter(ui, keys, openEditor: FakeEditor, isTerminal: () => true);
+            var result = await prompter.AskAsync(req!, TestContext.Current.CancellationToken);
+
+            Assert.Equal("hi edited", result.TextValue);
+            Assert.False(showedBeforeEditor); // no blinking hardware cursor alongside inline caret
+            Assert.True(showedDuringEditor);  // hardware cursor restored while external editor owns terminal
+            var afterSegment = console.Output[beforePrompt..];
+            Assert.True(afterSegment.LastIndexOf(HideCursor, StringComparison.Ordinal) >
+                        afterSegment.LastIndexOf(ShowCursor, StringComparison.Ordinal));
+        }
+        finally
+        {
+            ui.EndCursorHiddenTurn(acquired);
+        }
+    }
+
     // ── Ctrl+C cancellation & throwing key source cleanup ───────────────────
 
     [Fact]
