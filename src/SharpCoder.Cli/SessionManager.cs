@@ -32,6 +32,55 @@ internal sealed class SessionManager : IDisposable
     /// </summary>
     public Action<string>? WarningSink { get; set; }
 
+    /// <summary>
+    /// Supplies the model currently selected in the REPL (which <c>/model</c> may have
+    /// changed after startup). When null or it returns null, <see cref="CliOptions.Model"/>
+    /// is recorded for new sessions and forks instead.
+    /// </summary>
+    public Func<string?>? LiveModel { get; set; }
+
+    /// <summary>
+    /// Records one REPL model-settings change (<c>/model</c>, <c>/reasoning</c>,
+    /// <c>/context-window</c>) as a bounded <c>settings_changed</c> row in
+    /// <c>events.jsonl</c>. A model change also updates <c>session.json</c> so later
+    /// checkpoint rows and listings show the model that was actually active. No-op without
+    /// managed history; I/O failures only warn.
+    /// </summary>
+    public async Task RecordSettingsChangeAsync(
+        string setting, string? previous, string? current, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(setting);
+        var active = _active;
+        if (!HistoryEnabled || active?.Manifest is null || active.Info.Directory is null)
+            return;
+
+        await TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "settings_changed",
+            TimestampUtc = _utcNow(),
+            SessionId = active.Session.SessionId,
+            Name = active.Manifest.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{setting}: {previous ?? "default"} → {current ?? "default"}", SessionEventLog.MaxDetailChars),
+        }, active.EventsPath).ConfigureAwait(false);
+
+        if (string.Equals(setting, "model", StringComparison.Ordinal))
+        {
+            var manifest = active.Manifest;
+            manifest.Model = current;
+            manifest.UpdatedAt = _utcNow();
+            try
+            {
+                await AtomicFile.WriteJsonAsync(active.ManifestPath!, manifest, SessionJson.Options, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                TryWarn($"failed to record the session model: {ex.Message}");
+            }
+        }
+    }
+
     public SessionManager(
         SharpCoderHome home,
         CliOptions options,
@@ -137,7 +186,13 @@ internal sealed class SessionManager : IDisposable
     }
 
     /// <summary>Atomically replaces the current transcript and updates the manifest timestamp.</summary>
-    public async Task SaveLatestAsync(AgentSession session, CancellationToken ct = default)
+    /// <param name="recordLiveModel">
+    /// Pass <see langword="true"/> after the session used the live model for a turn. The model
+    /// setting is process-wide, so a session opened or resumed while another model was selected
+    /// must record the model it actually ran with; <c>false</c> (a plain finalize) keeps the
+    /// recorded model unchanged.
+    /// </param>
+    public async Task SaveLatestAsync(AgentSession session, CancellationToken ct = default, bool recordLiveModel = false)
     {
         if (!HistoryEnabled || _active?.LatestPath is null || _active.Manifest is null)
             return;
@@ -145,6 +200,8 @@ internal sealed class SessionManager : IDisposable
             throw new InvalidOperationException("The active managed session no longer matches the agent session.");
 
         await SessionFileWriter.SaveAtomicAsync(session, _active.LatestPath, ct).ConfigureAwait(false);
+        if (recordLiveModel)
+            StampLiveModel(_active.Manifest);
         _active.Manifest.UpdatedAt = _utcNow();
         await AtomicFile.WriteJsonAsync(_active.ManifestPath!, _active.Manifest, SessionJson.Options, ct)
             .ConfigureAwait(false);
@@ -394,7 +451,7 @@ internal sealed class SessionManager : IDisposable
             manifest.UpdatedAt = now;
             manifest.WorkDirectory = _workDirectory;
             manifest.WorkDirectoryKey = _workDirectoryKey;
-            manifest.Model = _options.Model;
+            manifest.Model = LiveModel?.Invoke() ?? _options.Model;
             manifest.CliVersion = _cliVersion;
             manifest.Latest = "latest.json";
             manifest.NextCheckpoint = checkpointNumber + 1;
@@ -859,7 +916,7 @@ internal sealed class SessionManager : IDisposable
             var fileName = Path.GetFileName(path);
             if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind))
                 continue;
-            if (kind is not ("initial" or "fork-source" or "pre-compaction"))
+            if (kind is not ("initial" or "fork-source" or "pre-compaction" or "pre-clear"))
                 continue;
             latestByNumber.TryGetValue(number, out var record);
             var info = new FileInfo(path);
@@ -944,13 +1001,13 @@ internal sealed class SessionManager : IDisposable
             {
                 var fileName = Path.GetFileName(path);
                 if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind) ||
-                    !string.Equals(kind, "pre-compaction", StringComparison.Ordinal))
+                    kind is not ("pre-compaction" or "pre-clear"))
                     continue;
                 if (!recordsByFile.TryGetValue(fileName, out var fileRows))
                     continue; // Orphan snapshots are preserved rather than guessed at.
                 var latest = fileRows[^1];
                 if (string.Equals(latest.Kind, "pending", StringComparison.Ordinal) ||
-                    latest.Kind is not ("compacted" or "aborted"))
+                    latest.Kind is not ("compacted" or "aborted" or "cleared"))
                     continue; // In-flight and unknown states are never pruned.
 
                 var info = new FileInfo(path);
@@ -1175,6 +1232,117 @@ internal sealed class SessionManager : IDisposable
     }
 
     /// <summary>
+    /// Implements <c>/compact clear</c>: archives the live context as a numbered
+    /// <c>NNNNNN-pre-clear.json</c> snapshot, then empties <paramref name="session"/>'s history.
+    /// <para>
+    /// The archive is <b>fail-closed</b>: when the snapshot or the monotonic checkpoint number cannot
+    /// be written, the exception propagates and the history is left untouched. The
+    /// <c>cleared</c> checkpoint row and <c>context_cleared</c> event are non-essential and only
+    /// warn. Cumulative counters, usage and identity are preserved; <c>MessageHistory</c> and
+    /// <c>LastKnownContextTokens</c> are reset. The caller persists <c>latest.json</c>
+    /// afterwards. With history disabled nothing is archived and only memory is cleared.
+    /// </para>
+    /// </summary>
+    public async Task<SessionClearResult> ClearContextAsync(AgentSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        var messagesBefore = session.MessageHistory.Count;
+        if (messagesBefore == 0)
+            return new SessionClearResult(false, 0, 0, null, null);
+        var tokensBefore = session.EstimatedContextTokens;
+
+        if (!HistoryEnabled)
+        {
+            session.ClearHistory();
+            return new SessionClearResult(true, messagesBefore, tokensBefore, null, null);
+        }
+
+        var active = _active;
+        if (active?.Manifest is null || active.Info.Directory is null)
+            throw new InvalidOperationException("There is no managed session folder to archive the context into.");
+        if (!string.Equals(session.SessionId, active.Session.SessionId, StringComparison.Ordinal))
+            throw new InvalidOperationException("The active managed session no longer matches the agent session.");
+
+        await _checkpointGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var manifest = active.Manifest;
+            var number = manifest.NextCheckpoint;
+            var fileName = SessionNaming.FormatCheckpoint(number, "pre-clear");
+            var relativeFile = $"context/{fileName}";
+            var contextDirectory = Path.Combine(active.Info.Directory, "context");
+            var snapshotPath = Path.Combine(contextDirectory, fileName);
+
+            // Fail closed: nothing below may run unless the archive and its number are durable.
+            SessionPermissions.CreateDirectory(contextDirectory, _home.Path);
+            await SessionFileWriter.SaveAtomicAsync(session, snapshotPath, ct).ConfigureAwait(false);
+            manifest.NextCheckpoint = number + 1;
+            manifest.UpdatedAt = _utcNow();
+            try
+            {
+                await AtomicFile.WriteJsonAsync(
+                    active.ManifestPath!, manifest, SessionJson.Options, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                manifest.NextCheckpoint = number;
+                TryDeleteQuietly(snapshotPath);
+                throw;
+            }
+
+            // The archive is durable: from here on the clear always completes, so a cancellation
+            // or a metadata failure can no longer leave a snapshot without the matching clear.
+            try
+            {
+                await SessionEventLog.AppendAsync(active.CheckpointsPath!, new CheckpointRecord
+                {
+                    Kind = "cleared",
+                    TimestampUtc = _utcNow(),
+                    Number = number,
+                    File = relativeFile,
+                    Reason = "Clear",
+                    Model = manifest.Model ?? _options.Model,
+                    WorkDirectoryKey = manifest.WorkDirectoryKey,
+                    SessionId = session.SessionId,
+                    MessagesBefore = messagesBefore,
+                    TokensBefore = tokensBefore,
+                    MessagesAfter = 0,
+                    TokensAfter = 0,
+                }, CancellationToken.None).ConfigureAwait(false);
+                await RecordEventAsync(
+                    "context_cleared", "Clear", number, relativeFile,
+                    $"{messagesBefore} messages, ~{tokensBefore:n0} tokens").ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsMetadataError(ex))
+            {
+                TryWarn($"context clear metadata failed: {ex.Message}");
+            }
+
+            session.ClearHistory();
+            _lastRecordedMessageCount = 0;
+            return new SessionClearResult(true, messagesBefore, tokensBefore, number, relativeFile);
+        }
+        finally
+        {
+            _checkpointGate.Release();
+        }
+    }
+
+    private static void TryDeleteQuietly(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort: an orphan snapshot is harmless and is overwritten by the next number.
+        }
+    }
+
+    /// <summary>
     /// Appends bounded, sanitized message-level records for the messages added since the previous
     /// turn. Compaction (which rebuilds history) is described by its own events instead.
     /// </summary>
@@ -1232,10 +1400,23 @@ internal sealed class SessionManager : IDisposable
     private bool CanWriteMetadata() =>
         HistoryEnabled && _active?.Manifest is not null && _active.Info.Directory is not null;
 
+    /// <summary>
+    /// Sets the manifest's model to the model currently selected in the REPL (the startup model
+    /// when no <c>/model</c> switch happened). No-op when no live model supplier is configured.
+    /// </summary>
+    private void StampLiveModel(SessionManifest manifest)
+    {
+        if (LiveModel is { } live)
+            manifest.Model = live() ?? _options.Model;
+    }
+
     private async Task WritePendingCheckpointAsync(CompactionCheckpoint checkpoint)
     {
         var active = _active!;
         var manifest = active.Manifest!;
+        // Compaction runs on the live model; stamp it first so the pending/compacted rows below
+        // and the manifest write that follows name the model that performed the compaction.
+        StampLiveModel(manifest);
         if (_pendingCheckpointNumber is { } stale)
         {
             await AppendAbortedAsync(
@@ -1670,7 +1851,7 @@ internal sealed class SessionManager : IDisposable
                 UpdatedAt = now,
                 WorkDirectory = _workDirectory,
                 WorkDirectoryKey = _workDirectoryKey,
-                Model = _options.Model,
+                Model = LiveModel?.Invoke() ?? _options.Model,
                 CliVersion = _cliVersion,
                 Latest = "latest.json",
                 NextCheckpoint = 1,

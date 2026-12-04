@@ -222,7 +222,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 shellPathOverride: options.BashShellPath,
                 shellArgsFormat: options.BashShellArgsFormat,
                 shell: options.BashShell,
-                protectHomeDirectory: options.BashHomeGuard);
+                protectHomeDirectory: options.BashHomeGuard,
+                commandExecutor: options.BashCommandExecutor);
             _resolvedBashShell = _bashTools.ResolvedShellDescription;
         }
     }
@@ -494,6 +495,40 @@ public sealed class CodingAgent : IAsyncDisposable
         CancellationToken ct = default)
     {
         return ExecuteStreamingAsync(session, userMessage, images: null, ct);
+    }
+
+    /// <summary>
+    /// Manually compacts <paramref name="session"/> using this agent's configured compaction
+    /// strategy (provider-cache replay when sharing the main client, or bounded summarization when a
+    /// dedicated <see cref="AgentOptions.CompactionClient"/> is configured), bypassing threshold and
+    /// <see cref="AgentOptions.EnableAutoCompaction"/> checks.
+    /// </summary>
+    /// <param name="session">The session whose conversation history should be compacted.</param>
+    /// <param name="ct">Cancels the compaction summary request.</param>
+    /// <returns>
+    /// <c>true</c> if history was compacted; <c>false</c> when there are too few messages to
+    /// compact, summarization returned no content, or a handled summarization error occurred.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="session"/> is <c>null</c>.</exception>
+    /// <exception cref="ObjectDisposedException">Thrown when the agent has already been disposed.</exception>
+    /// <exception cref="OperationCanceledException">Propagated when <paramref name="ct"/> cancels the summary request.</exception>
+    public Task<bool> CompactAsync(AgentSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(CodingAgent));
+
+        var recorder = new UsageRecorder(_options, session, _logger);
+        var chatOptions = BuildChatOptions(recorder, ct);
+        return _compactor.CompactIfNeededAsync(
+            session,
+            _options,
+            recorder,
+            chatOptions,
+            BuildSystemPrompt(),
+            force: true,
+            CompactionCheckpointReason.Manual,
+            ct);
     }
 
     /// <summary>
@@ -1006,7 +1041,7 @@ public sealed class CodingAgent : IAsyncDisposable
 
         if (_options.EnableFileOps)
         {
-            var fileTools = new FileTools(_options.WorkDirectory, _logger);
+            var fileTools = new FileTools(_options.WorkDirectory, _options.VirtualWorkDirectory, _logger);
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.read_file)));
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.glob)));
             tools.Add(Guard(AIFunctionFactory.Create(fileTools.grep)));

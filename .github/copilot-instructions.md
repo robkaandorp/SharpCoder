@@ -36,8 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,227 passed, 0 failed, 0 skipped (993 core, 540 provider, 694 CLI; duration
-1m 22s 514ms). To run a targeted class:
+2,783 passed, 0 failed, 0 skipped (1,023 core, 602 provider, 1,158 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -111,7 +110,7 @@ description in sync; never expose a model-controlled bypass.
   parameters to `CodingAgent`; add a property to `AgentOptions` with a sensible
   default that preserves existing behavior (backward compat is a stated goal of
   every minor release — see `CHANGELOG.md`).
-- **Shell safety is a hard invariant.** `AgentOptions.BashHomeGuard` defaults to
+- **Shell safety & container sandbox invariants.** `AgentOptions.BashHomeGuard` defaults to
   `true`, sub-agents inherit the parent's value, and `SharpCoder.Cli` never
   disables it (not even with `--confirm-tools never`/`-y`). The agent must never
   assign `$HOME`/`$home` in PowerShell scripts — `$HOME` is read-only and
@@ -119,6 +118,19 @@ description in sync; never expose a model-controlled bypass.
   resolves to the real user profile, and a following recursive delete can erase
   the whole home directory. Destructive commands must use explicit, verified
   paths inside the workdir. Do not weaken the guard or add an opt-out to the CLI.
+  For `SharpCoder.Cli` container sandboxes (`src/SharpCoder.Cli/Sandbox/`):
+  explicit non-off `--sandbox` modes (`container`/`docker`/`podman`) must always
+  fail closed if no healthy runtime is available; `AgentOptions.BashCommandExecutor`
+  and `VirtualWorkDirectory` are inherited immutably by `SubAgentManager`;
+  `PathSafety` must keep rejecting escaping symlinks/reparse points; workspace
+  `devcontainer.json` must never enable host mounts, host commands, or
+  `--sandbox-nuget-auth`/`--sandbox-nuget-cache`; `HostGitTools`
+  (`git_commit`/`git_push`/`git_fetch`/`git_pull`) must always stay in
+  `ToolAuthorizationPolicy.AlwaysPromptTools` (never bypassed by `-y`,
+  `--confirm-tools never`, or `"always"`, fail-closed when non-interactive) with
+  local `.git/config` auditing and disabled repo hooks; and `NuGetAuthProxy`
+  must stay strictly `GET`/`HEAD`-only with domain-scoped host credentials and
+  cross-origin redirect `Authorization` stripping.
 - **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
   `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
   Keep the public API source-compatible where practical, but the package now
@@ -149,9 +161,11 @@ description in sync; never expose a model-controlled bypass.
   `--session-retention` / `--session-max-checkpoints` flags override both.
   Config values become CLI defaults; for retention they are read directly by
   `CliOptions.Parse` rather than converted to generated CLI args, so env vars
-  can still win. A command-line `--env` must continue to win. Resolve
-  `SharpCoderHome` before default config loading; bare config filenames belong
-  under the effective home.
+  can still win. `status-bar` is a CLI-only YAML key: `--status-bar` /
+  `--no-status-bar` override the file, `/statusbar on|off` changes the live
+  REPL setting, and `/config save` can persist it. A command-line `--env` must
+  continue to win. Resolve `SharpCoderHome` before default config loading;
+  bare config filenames belong under the effective home.
 - **CLI managed sessions are folder-backed:** `SharpCoderHome`, `WorkspacePaths`,
   `SessionNaming`, `SessionModels`, `SessionLock`, `AtomicFile`,
   `SessionPermissions`, `ManagedSession` and `SessionManager` own the home layout,
@@ -181,9 +195,11 @@ description in sync; never expose a model-controlled bypass.
   enumeration/output and rejects traversal, absolute paths, terminal-control
   characters and symlink/reparse-point escapes (including a replaced root).
   `SessionArtifactTools` registers `list_session_artifacts`,
-  `read_session_artifact`, `write_session_artifact`, `delete_session_artifact`
-  (the write/delete tools are guarded by `--confirm-tools` and omitted in
-  `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`.
+  `read_session_artifact`, `write_session_artifact`, `edit_session_artifact`, `delete_session_artifact`
+  (the write/edit/delete tools are guarded by `--confirm-tools` and omitted in
+  `--read-only`) and `search_session_history` through `AgentOptions.CustomTools`;
+  `SessionArtifactRenderFacts` + `SessionArtifactFactsStream` keep their compact
+  rendering metrics CLI-only without modifying core `ToolCallFacts`.
   All returned content is labeled `UNTRUSTED DATA`; history search reads bounded
   checkpoint/event metadata and snapshot filenames only, never rehydrating full
   transcripts. Artifact writes use `AtomicFile`; deletion removes one regular
@@ -206,14 +222,75 @@ description in sync; never expose a model-controlled bypass.
   `/session prune`; prune uses a single-key `IAnsiConsoleInput` confirmation, never
   `AnsiConsole.Confirm`. The phase-2
   lifecycle commands (`--new [name]` / `--new=<name>`, `--open <name>`,
-  `/new [name]`, `/session open|rename|list|path`) are CLI-only: parsing and help
+  `/new [name]`, `/compact`, `/session open|rename|list|path`) are CLI-only: parsing and help
   live in `CliOptions`, REPL dispatch in `SessionCommandHandler`, and folder,
-  lock and registry transitions in `SessionManager`. A switch must finalize
+  lock and registry transitions in `SessionManager` (`/compact` delegates through
+  `AgentFactory.CompactAsync` -> `CodingAgent.CompactAsync` with
+  `CompactionCheckpointReason.Manual`, drives `ConsoleUi.RenderStandaloneCompactionAsync`,
+  and also works in `--no-session-history` mode). `/compact clear` is CLI-only and
+  **fail-closed**: `SessionManager.ClearContextAsync` writes the numbered
+  `context/NNNNNN-pre-clear.json` archive and the monotonic `NextCheckpoint` first and aborts
+  with the history untouched if either fails; only the `cleared` checkpoint row and
+  `context_cleared` event may merely warn. It preserves identity and cumulative counters,
+  resets `MessageHistory`, `LastKnownContextTokens` and `_lastRecordedMessageCount`, and
+  `pre-clear` snapshots are prunable once their latest row is `cleared`. With
+  `--no-session-history` it needs a single-key `IAnsiConsoleInput` confirmation. A switch must finalize
   `latest.json` before releasing the old `.lock` and acquiring the new one;
   `--no-session-history` disables all lifecycle commands (bare `/session`
   statistics still work in memory). `Program` must read
   `SessionManager.Active!.Session` for every turn so a REPL switch is not
   followed by a save of the old transcript.
+- **Runtime model commands are CLI-only:** `/model <name> [reasoning]`, `/reasoning <level>`
+  and `/context-window <tokens>` (`ModelCommandHandler`) mutate one process-wide
+  `RuntimeModelSettings` snapshot that the status bar, `/config` and `/session` read instead
+  of the immutable `CliOptions`. `/model` goes through `AgentFactory.SwitchModelAsync`, which
+  builds the new `IChatClient` first (provider prefix + credential validation), then rebuilds
+  `CodingAgent` over the same `AgentOptions` and disposes the previous client; the model name
+  is validated against the provider's list for Copilot and Ollama (see the model-list bullet
+  below) and accepted as given otherwise; `AgentFactory.IsSameModel` compares the
+  request with the active model by provider and model id, so an equivalent spelling is a
+  no-op that keeps the existing client. Once `SwitchModelAsync` returns the change is
+  committed: `ModelCommandHandler` applies the model and any reasoning level together and
+  records the `settings_changed` rows afterwards without honouring cancellation.
+  `ConfigManager` must distinguish "no live settings" from a live `null` reasoning level (an
+  explicit reset by `/reasoning default`). `Program` must read `factory.Agent`
+  before every turn, never cache a `CodingAgent` across the REPL. Settings are never written
+  to `config.yaml` automatically (`/config save` only), apply to every session switched to,
+  and with managed history add one bounded `settings_changed` row via
+  `SessionManager.RecordSettingsChangeAsync`. A session's `session.json` records the live
+  model only after it ran a turn (`SaveLatestAsync` with `recordLiveModel`) or a compaction,
+  never merely because the session was opened or resumed.
+- **Provider model lists are untrusted, read-only data:** `ChatClientFactory.ListModelsAsync`/
+  `GetModelAsync`/`CheckReasoning` (`ProviderModelCatalog`, `ProviderModelInfo`) fetch Copilot
+  `/models` and Ollama `/api/tags` + `/api/show` through their own `HttpClient` (no redirects,
+  10 s deadline, 2 MB cap, defensive parsing, control-character sanitizing, 10-minute cache keyed
+  by a hash of the credential, failures never cached). Never log or return the token. Copilot's
+  `supported_endpoints` decide `/responses` vs `/chat/completions` only when exactly one is
+  listed; otherwise `RequiresResponsesEndpoint` stays the fallback. A bare `/models` lists every
+  *configured* provider (`IsProviderConfigured`: token, key or explicit `OLLAMA_URL`; the active
+  one is always listed first), not just the active one. In the CLI, `/models`,
+  `/model` validation and the startup check share `ModelAvailability.Evaluate`
+  (`ModelListFormatter`); a failed or timed-out lookup only warns and continues, but a model the
+  list proves absent or non-chat is refused (`/model`) or exits 1 (startup). The startup check
+  (`AgentFactory.CheckStartupModelAsync`) runs *before* the container sandbox starts; the
+  sandbox still fails closed before the client is built and before any model turn. Test seams
+  default to `NullModelCatalog` so tests never touch the network. The `github` provider has no
+  list.
+- **The model picker is a chooser only:** a bare `/model` opens `ModelPicker` (pure state in
+  `ModelPickerModel`/`ReasoningStepModel`, pure lines in `ModelPickerView`) only when
+  `IModelPicker.CanOpen` (interactive ANSI terminal, not raw or redirected, at least 40×12) and a
+  switch delegate exists; every other case keeps the old text output. The picker returns a choice
+  and never switches models, writes sessions or touches settings: `ModelCommandHandler.RunPickerAsync`
+  applies it through `HandleModelAsync("<provider>/<id> [level]")`, so validation, notices and
+  `settings_changed` rows stay in one code path. Lists are fetched *before* the picker opens (key
+  reads block; Ctrl+C cancels the fetch). The picker paints one fixed-height region through
+  `ConsoleUi.BeginPickerRegion`/`RepaintPickerRegion`/`ClearPickerRegion` (the `TerminalStatusWriter`
+  cursor protocol under `_turnOutputGate`, never `DECSTBM`), erases it in a `finally` on every exit path,
+  and sets `Console.TreatControlCAsInput` only while it reads keys, restoring it in the same
+  `finally`. It must share the REPL's single `ConsoleReplKeySource` (it owns the pending-key queue).
+  Every line is clipped to the cell width and remote strings are sanitized, because lines are raw ANSI.
+  A provider whose list reports `ProviderModelInfo.Vendor` (Copilot) gets one vendor level in the tree
+  (sorted, models with none under `Other`); providers with no vendor data stay flat.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only
@@ -247,8 +324,41 @@ description in sync; never expose a model-controlled bypass.
   High-level `AnsiConsole.Ask`/`Confirm`/`Prompt` helpers are intentionally not
   used: they redraw prompts, reprompt on invalid answers, and cannot preserve
   piped stdin/EOF or the custom REPL input row. Single-key confirmations use
-  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; the REPL line reader stays
-  `Console.ReadLine`.
+  `IAnsiConsoleInput.ReadKey`/`ReadKeyAsync`; on eligible interactive ANSI
+  terminals the REPL uses `InteractiveReplReader` (`ReplInputBuffer`,
+  `ReplHistory`, `ConsoleReplKeySource`, `ExternalEditorLauncher`) for
+  bracketed/burst multiline paste collapsed into atomic
+  `[Pasted text #N +M lines]` pills, `Ctrl+E`/`/edit` external-editor
+  review-before-submit (`--editor`/YAML `editor` → `SHARPCODER_EDITOR` →
+  `VISUAL` → `EDITOR` → OS default), word navigation/deletion, multiline entry,
+  and session prompt history (always disabling `ESC[?2004l` bracketed paste on
+  exit/editor launch/`RestoreCursor`), while redirected, raw, non-interactive,
+  and plain terminals keep `Program.ReadReplLine(Console.In)` so piped
+  stdin/EOF is preserved while distinguishing Enter-terminated lines from
+  pending input flushed by Ctrl+D. The inline status bar is CLI-only:
+  `StatusBarSnapshot`, `StatusBarSnapshotCache`, and `InlineStatusBarFormatter`
+  own pure state/width formatting and dirty-tracked thread-safe baseline caching
+  (80 ms heartbeat repaints read the cached baseline plus
+  `LastKnownContextTokens` without enumerating `MessageHistory`, and disabled,
+  raw, or redirected runs skip history scans completely). `AgentFactory.ResolvedModel`
+  derives the active model from explicit `--model` or `IChatClient`'s
+  `ChatClientMetadata` without duplicating provider defaults. `ConsoleUi` paints
+  the idle row above the prompt (blanking it on Enter or empty-prompt EOF when
+  still in the viewport, while keeping pending-input Ctrl+D and abnormal exit
+  non-destructive) and supplies live activity (`idle`, `thinking`, `tool: …`,
+  `compacting`) through `TurnStatusIndicator` (replacing the separate
+  `⠋ thinking…` spinner with a solid 1-row `thinking` bar at 1 s cadence when
+  active, while preserving the 2 s delayed spinner when disabled), while
+  `Program` refreshes the cache only at dirty session-owning boundaries when
+  `ConsoleUi.IsStatusBarActive`.
+  Keep status-bar N-row transient regions synchronized under `_turnOutputGate`,
+  use padding-free ANSI erase on all ANSI consoles, fit every transient fallback
+  frame to the current cell width on each repaint, clear whenever row count or
+  bar state changes (even with the bar disabled) and before permanent
+  widgets/prompts, keep terminal cleanup resilient to heartbeat disposal faults,
+  and disable in raw/redirected/non-interactive/non-ANSI/no-color/narrow
+  terminals. Never use `DECSTBM` scroll regions or add status-bar hooks to the
+  core library.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.

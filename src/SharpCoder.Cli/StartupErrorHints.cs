@@ -13,6 +13,15 @@ internal static class StartupErrorHints
         if (string.IsNullOrEmpty(message))
             return null;
 
+        // A model the provider's fetched list does not offer (AgentFactory startup check). Matched first:
+        // the message can contain a server URL or a model id that other rules would misread.
+        if (message.StartsWith("model '", StringComparison.Ordinal) &&
+            (Contains(message, "is not available on") || Contains(message, "not a chat model")))
+        {
+            return "Check --model or the config file's model.name. After startup, /models lists what the provider offers; " +
+                   "for ollama-local, 'ollama list' shows the pulled models.";
+        }
+
         // More specific web-backend errors must win so a malformed URL is not mistaken for an
         // OLLAMA_API_KEY/OLLAMA_URL problem. Missing credentials name their exact variable below.
         if (Contains(message, "OLLAMA_WEB_URL"))
@@ -44,6 +53,23 @@ internal static class StartupErrorHints
 
         if (Contains(message, "WorkDirectory"))
             return "Check --workdir points to an existing directory.";
+
+        if (Contains(message, "no matching entries in passwd file") ||
+            Contains(message, "unable to find user") ||
+            Contains(message, "unable to find group"))
+        {
+            return "The devcontainer.json remoteUser/containerUser does not exist in the sandbox image; " +
+                "create it in the Dockerfile (USER) or remove the setting.";
+        }
+
+        if (Contains(message, "podman"))
+            return "Ensure Podman is installed and its machine/service is running (e.g. 'podman machine start'), or try --sandbox docker.";
+
+        if (Contains(message, "docker") || Contains(message, "container runtime"))
+            return "Ensure Docker (or Podman) is installed and running, or pass --sandbox off to run on the host.";
+
+        if (Contains(message, "devcontainer.json") || Contains(message, "--sandbox-image"))
+            return "Pass --sandbox-image <image>, configure 'sandbox-image' in config.yaml, or fix .devcontainer/devcontainer.json.";
 
         return null;
     }

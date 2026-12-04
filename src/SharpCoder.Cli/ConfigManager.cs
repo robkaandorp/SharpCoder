@@ -1,11 +1,12 @@
 using System.Globalization;
+using Microsoft.Extensions.AI;
 using Spectre.Console;
 
 namespace SharpCoder.Cli;
 
 /// <summary>
 /// Owns the REPL's view of effective CLI settings: loaded config values, explicit command-line
-/// overrides, defaults, and live <c>/markdown</c> / <c>/verbose</c> changes. It renders <c>/config</c>
+/// overrides, defaults, and live <c>/markdown</c> / <c>/verbose</c> / <c>/statusbar</c> changes. It renders <c>/config</c>
 /// and writes only non-default, non-secret values for <c>/config save</c>.
 /// </summary>
 internal sealed class ConfigManager
@@ -19,9 +20,15 @@ internal sealed class ConfigManager
     private readonly Func<string, bool> _confirmCreateFolder;
     private readonly Func<bool> _canPromptInteractively;
     private readonly Func<char?> _readCreateFolderKey;
+    private readonly RuntimeModelSettings? _settings;
     private string _activePath;
     private bool _configFileLoaded;
 
+    /// <param name="settings">
+    /// Live model settings changed by <c>/model</c>, <c>/reasoning</c> and
+    /// <c>/context-window</c>. When supplied, <c>/config</c> and <c>/config save</c> use its
+    /// values instead of the startup <see cref="CliOptions"/>; otherwise they are unchanged.
+    /// </param>
     public ConfigManager(
         CliOptions options,
         ConsoleUi ui,
@@ -30,10 +37,12 @@ internal sealed class ConfigManager
         Func<string?, string>? resolveSavePath = null,
         Func<string, bool>? confirmCreateFolder = null,
         Func<bool>? canPromptInteractively = null,
-        Func<char?>? readCreateFolderKey = null)
+        Func<char?>? readCreateFolderKey = null,
+        RuntimeModelSettings? settings = null)
     {
         _options = options;
         _ui = ui;
+        _settings = settings;
         _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
@@ -48,6 +57,29 @@ internal sealed class ConfigManager
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
     public void MarkLive(string key) => _liveKeys.Add(key);
 
+    /// <summary>Model name from the live settings when present, else from the startup options.</summary>
+    private string? LiveModelName => _settings is null ? _options.Model : _settings.Current.ConfiguredModel;
+
+    /// <summary>
+    /// Reasoning level from the live settings when present, else from the startup options. With live
+    /// settings a <see langword="null"/> level is an explicit reset to the provider default
+    /// (<c>/reasoning default</c>) and must not fall back to the startup value.
+    /// </summary>
+    private ReasoningEffort? LiveReasoning => _settings is null ? _options.ReasoningEffort : _settings.Current.Reasoning;
+
+    /// <summary>Context window to show: the startup value without live settings, else null while the default is in effect.</summary>
+    private int? DisplayContextTokens => _settings is null
+        ? _options.ContextTokens
+        : _settings.Current.ContextTokensIsDefault ? null : _settings.Current.MaxContextTokens;
+
+    /// <summary>
+    /// Uses the parsed option unless <c>/statusbar</c> changed the live UI setting. This keeps
+    /// recording hosts that never enable terminal styling from accidentally persisting a false.
+    /// </summary>
+    private bool EffectiveStatusBarEnabled => _liveKeys.Contains("status-bar")
+        ? _ui.StatusBarEnabled
+        : _options.ShowStatusBar;
+
     /// <summary>Renders the effective, non-secret configuration with source labels.</summary>
     public void Show()
     {
@@ -61,20 +93,35 @@ internal sealed class ConfigManager
         AddSetting(table, "env", _options.EnvFilePath is { } env
             ? Markup.Escape(env)
             : "[dim]none[/]", "env");
-        AddSetting(table, "model.name", _options.Model is { } model
+        AddSetting(table, "model.name", LiveModelName is { } model
             ? Markup.Escape(model)
             : $"[dim]default ($LLM_PROVIDER → {Markup.Escape(Environment.GetEnvironmentVariable("LLM_PROVIDER") ?? "copilot")})[/]", "model.name");
-        AddSetting(table, "model.reasoning", _options.ReasoningEffort?.ToString() ?? "[dim]provider default[/]", "model.reasoning");
+        AddSetting(table, "model.reasoning", LiveReasoning is { } liveReasoning
+            ? Markup.Escape(RuntimeModelSettings.FormatReasoning(liveReasoning))
+            : "[dim]provider default[/]", "model.reasoning");
         AddSetting(table, "model.max-steps", _options.MaxSteps.ToString(), "model.max-steps");
-        AddSetting(table, "model.context-tokens", _options.ContextTokens is { } context
-            ? context.ToString("n0")
-            : $"[dim]{CliOptions.DefaultContextTokens:n0} (default)[/]", "model.context-tokens");
+        var liveContext = DisplayContextTokens;
+        AddSetting(table, "model.context-tokens", liveContext is null
+            ? $"[dim]{CliOptions.DefaultContextTokens:n0} (default)[/]"
+            : liveContext.Value.ToString("n0"), "model.context-tokens");
         AddSetting(table, "model.retain-tokens", _options.RetainTokens is { } retain
             ? retain.ToString("n0")
             : "[dim]library default[/]", "model.retain-tokens");
         AddSetting(table, "markdown", _ui.MarkdownMode.ToString().ToLowerInvariant(), "markdown");
         AddSetting(table, "verbose", _ui.VerboseToolResults ? "on" : "[dim]off[/]", "verbose");
         AddSetting(table, "bash", _options.EnableBash ? "on" : "[dim]off[/]", "bash");
+        AddSetting(table, "sandbox", _options.Sandbox == SandboxMode.Off
+            ? "[dim]off[/]"
+            : _options.Sandbox.ToString().ToLowerInvariant(), "sandbox");
+        AddSetting(table, "sandbox-image", _options.SandboxImage is { } sandboxImg
+            ? Markup.Escape(sandboxImg)
+            : "[dim]none (uses devcontainer.json when present)[/]", "sandbox-image");
+        AddSetting(table, "sandbox-memory", _options.SandboxMemory is { } sandboxMem
+            ? Markup.Escape(sandboxMem)
+            : $"[dim]{ContainerSandbox.DefaultMemoryLimit} (default)[/]", "sandbox-memory");
+        AddSetting(table, "no-devcontainer", _options.NoDevContainer ? "on" : "[dim]off[/]", "no-devcontainer");
+        AddSetting(table, "sandbox-nuget-auth", _options.SandboxNuGetAuth ? "on" : "[dim]off[/]", "sandbox-nuget-auth");
+        AddSetting(table, "sandbox-nuget-cache", _options.SandboxNuGetCache ? "on" : "[dim]off[/]", "sandbox-nuget-cache");
         AddSetting(table, "read-only", _options.ReadOnly ? "on" : "[dim]off[/]", "read-only");
         AddSetting(table, "shell", _options.Shell.ToString().ToLowerInvariant(), "shell");
         AddSetting(table, "bash-timeout", _options.BashTimeoutMs is { } timeout
@@ -84,6 +131,10 @@ internal sealed class ConfigManager
         AddSetting(table, "no-web-tools", _options.NoWebTools ? "on" : "[dim]off[/]", "no-web-tools");
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
+        AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
+        AddSetting(table, "editor", _options.Editor is { } editorCmd
+            ? Markup.Escape(editorCmd)
+            : $"[dim]{Markup.Escape(ExternalEditorLauncher.ResolveEditorCommand(null))} (auto)[/]", "editor");
         AddRetentionSetting(table, "session-retention-days", _options.SessionRetentionDays,
             SharpCoderHome.SessionRetentionDaysVariable);
         AddRetentionSetting(table, "session-max-checkpoints", _options.SessionMaxCheckpoints,
@@ -138,13 +189,14 @@ internal sealed class ConfigManager
         var file = new ConfigFile();
         var model = new ModelConfig();
 
-        if (!string.IsNullOrWhiteSpace(_options.Model))
-            model.Name = _options.Model;
-        if (_options.ReasoningEffort is { } reasoning)
-            model.Reasoning = reasoning.ToString().ToLowerInvariant();
+        if (LiveModelName is { } modelName)
+            model.Name = modelName;
+        if (LiveReasoning is { } reasoning)
+            model.Reasoning = RuntimeModelSettings.FormatReasoning(reasoning);
         if (_options.MaxSteps != 25)
             model.MaxSteps = _options.MaxSteps;
-        if (_options.ContextTokens is { } context && context != CliOptions.DefaultContextTokens)
+        var contextTokens = _settings?.Current.MaxContextTokens ?? _options.ContextTokens;
+        if (contextTokens is { } context && context != CliOptions.DefaultContextTokens)
             model.ContextTokens = context.ToString(CultureInfo.InvariantCulture);
         if (_options.RetainTokens is { } retain && retain != defaults.CompactionRetainTokens)
             model.RetainTokens = retain.ToString(CultureInfo.InvariantCulture);
@@ -161,6 +213,19 @@ internal sealed class ConfigManager
             file.Verbose = true;
         if (_options.EnableBash)
             file.Bash = true;
+        if (_options.Sandbox != SandboxMode.Off)
+            file.Sandbox = _options.Sandbox.ToString().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(_options.SandboxImage))
+            file.SandboxImage = _options.SandboxImage;
+        if (!string.IsNullOrWhiteSpace(_options.SandboxMemory) &&
+            !string.Equals(_options.SandboxMemory, ContainerSandbox.DefaultMemoryLimit, StringComparison.OrdinalIgnoreCase))
+            file.SandboxMemory = _options.SandboxMemory;
+        if (_options.NoDevContainer)
+            file.NoDevContainer = true;
+        if (_options.SandboxNuGetAuth)
+            file.SandboxNuGetAuth = true;
+        if (_options.SandboxNuGetCache)
+            file.SandboxNuGetCache = true;
         if (_options.ReadOnly)
             file.ReadOnly = true;
         if (_options.Shell != SharpCoder.ShellPreference.Auto)
@@ -175,6 +240,16 @@ internal sealed class ConfigManager
             file.ConfirmTools = _options.ConfirmTools.ToString().ToLowerInvariant();
         if (!_options.HideCursor)
             file.ShowCursor = true;
+        var effectiveStatusBar = EffectiveStatusBarEnabled;
+        if (effectiveStatusBar != true ||
+            _liveKeys.Contains("status-bar") ||
+            _cliKeys.Contains("status-bar") ||
+            _configKeys.Contains("status-bar"))
+        {
+            file.StatusBar = effectiveStatusBar;
+        }
+        if (!string.IsNullOrWhiteSpace(_options.Editor))
+            file.Editor = _options.Editor;
         if (_options.EnvFilePath is { } envPath)
         {
             var relative = Path.GetRelativePath(targetDirectory, envPath);
@@ -325,6 +400,21 @@ internal sealed class ConfigManager
             }
             if (ConfigFile.TryGetAssignedPath(arg, out _))
                 continue;
+            if (arg.StartsWith("--sandbox=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox");
+                continue;
+            }
+            if (arg.StartsWith("--sandbox-image=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox-image");
+                continue;
+            }
+            if (arg.StartsWith("--sandbox-memory=", StringComparison.Ordinal))
+            {
+                keys.Add("sandbox-memory");
+                continue;
+            }
             if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
             {
                 keys.Add("session-retention-days");
@@ -369,8 +459,20 @@ internal sealed class ConfigManager
             case "--bash-timeout":
                 key = "bash-timeout";
                 return true;
+            case "--sandbox":
+                key = "sandbox";
+                return true;
+            case "--sandbox-image":
+                key = "sandbox-image";
+                return true;
+            case "--sandbox-memory":
+                key = "sandbox-memory";
+                return true;
             case "--confirm-tools":
                 key = "confirm-tools";
+                return true;
+            case "--editor":
+                key = "editor";
                 return true;
             case "--session-retention":
                 key = "session-retention-days";
@@ -400,11 +502,15 @@ internal sealed class ConfigManager
         {
             "--verbose" or "--no-verbose" or "--compact" => "verbose",
             "--bash" or "--no-bash" => "bash",
+            "--no-devcontainer" or "--devcontainer" => "no-devcontainer",
+            "--sandbox-nuget-auth" or "--no-sandbox-nuget-auth" => "sandbox-nuget-auth",
+            "--sandbox-nuget-cache" or "--no-sandbox-nuget-cache" => "sandbox-nuget-cache",
             "--read-only" or "--no-writes" or "--writes" => "read-only",
             "--no-env-context" or "--env-context" => "no-env-context",
             "--no-web-tools" or "--web-tools" => "no-web-tools",
             "-y" or "--yes" => "confirm-tools",
             "--show-cursor" or "--hide-cursor" => "show-cursor",
+            "--status-bar" or "--no-status-bar" => "status-bar",
             "--no-session-history" or "--session-history" => "no-session-history",
             _ => string.Empty,
         };

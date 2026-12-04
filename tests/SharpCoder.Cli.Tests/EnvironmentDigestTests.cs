@@ -177,14 +177,24 @@ public class EnvironmentDigestTests
         Assert.Contains("README.md", output);
     }
 
-    private static string FindRepoRoot()
+    private static string FindRepoRoot([System.Runtime.CompilerServices.CallerFilePath] string sourceFile = "")
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null)
+        foreach (var start in new[]
+                 {
+                     AppContext.BaseDirectory,
+                     Directory.GetCurrentDirectory(),
+                     Path.GetDirectoryName(sourceFile) ?? string.Empty,
+                 })
         {
-            if (File.Exists(System.IO.Path.Combine(dir.FullName, "SharpCoder.slnx")))
-                return dir.FullName;
-            dir = dir.Parent;
+            if (string.IsNullOrEmpty(start))
+                continue;
+            var dir = new DirectoryInfo(start);
+            while (dir is not null)
+            {
+                if (File.Exists(System.IO.Path.Combine(dir.FullName, "SharpCoder.slnx")))
+                    return dir.FullName;
+                dir = dir.Parent;
+            }
         }
         return Directory.GetCurrentDirectory();
     }

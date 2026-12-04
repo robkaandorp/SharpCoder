@@ -16,6 +16,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private readonly ConsoleUi _ui;
     private readonly EnvironmentDigest _environmentDigest;
     private readonly Func<string?, IChatClient> _clientFactory;
+    private readonly IModelCatalog _catalog;
     private readonly IToolConfirmationPrompter _confirmationPrompter;
     private readonly Func<string?> _webCredentialAccessor;
     private readonly HttpMessageHandler? _webHandler;
@@ -28,6 +29,127 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _webBackend;
     private string? _baseCustomInstructions;
     private string? _resolvedShell;
+    private string? _resolvedModel;
+    private CopilotEndpointKind? _activeEndpointKind;
+    private ContainerSandbox? _sandbox;
+    private HostGitTools? _hostGitTools;
+    private readonly IContainerProcessRunner? _containerProcessRunner;
+    private readonly IHostGitRunner? _hostGitRunner;
+
+    /// <summary>
+    /// Active model identity resolved from explicit CLI configuration or the constructed
+    /// <see cref="IChatClient"/>'s <see cref="ChatClientMetadata"/>, without duplicating provider
+    /// defaults in the CLI.
+    /// </summary>
+    internal string? ResolvedModel => _resolvedModel;
+
+    /// <summary>Overall deadline of the startup model-list fetch (D11); tests shorten it.</summary>
+    internal static TimeSpan StartupFetchTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>The model-list source shared with the REPL commands, so both use one cache.</summary>
+    internal IModelCatalog Catalog => _catalog;
+
+    /// <summary>
+    /// Live model settings shared with the REPL commands, <c>/config</c> and the status
+    /// bar. Program sets this before <see cref="CreateAsync(AgentSession?)"/>; the factory
+    /// publishes the resolved model and every later <c>/model</c> switch into it.
+    /// </summary>
+    internal RuntimeModelSettings? ModelSettings { get; set; }
+
+    /// <summary>
+    /// The current agent. Reads it before every turn so a <c>/model</c> switch (which
+    /// rebuilds the agent) is never followed by a turn on a disposed instance.
+    /// </summary>
+    internal CodingAgent Agent => _agent ?? throw new InvalidOperationException("Agent has not been created yet.");
+
+    /// <summary>Verbatim-tail token budget of the active agent options (0 before creation).</summary>
+    internal int CompactionRetainTokens => _agentOptions?.CompactionRetainTokens ?? 0;
+
+    /// <summary>Compaction threshold fraction of the active agent options.</summary>
+    internal double CompactionThreshold => _agentOptions?.CompactionThreshold ?? ConsoleUi.DefaultCompactionThreshold;
+
+    /// <summary>
+    /// Switches the model for the rest of the process. The new client is built first so an
+    /// unknown provider or missing credentials fail before anything changes; the agent is
+    /// then rebuilt over the same <see cref="AgentOptions"/>, so tools, sandbox, custom
+    /// instructions and callbacks are preserved. The model name itself is accepted as given:
+    /// a model id the provider rejects surfaces as a provider error on the next turn.
+    /// Returns <see langword="false"/> when the request names the model that is already
+    /// active (compared by provider and model id, so an equivalent spelling such as a bare
+    /// name under the current <c>LLM_PROVIDER</c> is a no-op) and nothing was rebuilt.
+    /// </summary>
+    internal async Task<bool> SwitchModelAsync(string? model, CancellationToken ct = default)
+    {
+        if (_agent is null || _agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+
+        var requested = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        var newClient = _clientFactory(requested);
+        var newEndpointKind = EndpointKindFor(requested);
+        string? resolved;
+        try
+        {
+            // Cancellation is honoured only up to here: nothing has been replaced yet, so the
+            // caller still holds a usable agent and the spare client is released.
+            ct.ThrowIfCancellationRequested();
+            resolved = ResolveClientModel(newClient, requested);
+        }
+        catch
+        {
+            (newClient as IDisposable)?.Dispose();
+            throw;
+        }
+
+        // The same model is a no-op, unless the Copilot catalog has since changed which endpoint it
+        // is sent to (a startup fetch that failed, then a /models that succeeded): the active client
+        // would otherwise stay on the wrong endpoint while the command reports "unchanged".
+        if (IsSameModel(_resolvedModel, requested) && newEndpointKind == _activeEndpointKind)
+        {
+            (newClient as IDisposable)?.Dispose();
+            return false;
+        }
+
+        // Commit point: from here the new model is live and the cancellation token is ignored,
+        // so Ctrl+C cannot leave the process between two models.
+        // Build the replacement before disposing the current pair: nothing after this line
+        // can fail, so the REPL is never left without a usable agent.
+        var newAgent = new CodingAgent(newClient, _agentOptions);
+        var previousAgent = _agent;
+        var previousClient = _client;
+
+        _client = newClient;
+        _agent = newAgent;
+        _resolvedModel = resolved;
+        _activeEndpointKind = newEndpointKind;
+        _resolvedShell = newAgent.ResolvedBashShell ?? _options.Shell.ToString();
+        RefreshCustomInstructions();
+        ModelSettings?.SetModel(requested, resolved);
+
+        await previousAgent.DisposeAsync().ConfigureAwait(false);
+        if (previousClient is IDisposable disposable && !ReferenceEquals(disposable, newClient))
+            disposable.Dispose();
+        return true;
+    }
+
+    /// <summary>Sets the reasoning effort for the next turn; <see langword="null"/> is the provider default.</summary>
+    internal void SetReasoning(ReasoningEffort? level)
+    {
+        if (_agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        _agentOptions.ReasoningEffort = level;
+        ModelSettings?.SetReasoning(level);
+    }
+
+    /// <summary>Sets the context window used by the next compaction check.</summary>
+    internal void SetContextWindow(int tokens)
+    {
+        if (tokens <= 0)
+            throw new ArgumentOutOfRangeException(nameof(tokens));
+        if (_agentOptions is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        _agentOptions.MaxContextTokens = tokens;
+        ModelSettings?.SetContextWindow(tokens);
+    }
 
     /// <summary>
     /// Optional host hook wired to <see cref="AgentOptions.OnCompactionCheckpointAsync"/>. The CLI
@@ -55,10 +177,27 @@ public sealed class AgentFactory : IAsyncDisposable
             ComposeCustomInstructions(_baseCustomInstructions));
     }
 
+    /// <summary>
+    /// Manually compacts <paramref name="session"/> through the active agent after refreshing
+    /// custom instructions so any REPL session switch is reflected in the replayed system prompt.
+    /// </summary>
+    internal Task<bool> CompactAsync(AgentSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (_agent is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+        RefreshCustomInstructions();
+        return _agent.CompactAsync(session, ct);
+    }
+
     public AgentFactory(CliOptions options, ConsoleUi ui)
-        : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create)
+        : this(options, ui, EnvironmentDigest.CreateDefault(), ChatClientFactory.Create,
+            modelCatalog: ProviderModelCatalogClient.Instance)
     {
     }
+
+    /// <summary>Best-effort synchronous cleanup hook for <c>AppDomain.ProcessExit</c>.</summary>
+    internal void DisposeSandboxSyncBestEffort() => _sandbox?.DisposeSyncBestEffort();
 
     /// <summary>Test seam: allows injecting a deterministic digest builder and chat client factory.</summary>
     internal AgentFactory(
@@ -69,9 +208,14 @@ public sealed class AgentFactory : IAsyncDisposable
         IToolConfirmationPrompter? confirmationPrompter = null,
         Func<string?>? webCredentialAccessor = null,
         HttpMessageHandler? webHandler = null,
-        string? webBaseUrl = null)
+        string? webBaseUrl = null,
+        IContainerProcessRunner? containerProcessRunner = null,
+        IHostGitRunner? hostGitRunner = null,
+        IModelCatalog? modelCatalog = null)
     {
         _options = options;
+        // Test seams default to "no model lists" so the existing factory tests never reach the network.
+        _catalog = modelCatalog ?? NullModelCatalog.Instance;
         _ui = ui;
         _environmentDigest = environmentDigest;
         _clientFactory = clientFactory ?? ChatClientFactory.Create;
@@ -79,11 +223,14 @@ public sealed class AgentFactory : IAsyncDisposable
             ?? new SpectreToolConfirmationPrompter(
                 ui.RenderConsole,
                 ui.BeginInteractivePromptAction,
-                ui.EndInteractivePromptAction);
+                ui.EndInteractivePromptAction,
+                BuildToolAuthorizationPreviewAsync);
         _webCredentialAccessor = webCredentialAccessor
             ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
         _webHandler = webHandler;
         _webBaseUrl = webBaseUrl;
+        _containerProcessRunner = containerProcessRunner;
+        _hostGitRunner = hostGitRunner;
     }
 
     /// <summary>Creates the chat client and agent with a fresh, in-memory session.</summary>
@@ -97,7 +244,43 @@ public sealed class AgentFactory : IAsyncDisposable
     {
         session ??= AgentSession.Create();
 
+        // First step (Q21c): learn what the provider offers and reject a configured model it does not
+        // know, before a container is started for a configuration that cannot work. This is a
+        // read-only provider call from this process, like the chat calls. It does not weaken the
+        // sandbox rule: an explicit --sandbox is still started, and still fatal on failure, before the
+        // client is built and before any model call.
+        await CheckStartupModelAsync().ConfigureAwait(false);
+
+        // Start the container sandbox before the provider client is constructed so a
+        // missing/unhealthy Docker/Podman fails before any model call is attempted.
+        if (_options.Sandbox != SandboxMode.Off)
+        {
+            if (!_options.EnableBash)
+            {
+                _ui.Warning($"--sandbox {_options.Sandbox.ToString().ToLowerInvariant()} was specified, but --bash is disabled; no container was started.");
+            }
+            else
+            {
+                _sandbox = await ContainerSandbox.StartAsync(
+                    _options,
+                    onStatus: _ui.Info,
+                    onWarning: _ui.Warning,
+                    runner: _containerProcessRunner).ConfigureAwait(false);
+            }
+        }
+
         _client = _clientFactory(_options.Model);
+        _activeEndpointKind = EndpointKindFor(_options.Model);
+        _resolvedModel = ResolveClientModel(_client, _options.Model);
+        ModelSettings?.SetModel(_options.Model, _resolvedModel);
+
+        // Host-side guarded Git tools are enabled only when a container sandbox is active on a
+        // writable Git workspace. Inside the sandbox the container has no host credentials or PGP
+        // keys; these tools run git on the host using ~/.gitconfig while always requiring one-time
+        // interactive consent and disabling repo-local hooks.
+        var enableHostGitTools = _sandbox is not null
+            && !_options.ReadOnly
+            && HostGitTools.IsGitWorkspace(_options.WorkDirectory);
 
         // The digest is appended under CodingAgent's "Custom Instructions" heading. It is built
         // before construction, with a placeholder token for the shell; the token is substituted
@@ -105,7 +288,12 @@ public sealed class AgentFactory : IAsyncDisposable
         // on every turn, so the enriched value is what the model sees.
         _baseCustomInstructions = _options.NoEnvContext
             ? null
-            : _environmentDigest.Build(_options, EnvironmentDigest.ShellPlaceholder);
+            : _environmentDigest.Build(
+                _options,
+                EnvironmentDigest.ShellPlaceholder,
+                _sandbox?.Info,
+                containerProbe: _sandbox is null ? null : (cmd, ct) => _sandbox.RunProbeSync(cmd, 5_000, ct),
+                hostGitToolsEnabled: enableHostGitTools);
         var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
@@ -119,10 +307,12 @@ public sealed class AgentFactory : IAsyncDisposable
         var agentOptions = new AgentOptions
         {
             WorkDirectory = _options.WorkDirectory,
+            VirtualWorkDirectory = _sandbox?.WorkspaceFolder,
             MaxSteps = _options.MaxSteps,
             EnableBash = _options.EnableBash,
             EnableFileWrites = !_options.ReadOnly,
             BashShell = _options.Shell,
+            BashCommandExecutor = _sandbox,
             // The CLI has no opt-out flag: $HOME assignment and destructive home paths are always
             // refused, even with --confirm-tools never / -y or an "always" confirmation answer.
             BashHomeGuard = true,
@@ -162,6 +352,19 @@ public sealed class AgentFactory : IAsyncDisposable
                 agentOptions.CustomTools.Add(tool);
         }
 
+        // Guarded host-side Git tools (commit/push/fetch/pull) for sandboxed Git workspaces.
+        if (enableHostGitTools)
+        {
+            _hostGitTools = new HostGitTools(
+                _options.WorkDirectory,
+                _sandbox?.WorkspaceFolder,
+                _hostGitRunner,
+                _ui.BeginInteractivePromptAction,
+                _ui.EndInteractivePromptAction);
+            foreach (var tool in _hostGitTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
 
@@ -173,6 +376,13 @@ public sealed class AgentFactory : IAsyncDisposable
 
         return (_agent, session);
     }
+
+    private Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildToolAuthorizationPreviewAsync(
+        ToolAuthorizationContext context,
+        CancellationToken ct) =>
+        _hostGitTools is null
+            ? Task.FromResult<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>([])
+            : _hostGitTools.BuildAuthorizationPreviewAsync(context, ct);
 
     private string? ComposeCustomInstructions(string? baseInstructions)
     {
@@ -233,6 +443,145 @@ public sealed class AgentFactory : IAsyncDisposable
         return "https://" + host + port;
     }
 
+    /// <summary>
+    /// The Copilot endpoint a client for <paramref name="requested"/> is built with right now, or
+    /// <see langword="null"/> for any other provider.
+    /// </summary>
+    private CopilotEndpointKind? EndpointKindFor(string? requested)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        var effective = parsed ?? _catalog.GetDefaultModel(provider);
+        return string.IsNullOrWhiteSpace(effective) ? null : _catalog.GetCopilotEndpointKind(provider, effective);
+    }
+
+    /// <summary>
+    /// Startup catalog fetch and model check (D11). Fetches the selected provider's model list with one
+    /// overall deadline, warns and continues when it cannot be fetched, and throws when a fetched list
+    /// proves the configured model unusable (the CLI turns that into an error, a hint and exit code 1).
+    /// </summary>
+    private async Task CheckStartupModelAsync()
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(_options.Model);
+        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+            return;
+
+        // No model configured: the one the provider would use is checked the same way (Q21b).
+        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var label = provider == "copilot" ? "Copilot model catalog" : $"{provider} model list";
+        var endpoint = provider == "ollama-local" ? _catalog.DescribeEndpoint(provider) : null;
+        var seconds = StartupFetchTimeout.TotalSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        _ui.Info($"fetching {label}{(endpoint is null ? string.Empty : " from " + endpoint)} ({seconds} s timeout)…");
+
+        IReadOnlyList<ProviderModelInfo> list;
+        using (var deadline = new CancellationTokenSource(StartupFetchTimeout))
+        {
+            try
+            {
+                // WaitAsync as well as the token: a catalog that ignores cancellation still ends at the deadline.
+                list = await _catalog.ListAsync(provider, false, deadline.Token)
+                    .WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                var reason = deadline.IsCancellationRequested || ex is OperationCanceledException
+                    ? $"timed out after {seconds} s"
+                    : DescribeFetchFailure(ex);
+                WarnUnchecked(provider, label, model, reason);
+                return;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(model))
+            return;
+
+        var verdict = ModelAvailability.Evaluate(provider, model, list);
+        switch (verdict.Kind)
+        {
+            case ModelAvailabilityKind.Available:
+                return;
+
+            case ModelAvailabilityKind.Unverifiable:
+                WarnUnchecked(provider, label, model, "no chat models were listed");
+                return;
+
+            case ModelAvailabilityKind.NotChat:
+                throw new InvalidOperationException("model " + ModelAvailability.NotChatMessage(verdict.Model!));
+
+            default:
+                var where = provider == "copilot"
+                    ? "copilot"
+                    : _catalog.DescribeEndpoint(provider) is { } url ? $"{provider} ({url})" : provider;
+                var closest = verdict.Closest.Count == 0 ? string.Empty : " Closest: " + string.Join(", ", verdict.Closest) + ".";
+                throw new InvalidOperationException(
+                    $"model '{ModelListFormatter.Clean(model)}' is not available on {where}.{closest}");
+        }
+    }
+
+    private void WarnUnchecked(string provider, string label, string? model, string reason)
+    {
+        var tail = provider == "copilot" ? "; using name-based endpoint selection" : string.Empty;
+        var check = string.IsNullOrWhiteSpace(model)
+            ? string.Empty
+            : $"; could not check that '{ModelListFormatter.Clean(model)}' is available";
+        _ui.Warning($"could not fetch the {label} ({reason}){tail}{check}.");
+    }
+
+    /// <summary>A short, credential-free reason for a failed fetch; never a response body.</summary>
+    private static string DescribeFetchFailure(Exception ex)
+    {
+        var text = ModelListFormatter.Clean(ex.Message).Trim();
+        if (text.Length == 0)
+            return "request failed";
+        return text.Length > 100 ? text[..100] + "…" : text;
+    }
+
+    /// <summary>
+    /// Derives the active model display label from an explicit <paramref name="configuredModel"/>
+    /// or the constructed client's <see cref="ChatClientMetadata.DefaultModelId"/> combined with
+    /// the provider parsed by <see cref="ChatClientFactory.ParseProviderAndModel"/>.
+    /// </summary>
+    internal static string? ResolveClientModel(IChatClient? client, string? configuredModel)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredModel))
+            return configuredModel.Trim();
+
+        string? clientModel = null;
+        try
+        {
+            clientModel = (client?.GetService(typeof(ChatClientMetadata)) as ChatClientMetadata)?.DefaultModelId;
+        }
+        catch
+        {
+            // Best-effort metadata lookup only; fall back cleanly if a custom client faults.
+        }
+
+        if (string.IsNullOrWhiteSpace(clientModel))
+            return null;
+
+        var (provider, _) = ChatClientFactory.ParseProviderAndModel(configuredModel);
+        var trimmedModel = clientModel.Trim();
+        return trimmedModel.StartsWith(provider + "/", StringComparison.OrdinalIgnoreCase)
+            ? trimmedModel
+            : $"{provider}/{trimmedModel}";
+    }
+
+    /// <summary>
+    /// Whether a <c>/model</c> request names the model that is already active. Both sides are
+    /// resolved to a provider and a model id exactly as <see cref="ChatClientFactory.Create"/>
+    /// would: a recognized prefix wins, otherwise <c>LLM_PROVIDER</c> applies. The provider is
+    /// compared case-insensitively (the factory lowercases it); the model id is kept as given,
+    /// including any further slashes, because providers may treat ids as case-sensitive.
+    /// </summary>
+    internal static bool IsSameModel(string? active, string? requested)
+    {
+        if (string.IsNullOrWhiteSpace(requested))
+            return active is null;
+        var (activeProvider, activeModel) = ChatClientFactory.ParseProviderAndModel(active);
+        var (requestedProvider, requestedModel) = ChatClientFactory.ParseProviderAndModel(requested);
+        return string.Equals(activeProvider, requestedProvider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(activeModel, requestedModel, StringComparison.Ordinal);
+    }
+
     /// <summary>Prints the resolved configuration table, including managed-session details.</summary>
     public void ShowConfiguration(ManagedSessionInfo? managedSession = null) =>
         _ui.Configuration(
@@ -257,14 +606,19 @@ public sealed class AgentFactory : IAsyncDisposable
             envFileAppliedVariables: _options.EnvFileAppliedVariables,
             envFileSkippedVariables: _options.EnvFileSkippedVariables,
             configPath: _options.ConfigPath,
-            configFileLoaded: _options.ConfigFileLoaded);
+            configFileLoaded: _options.ConfigFileLoaded,
+            sandbox: _sandbox?.Info,
+            statusBar: _options.ShowStatusBar);
 
     public async ValueTask DisposeAsync()
     {
         if (_agent is not null)
             await _agent.DisposeAsync().ConfigureAwait(false);
+        if (_sandbox is not null)
+            await _sandbox.DisposeAsync().ConfigureAwait(false);
         if (_client is IDisposable disposable)
             disposable.Dispose();
+        _hostGitTools?.Dispose();
         _webTools?.Dispose();
     }
 }

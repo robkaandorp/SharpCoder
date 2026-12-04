@@ -269,7 +269,11 @@ public class TurnStatusIndicatorTests
         var frames = console.Output.Split('\r', StringSplitOptions.RemoveEmptyEntries);
         Assert.NotEmpty(frames);
         Assert.All(frames.Where(f => f.Contains("execute_bash_command", StringComparison.Ordinal)),
-            frame => Assert.True(frame.Length < console.Profile.Width));
+            frame =>
+            {
+                var visible = System.Text.RegularExpressions.Regex.Replace(frame, "\x1b\\[[0-9;]*[A-Za-z]", string.Empty);
+                Assert.True(ToolDisplayFormatters.CellWidth(visible) < console.Profile.Width);
+            });
         Assert.DoesNotContain('\n', console.Output);
     }
 
@@ -296,7 +300,7 @@ public class TurnStatusIndicatorTests
         // Spectre's IAnsiConsole.Write(string) adds a newline to every frame. Raw status frames
         // repaint and clear with carriage returns only; the following normal output owns the LF.
         Assert.DoesNotContain('\n', output);
-        Assert.Contains("… generating 100 chars · 0s", output);
+        Assert.Contains("… generating 100 chars · 0ms", output);
         Assert.Contains("… generating 200 chars · 1s", output);
         Assert.Contains("… generating 200 chars · 2s", output);
     }
@@ -333,11 +337,24 @@ public class TurnStatusIndicatorTests
         status.EndCompaction();
 
         var output = console.Output;
-        // Raw status frames use literal carriage returns, including when clearing the line.
+        // Raw status frames use literal carriage returns and padding-free ANSI erase on ANSI consoles.
         Assert.DoesNotContain('\n', output);
-        Assert.Contains("↻ compacting context… 0s", output);
+        Assert.Contains("↻ compacting context… 0ms", output);
         Assert.Contains("↻ compacting context… 2s", output);
-        Assert.Contains(new string(' ', 24), output);
+        Assert.Contains("\x1b[0m\x1b[2K", output);
+
+        // Non-ANSI consoles still fall back to clamped space overwriting.
+        var plainConsole = TestConsoleFactory.Create();
+        plainConsole.Profile.Capabilities.Interactive = true;
+        plainConsole.Profile.Capabilities.Ansi = false;
+        var plainStatus = new TurnStatusIndicator(plainConsole, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+        };
+        plainStatus.BeginCompaction();
+        plainStatus.EndCompaction();
+        Assert.DoesNotContain('\n', plainConsole.Output);
+        Assert.Contains(new string(' ', 24), plainConsole.Output);
     }
 
     [Fact]
@@ -357,10 +374,49 @@ public class TurnStatusIndicatorTests
         clock.Now += TimeSpan.FromSeconds(1);
         status.NoteText(600);
 
-        Assert.Contains("… generating 600 chars · 0s", console.Output);
+        Assert.Contains("… generating 600 chars · 0ms", console.Output);
         Assert.Contains("… generating 1,200 chars · 1s", console.Output);
         Assert.Contains("… generating 1,800 chars · 1s", console.Output);
         Assert.Contains("… generating 2,400 chars · 2s", console.Output);
+    }
+
+    [Fact]
+    public void GenericToolCompactionAndGeneration_UseCompactElapsedForSubSecondAndMultiMinute()
+    {
+        var console = TestConsoleFactory.Create(width: 100);
+        console.Profile.Capabilities.Interactive = true;
+        var clock = new FakeClock();
+        var status = new TurnStatusIndicator(console, () => clock.Now, TimeSpan.FromSeconds(1))
+        {
+            InteractiveOverride = true,
+            EnableGenerationStatus = true,
+        };
+
+        // Generic one-line tool spinner (no BashToolStart/CompactToolStart preview)
+        clock.Now += TimeSpan.FromMilliseconds(820);
+        status.BeginToolCall("custom_tool: arg");
+        clock.Now += TimeSpan.FromMilliseconds(820);
+        status.Tick();
+        clock.Now += TimeSpan.FromSeconds(124) - TimeSpan.FromMilliseconds(820);
+        status.Tick();
+        status.EndToolCall();
+
+        // Compaction
+        status.BeginCompaction();
+        clock.Now += TimeSpan.FromSeconds(124);
+        status.Tick();
+        status.EndCompaction();
+
+        // Generation
+        status.NoteText(10);
+        clock.Now += TimeSpan.FromSeconds(124);
+        status.Tick();
+        status.Clear();
+
+        var output = console.Output;
+        Assert.Contains("820ms", output, StringComparison.Ordinal);
+        Assert.Contains("2m4s", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("124s", output, StringComparison.Ordinal);
     }
 
     [Fact]

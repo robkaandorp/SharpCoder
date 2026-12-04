@@ -1,0 +1,606 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Spectre.Console;
+
+namespace SharpCoder.Cli;
+
+/// <summary>Result returned by <see cref="InteractiveReplReader.ReadAsync"/>.</summary>
+internal readonly record struct ReplReadResult(
+    string? Line,
+    string? DisplayText,
+    bool EndedWithNewline,
+    int RenderedRows);
+
+/// <summary>
+/// Interactive REPL prompt reader supporting bracketed and burst multiline paste (collapsed into
+/// compact placeholders), <c>Ctrl+E</c> external editor round-trips with review-before-submit,
+/// word navigation/deletion (<c>Ctrl+Left/Right</c>, <c>Ctrl+Backspace</c>, <c>Ctrl+Delete</c>,
+/// <c>Ctrl+W/U/K</c>), multiline editing (<c>Shift+Enter</c>, <c>Alt+Enter</c>, <c>Ctrl+J</c>,
+/// trailing <c>\</c> + <c>Enter</c>), and per-session Up/Down prompt history.
+/// </summary>
+internal sealed class InteractiveReplReader
+{
+    private const string TrueColorReplInputBackground = "\x1b[48;2;10;31;58m";
+    private const string EightBitReplInputBackground = "\x1b[48;5;17m";
+    private const string ReplInputPromptForeground = "\x1b[92m";
+    private const string ReplInputTextForeground = "\x1b[97m";
+    private const string ReplInputPlaceholderForeground = "\x1b[96m";
+    private const string AnsiReset = "\x1b[0m";
+    private const string EraseEntireLine = "\u001b[2K";
+
+    internal readonly record struct VisualSegment(string Text, bool IsPlaceholder);
+
+    internal sealed record VisualLine(bool IsFirst, IReadOnlyList<VisualSegment> Segments);
+
+    internal sealed record LayoutResult(
+        IReadOnlyList<VisualLine> Lines,
+        int CursorRow,
+        int CursorCol);
+
+    private readonly ConsoleUi _ui;
+    private readonly IReplKeySource _keySource;
+    private readonly ReplHistory _history;
+    private readonly Func<string, CancellationToken, Task<ExternalEditorLauncher.EditResult>> _openEditor;
+    private readonly Action<bool>? _setTreatControlCAsInput;
+    private readonly bool _isUnix;
+
+    private int _renderedRows = 1;
+    private int _cursorRow;
+
+    public InteractiveReplReader(
+        ConsoleUi ui,
+        IReplKeySource keySource,
+        ReplHistory history,
+        Func<string, CancellationToken, Task<ExternalEditorLauncher.EditResult>> openEditor,
+        Action<bool>? setTreatControlCAsInput = null,
+        bool? isUnix = null)
+    {
+        _ui = ui;
+        _keySource = keySource;
+        _history = history;
+        _openEditor = openEditor;
+        _setTreatControlCAsInput = setTreatControlCAsInput;
+        _isUnix = isUnix ?? !OperatingSystem.IsWindows();
+    }
+
+    /// <summary>
+    /// Reads one interactive prompt starting immediately after <see cref="ConsoleUi.WriteReplPrompt"/>
+    /// has painted the idle status bar and empty prompt row.
+    /// </summary>
+    public async Task<ReplReadResult> ReadAsync(
+        string? initialDraft = null,
+        CancellationToken cancellationToken = default)
+    {
+        var buffer = new ReplInputBuffer();
+        _renderedRows = 1;
+        _cursorRow = 0;
+
+        _setTreatControlCAsInput?.Invoke(true);
+        _ui.BeginBracketedPaste();
+        try
+        {
+            if (!string.IsNullOrEmpty(initialDraft))
+            {
+                buffer.SetFromEditor(initialDraft);
+                Render(buffer);
+            }
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var evt = _keySource.ReadNext();
+
+                if (evt.Kind == ReplKeyEventKind.Eof)
+                {
+                    if (buffer.IsEmpty)
+                        return new ReplReadResult(null, null, EndedWithNewline: false, RenderedRows: _renderedRows);
+
+                    // Non-empty buffer on unexpected stdin EOF: leave the rendered prompt intact
+                    // without upward erasure so preceding output is never destroyed.
+                    return new ReplReadResult(
+                        buffer.Expand(),
+                        buffer.BuildDisplay().Text,
+                        EndedWithNewline: false,
+                        RenderedRows: _renderedRows);
+                }
+
+                if (evt.Kind == ReplKeyEventKind.Paste)
+                {
+                    if (!string.IsNullOrEmpty(evt.PasteText))
+                    {
+                        _history.ResetNavigation();
+                        buffer.InsertPaste(evt.PasteText);
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                var key = evt.Key;
+                var ctrl = key.Modifiers.HasFlag(ConsoleModifiers.Control);
+                var alt = key.Modifiers.HasFlag(ConsoleModifiers.Alt);
+                var shift = key.Modifiers.HasFlag(ConsoleModifiers.Shift);
+
+                // Ctrl+C: clear non-empty draft; exit cleanly if prompt is already empty.
+                if (ctrl && !alt && (key.Key == ConsoleKey.C || key.KeyChar == '\x03'))
+                {
+                    if (!buffer.IsEmpty)
+                    {
+                        _history.ResetNavigation();
+                        buffer.Clear();
+                        Render(buffer);
+                        continue;
+                    }
+                    return new ReplReadResult(null, null, EndedWithNewline: false, RenderedRows: _renderedRows);
+                }
+
+                // Ctrl+D: EOF on empty prompt; delete character under cursor otherwise.
+                if (ctrl && !alt && (key.Key == ConsoleKey.D || key.KeyChar == '\x04'))
+                {
+                    if (buffer.IsEmpty)
+                        return new ReplReadResult(null, null, EndedWithNewline: false, RenderedRows: _renderedRows);
+
+                    if (buffer.Delete())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                // Ctrl+E: open external editor with expanded buffer, then return for review.
+                if (ctrl && !alt && (key.Key == ConsoleKey.E || key.KeyChar == '\x05'))
+                {
+                    await HandleExternalEditorAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                // Enter / Shift+Enter / Alt+Enter / Ctrl+J
+                if (key.Key == ConsoleKey.Enter || key.KeyChar == '\r' ||
+                    (ctrl && !alt && key.Key == ConsoleKey.J))
+                {
+                    if (shift || alt || (ctrl && key.Key == ConsoleKey.J))
+                    {
+                        _history.ResetNavigation();
+                        buffer.InsertNewline();
+                        Render(buffer);
+                        continue;
+                    }
+
+                    if (buffer.TryContinueBackslashNewline())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                        continue;
+                    }
+
+                    var display = buffer.BuildDisplay().Text;
+                    FinishSubmittedPrompt();
+                    return new ReplReadResult(
+                        buffer.Expand(),
+                        display,
+                        EndedWithNewline: true,
+                        RenderedRows: _renderedRows);
+                }
+
+                // Word deletion: Ctrl+Backspace, Alt+Backspace, Ctrl+W, and Unix Ctrl+H (which
+                // xterm/Windows Terminal/Tabby send for Ctrl+Backspace when kbs=0x7f).
+                if ((key.Key == ConsoleKey.Backspace && (ctrl || alt)) ||
+                    (ctrl && !alt && key.Key == ConsoleKey.W) ||
+                    (_isUnix && ctrl && !alt && key.Key == ConsoleKey.H))
+                {
+                    if (buffer.DeleteWordBackward())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if ((key.Key == ConsoleKey.Delete && (ctrl || alt)) ||
+                    (alt && !ctrl && key.Key == ConsoleKey.D))
+                {
+                    if (buffer.DeleteWordForward())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.Backspace)
+                {
+                    if (buffer.Backspace())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.Delete)
+                {
+                    if (buffer.Delete())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                // Line deletion: Ctrl+U (to start) / Ctrl+K (to end)
+                if (ctrl && !alt && key.Key == ConsoleKey.U)
+                {
+                    if (buffer.DeleteToLineStart())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if (ctrl && !alt && key.Key == ConsoleKey.K)
+                {
+                    if (buffer.DeleteToLineEnd())
+                    {
+                        _history.ResetNavigation();
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                // Word navigation: Ctrl+Left/Right, Alt+Left/Right, Alt+B/F
+                if ((key.Key == ConsoleKey.LeftArrow && (ctrl || alt)) ||
+                    (alt && !ctrl && key.Key == ConsoleKey.B))
+                {
+                    if (buffer.MoveWordLeft())
+                        Render(buffer);
+                    continue;
+                }
+
+                if ((key.Key == ConsoleKey.RightArrow && (ctrl || alt)) ||
+                    (alt && !ctrl && key.Key == ConsoleKey.F))
+                {
+                    if (buffer.MoveWordRight())
+                        Render(buffer);
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.LeftArrow)
+                {
+                    if (buffer.MoveLeft())
+                        Render(buffer);
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.RightArrow)
+                {
+                    if (buffer.MoveRight())
+                        Render(buffer);
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.Home || (ctrl && !alt && key.Key == ConsoleKey.A))
+                {
+                    if (buffer.MoveHome())
+                        Render(buffer);
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.End)
+                {
+                    if (buffer.MoveEnd())
+                        Render(buffer);
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.UpArrow)
+                {
+                    if (buffer.MoveUp())
+                    {
+                        Render(buffer);
+                    }
+                    else if (_history.TryMovePrevious(buffer.Expand(), out var prev))
+                    {
+                        LoadHistoryIntoBuffer(buffer, prev);
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.DownArrow)
+                {
+                    if (buffer.MoveDown())
+                    {
+                        Render(buffer);
+                    }
+                    else if (_history.TryMoveNext(out var next))
+                    {
+                        LoadHistoryIntoBuffer(buffer, next);
+                        Render(buffer);
+                    }
+                    continue;
+                }
+
+                if (key.Key == ConsoleKey.Tab && !ctrl && !alt)
+                {
+                    _history.ResetNavigation();
+                    buffer.InsertText("    ");
+                    Render(buffer);
+                    continue;
+                }
+
+                // Escape clears nothing (ignored cleanly so accidental Esc doesn't lose a draft).
+                if (key.Key == ConsoleKey.Escape)
+                    continue;
+
+                // Printable character input (note: AltGr on international keyboards sets Ctrl+Alt
+                // alongside a valid printable KeyChar, so allow printable characters when KeyChar
+                // is non-control and either no Ctrl/Alt or both Ctrl+Alt).
+                if (key.KeyChar != '\0' && !char.IsControl(key.KeyChar) &&
+                    (!ctrl || alt) && (!alt || ctrl))
+                {
+                    _history.ResetNavigation();
+                    buffer.InsertChar(key.KeyChar);
+                    Render(buffer);
+                }
+            }
+        }
+        finally
+        {
+            _ui.EndBracketedPaste();
+            _setTreatControlCAsInput?.Invoke(false);
+        }
+    }
+
+    private async Task HandleExternalEditorAsync(ReplInputBuffer buffer, CancellationToken cancellationToken)
+    {
+        var expanded = buffer.Expand();
+        _ui.EndBracketedPaste();
+        _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
+        _setTreatControlCAsInput?.Invoke(false);
+        _ui.BeginReplInput();
+
+        ExternalEditorLauncher.EditResult result;
+        try
+        {
+            result = await _openEditor(expanded, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _setTreatControlCAsInput?.Invoke(true);
+        }
+
+        if (result.Succeeded)
+        {
+            _history.ResetNavigation();
+            buffer.SetFromEditor(result.Content);
+        }
+        else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
+        {
+            _ui.Warning(result.ErrorMessage);
+        }
+
+        _ui.WriteReplPrompt();
+        _ui.BeginReplInput();
+        _ui.BeginBracketedPaste();
+        _renderedRows = 1;
+        _cursorRow = 0;
+        if (!buffer.IsEmpty)
+            Render(buffer);
+    }
+
+    private static void LoadHistoryIntoBuffer(ReplInputBuffer buffer, string entry)
+    {
+        if (ReplInputBuffer.ShouldCollapse(ReplInputBuffer.NormalizeLineEndings(entry)))
+            buffer.SetFromEditor(entry);
+        else
+            buffer.SetPlainText(entry);
+    }
+
+    private void FinishSubmittedPrompt()
+    {
+        var down = (_renderedRows - 1) - _cursorRow;
+        var sb = new StringBuilder();
+        if (down > 0)
+            sb.Append($"\u001b[{down}B");
+        sb.Append(AnsiReset);
+        sb.Append("\n\r");
+        TerminalStatusWriter.WriteRaw(_ui.RenderConsole, sb.ToString());
+    }
+
+    private void Render(ReplInputBuffer buffer)
+    {
+        var console = _ui.RenderConsole;
+        var width = Math.Max(4, console.Profile.Width);
+        var display = buffer.BuildDisplay();
+        var layout = LayoutVisualLines(display, width);
+        var background = console.Profile.Capabilities.ColorSystem == ColorSystem.TrueColor
+            ? TrueColorReplInputBackground
+            : EightBitReplInputBackground;
+        var backgroundWidth = Math.Max(1, width - 1);
+        var blankRow = background + new string(' ', backgroundWidth) + "\r";
+
+        var sb = new StringBuilder();
+        if (_cursorRow > 0)
+            sb.Append($"\u001b[{_cursorRow}A");
+        sb.Append('\r');
+
+        var newRows = layout.Lines.Count;
+        for (var r = 0; r < newRows; r++)
+        {
+            if (r > 0)
+                sb.Append(AnsiReset + "\n\r");
+
+            sb.Append(blankRow);
+            var line = layout.Lines[r];
+            if (line.IsFirst)
+                sb.Append(background + ReplInputPromptForeground + "❯ ");
+            else
+                sb.Append(background + "  ");
+
+            bool? currentPlaceholder = null;
+            for (var s = 0; s < line.Segments.Count; s++)
+            {
+                var seg = line.Segments[s];
+                if (currentPlaceholder != seg.IsPlaceholder)
+                {
+                    sb.Append(background);
+                    sb.Append(seg.IsPlaceholder ? ReplInputPlaceholderForeground : ReplInputTextForeground);
+                    currentPlaceholder = seg.IsPlaceholder;
+                }
+                sb.Append(seg.Text);
+            }
+        }
+
+        if (newRows < _renderedRows)
+        {
+            var extra = _renderedRows - newRows;
+            for (var i = 0; i < extra; i++)
+                sb.Append(AnsiReset + "\n\r" + EraseEntireLine);
+            sb.Append($"\u001b[{extra}A");
+        }
+
+        var moveUp = (newRows - 1) - layout.CursorRow;
+        if (moveUp > 0)
+            sb.Append($"\u001b[{moveUp}A");
+        sb.Append('\r');
+        if (layout.CursorCol > 0)
+            sb.Append($"\u001b[{layout.CursorCol}C");
+
+        TerminalStatusWriter.WriteRaw(console, sb.ToString());
+        _renderedRows = newRows;
+        _cursorRow = layout.CursorRow;
+    }
+
+    /// <summary>
+    /// Lays out <paramref name="display"/> into explicit visual rows wrapped to
+    /// <c>Math.Max(3, consoleWidth - 1)</c> cells (avoiding VT100 right-edge pending-wrap
+    /// ambiguity), preserving placeholder highlight spans and exact cursor coordinates.
+    /// </summary>
+    internal static LayoutResult LayoutVisualLines(ReplInputBuffer.DisplayState display, int consoleWidth)
+    {
+        var maxCells = Math.Max(3, consoleWidth - 1);
+        var lines = new List<VisualLine>();
+        var currentSegments = new List<VisualSegment>();
+        var currentText = new StringBuilder();
+        var currentPlaceholder = false;
+        var hasCurrent = false;
+        var isFirstRow = true;
+        var col = 2; // "❯ " or "  " prefix
+        var cursorRow = 0;
+        var cursorCol = 2;
+        var cursorPlaced = false;
+
+        void FlushSegment()
+        {
+            if (!hasCurrent || currentText.Length == 0)
+                return;
+            currentSegments.Add(new VisualSegment(currentText.ToString(), currentPlaceholder));
+            currentText.Clear();
+            hasCurrent = false;
+        }
+
+        void StartNextRow()
+        {
+            FlushSegment();
+            lines.Add(new VisualLine(isFirstRow, currentSegments));
+            currentSegments = [];
+            isFirstRow = false;
+            col = 2;
+        }
+
+        void AppendPiece(string piece, bool isPlaceholder)
+        {
+            if (hasCurrent && currentPlaceholder != isPlaceholder)
+                FlushSegment();
+            currentPlaceholder = isPlaceholder;
+            hasCurrent = true;
+            currentText.Append(piece);
+        }
+
+        var spanIdx = 0;
+        bool IsInPlaceholder(int offset)
+        {
+            while (spanIdx < display.PlaceholderSpans.Count &&
+                   display.PlaceholderSpans[spanIdx].Start + display.PlaceholderSpans[spanIdx].Length <= offset)
+            {
+                spanIdx++;
+            }
+            if (spanIdx >= display.PlaceholderSpans.Count)
+                return false;
+            var span = display.PlaceholderSpans[spanIdx];
+            return offset >= span.Start && offset < span.Start + span.Length;
+        }
+
+        var enumerator = StringInfo.GetTextElementEnumerator(display.Text);
+        while (enumerator.MoveNext())
+        {
+            var elementStart = enumerator.ElementIndex;
+            var element = enumerator.GetTextElement();
+
+            if (!cursorPlaced && elementStart >= display.CursorOffset)
+            {
+                cursorRow = lines.Count;
+                cursorCol = col;
+                cursorPlaced = true;
+            }
+
+            if (element == "\n")
+            {
+                StartNextRow();
+                continue;
+            }
+
+            var isPlaceholder = IsInPlaceholder(elementStart);
+            if (element == "\t")
+            {
+                var spaces = Math.Max(1, 4 - ((col - 2) % 4));
+                if (col + spaces > maxCells && col > 2)
+                {
+                    StartNextRow();
+                    spaces = Math.Min(4, maxCells - 2);
+                }
+                AppendPiece(new string(' ', spaces), isPlaceholder);
+                col += spaces;
+                continue;
+            }
+
+            var cellWidth = ToolDisplayFormatters.CellWidth(element);
+            if (cellWidth <= 0)
+            {
+                AppendPiece(element, isPlaceholder);
+                continue;
+            }
+
+            if (col + cellWidth > maxCells && col > 2)
+            {
+                StartNextRow();
+                // If the cursor was placed on the previous row right at the wrap boundary for this
+                // element, re-anchor it to the wrapped element's start on the new row.
+                if (cursorPlaced && elementStart == display.CursorOffset && cursorRow == lines.Count - 1)
+                {
+                    cursorRow = lines.Count;
+                    cursorCol = col;
+                }
+            }
+
+            AppendPiece(element, isPlaceholder);
+            col += cellWidth;
+        }
+
+        if (!cursorPlaced)
+        {
+            cursorRow = lines.Count;
+            cursorCol = Math.Min(col, maxCells);
+        }
+
+        FlushSegment();
+        lines.Add(new VisualLine(isFirstRow, currentSegments));
+
+        return new LayoutResult(lines, cursorRow, cursorCol);
+    }
+}

@@ -21,14 +21,14 @@ internal static class BashToolLineFormatter
         string CommandAnsi);
 
     /// <summary>
-    /// Builds a running preview. Elapsed time is truncated to whole seconds so a ticking
-    /// display changes once per second rather than showing tenths or milliseconds.
+    /// Builds a running preview using <see cref="ToolDisplayFormatters.Elapsed"/> so sub-second
+    /// durations keep milliseconds and longer runs format into compact minutes/hours.
     /// </summary>
     internal static Lines Busy(TimeSpan elapsed, long? timeoutMs, bool timeoutIsDefault,
         string? command, int width, string spinnerGlyph) =>
         Build(
             spinnerGlyph,
-            WholeSeconds(elapsed),
+            ToolDisplayFormatters.Elapsed(elapsed),
             timeoutMs,
             timeoutIsDefault,
             "running",
@@ -135,12 +135,5 @@ internal static class BashToolLineFormatter
             commandMarkup,
             summary.Ansi,
             commandAnsi);
-    }
-
-    /// <summary>Whole seconds with no sub-second precision for the running preview.</summary>
-    private static string WholeSeconds(TimeSpan value)
-    {
-        var seconds = value < TimeSpan.Zero ? 0L : (long)value.TotalSeconds;
-        return seconds.ToString(System.Globalization.CultureInfo.InvariantCulture) + "s";
     }
 }

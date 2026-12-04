@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Spectre.Console;
@@ -18,6 +20,7 @@ internal static class Program
     // CTS of the turn currently in flight, or null when idle. Ctrl+C cancels the active turn,
     // or exits the process when at the prompt.
     private static CancellationTokenSource? _activeTurn;
+    private static volatile bool _externalEditorRunning;
 
     private static async Task<int> Main(string[] args)
     {
@@ -84,25 +87,36 @@ internal static class Program
             VerboseToolResults = options.VerboseToolResults,
             DefaultBashTimeoutMs = options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
             EnableCursorVisibility = options.HideCursor,
+            StatusBarEnabled = options.ShowStatusBar,
             // Only the outer composition owns real time: each turn gets a PeriodicTimer port.
             HeartbeatFactory = new PeriodicTimerHeartbeatFactory(TurnStatusIndicator.SpinnerFrameInterval),
         };
         AppDomain.CurrentDomain.ProcessExit += (_, _) => ui.RestoreCursor();
         ui.ShowBanner(Version);
 
+        // Live model settings for the whole process: startup values first, then whatever
+        // /model, /reasoning and /context-window change. Read by /config, the status bar and
+        // /session; never written to config.yaml unless the user runs /config save.
+        var modelSettings = new RuntimeModelSettings(options);
         var configManager = new ConfigManager(
             options,
             ui,
             config,
             args,
-            path => ConfigFile.ResolveConfigPath(path, home.Path));
+            path => ConfigFile.ResolveConfigPath(path, home.Path),
+            settings: modelSettings);
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
+            LiveModel = () => modelSettings.Current.ConfiguredModel,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
-        var sessionCommands = new SessionCommandHandler(
-            sessions, ui, options.ContextTokens, artifactTools);
+        // Publish immutable baselines on the session-owning thread so 80 ms heartbeat repaints
+        // never enumerate AgentSession.MessageHistory; live LastKnownContextTokens updates and
+        // compaction summaries are folded in without locking the session.
+        var statusBarCache = new StatusBarSnapshotCache();
+        ui.StatusBarSnapshotProvider = statusBarCache.Current;
+        ui.OnCompactedSnapshotUpdate = statusBarCache.UpdateAfterCompaction;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         await using var factory = new AgentFactory(options, ui)
         {
@@ -110,16 +124,49 @@ internal static class Program
             // never followed by a checkpoint written into the previous session's folder.
             CompactionCheckpointHook = sessions.WriteCompactionCheckpointAsync,
             ArtifactTools = artifactTools,
+            ModelSettings = modelSettings,
         };
+        var sessionCommands = new SessionCommandHandler(
+            sessions,
+            ui,
+            options.ContextTokens,
+            artifactTools,
+            compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
+            settings: modelSettings);
+        // One key source for the line editor and the model picker: it owns the queue of pending keys.
+        var keySource = new ConsoleReplKeySource();
+        var modelPicker = new ModelPicker(
+            ui,
+            keySource,
+            setTreatControlCAsInput: v =>
+            {
+                try { Console.TreatControlCAsInput = v; } catch { }
+            },
+            isTerminal: () => !Console.IsInputRedirected && !Console.IsOutputRedirected);
+        var modelCommands = new ModelCommandHandler(
+            ui,
+            modelSettings,
+            switchModel: factory.SwitchModelAsync,
+            setReasoning: factory.SetReasoning,
+            setContextWindow: factory.SetContextWindow,
+            currentContextTokens: () => sessions.Active?.Session is { } live
+                ? Math.Max(live.LastKnownContextTokens, live.EstimatedContextTokens)
+                : 0,
+            compactionThreshold: () => factory.CompactionThreshold,
+            retainTokens: () => factory.CompactionRetainTokens,
+            recordChange: sessions.RecordSettingsChangeAsync,
+            markLive: configManager.MarkLive,
+            catalog: factory.Catalog,
+            picker: modelPicker);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
 
-        CodingAgent agent;
         AgentSession session;
         ManagedSession active;
         try
         {
             // Resolve managed state before any provider credentials or clients are touched.
             active = await sessions.LoadOrCreateAsync().ConfigureAwait(false);
-            (agent, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
+            (_, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -137,6 +184,8 @@ internal static class Program
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true; // never let the runtime kill us mid-write
+            if (_externalEditorRunning)
+                return; // let the foreground external editor handle Ctrl+C
             var turn = _activeTurn;
             if (turn is { IsCancellationRequested: false })
             {
@@ -150,6 +199,7 @@ internal static class Program
             {
                 SaveLatestToDisk(ui, sessions);
                 ui.RestoreCursor();
+                factory.DisposeSandboxSyncBestEffort();
                 sessions.Dispose();
                 Environment.Exit(0);
             }
@@ -159,8 +209,8 @@ internal static class Program
         try
         {
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(agent, options, ui, sessions, factory).ConfigureAwait(false)
-                : await ChatAsync(agent, options, ui, configManager, sessions, sessionCommands, factory)
+                ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
+                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache, keySource)
                     .ConfigureAwait(false);
         }
         finally
@@ -178,18 +228,21 @@ internal static class Program
 
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
     private static async Task<int> RunOnceAsync(
-        CodingAgent agent,
+        AgentFactory factory,
         CliOptions options,
         ConsoleUi ui,
         SessionManager sessions,
-        AgentFactory factory)
+        StatusBarSnapshotCache statusBarCache)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
         try
         {
             factory.RefreshCustomInstructions();
-            exitCode = await ExecuteTurnAsync(agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+            statusBarCache.RefreshIfEligible(
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                factory.ModelSettings);
+            exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
         }
@@ -202,13 +255,15 @@ internal static class Program
 
     /// <summary>The interactive REPL.</summary>
     private static async Task<int> ChatAsync(
-        CodingAgent agent,
+        AgentFactory factory,
         CliOptions options,
         ConsoleUi ui,
         ConfigManager config,
         SessionManager sessions,
         SessionCommandHandler sessionCommands,
-        AgentFactory factory)
+        ModelCommandHandler modelCommands,
+        StatusBarSnapshotCache statusBarCache,
+        ConsoleReplKeySource keySource)
     {
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
@@ -217,7 +272,11 @@ internal static class Program
             try
             {
                 factory.RefreshCustomInstructions();
-                await ExecuteTurnAsync(agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                statusBarCache.RefreshIfEligible(
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                    factory.ModelSettings);
+                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                statusBarCache.MarkDirty();
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
             finally
@@ -229,24 +288,73 @@ internal static class Program
         ui.Info("Interactive session — /help for commands, /exit to quit.");
         SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
+        var replHistory = new ReplHistory();
+        Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
+            ExternalEditorLauncher.EditAsync(
+                initial,
+                options.Editor,
+                beforeLaunch: () => _externalEditorRunning = true,
+                afterExit: () => _externalEditorRunning = false,
+                cancellationToken: ct);
+        var interactiveReader = new InteractiveReplReader(
+            ui,
+            keySource,
+            replHistory,
+            OpenExternalEditorAsync,
+            setTreatControlCAsInput: v =>
+            {
+                try { Console.TreatControlCAsInput = v; } catch { }
+            });
+        string? pendingDraft = null;
+
         while (true)
         {
+            statusBarCache.RefreshIfEligible(
+                ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                factory.ModelSettings);
             ui.WriteReplPrompt();
             ui.BeginReplInput();
             string? line = null;
+            string? displayLine = null;
+            var endedWithNewline = false;
+            int? renderedRows = null;
+            var readSucceeded = false;
+            var useInteractiveEditor = ui.CanUseInteractiveReplEditor &&
+                                       !Console.IsInputRedirected &&
+                                       !Console.IsOutputRedirected;
             try
             {
-                // High-level Spectre prompts repaint their own prompt line and reprompt on
-                // invalid input; the REPL needs piped stdin/EOF and the custom ANSI input row.
-                // Single-key prompts use IAnsiConsoleInput.ReadKey in their own adapters.
-                line = Console.ReadLine();
+                if (useInteractiveEditor)
+                {
+                    var draft = pendingDraft;
+                    pendingDraft = null;
+                    var result = await interactiveReader.ReadAsync(draft).ConfigureAwait(false);
+                    line = result.Line;
+                    displayLine = result.DisplayText;
+                    endedWithNewline = result.EndedWithNewline;
+                    renderedRows = result.RenderedRows;
+                }
+                else
+                {
+                    // High-level Spectre prompts repaint their own prompt line and reprompt on
+                    // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
+                    // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
+                    (line, endedWithNewline) = ReadReplLine(Console.In);
+                    displayLine = line;
+                }
+                readSucceeded = true;
             }
             finally
             {
-                // Only Enter creates a new echoed row; EOF should not add a blank separator.
-                ui.EndReplInput(line is not null);
+                // Only Enter creates a new echoed row; EOF at an empty prompt blanks the bar 1 row
+                // above without a blank separator, while EOF after pending text stays non-destructive
+                // so upward erasure can never delete the preceding output row.
+                if (readSucceeded)
+                    ui.EndReplInput(line is not null, displayLine, endedWithNewline, renderedRows);
+                else
+                    ui.EndReplInputNonDestructively();
             }
-            if (line is null) // Ctrl+D / end of redirected input
+            if (line is null) // Ctrl+D / empty-prompt Ctrl+C / end of redirected input
             {
                 SpectreWidgets.WriteBlankLine(ui.RenderConsole);
                 break;
@@ -259,18 +367,51 @@ internal static class Program
                 if (input.Length == 0)
                     continue;
 
-                if (input.StartsWith('/'))
+                replHistory.Record(input);
+
+                if (input.StartsWith('/') && !input.Contains('\n', StringComparison.Ordinal))
                 {
-                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands)
+                    if (TryParseEditCommand(input, out var editArg))
+                    {
+                        if (!useInteractiveEditor)
+                        {
+                            ui.Error("/edit requires an interactive terminal.");
+                            continue;
+                        }
+
+                        ui.BeginReplInput();
+                        var editResult = await OpenExternalEditorAsync(editArg ?? string.Empty, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (!editResult.Succeeded)
+                            ui.Warning(editResult.ErrorMessage ?? "External editor failed.");
+                        else if (!string.IsNullOrWhiteSpace(editResult.Content))
+                            pendingDraft = editResult.Content;
+                        continue;
+                    }
+
+                    if (TryParseCodeCommand(input, out var codePath))
+                    {
+                        await HandleCodeCommandAsync(options.WorkDirectory, codePath, ui).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands)
                             .ConfigureAwait(false))
                         break;
+                    if (SlashCommandMayAffectStatusBar(input))
+                        statusBarCache.MarkDirty();
                     continue;
                 }
 
                 // Session switches replace the active AgentSession and artifact folder; refresh
-                // both before the next model turn.
+                // both before the next model turn. /model rebuilds the agent, so read the
+                // current one here rather than holding it for the whole REPL.
                 factory.RefreshCustomInstructions();
-                await ExecuteTurnAsync(agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                statusBarCache.RefreshIfEligible(
+                    ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
+                    factory.ModelSettings);
+                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                statusBarCache.MarkDirty();
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
                 await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
             }
@@ -291,7 +432,9 @@ internal static class Program
         _activeTurn = turnCts;
         try
         {
-            var stream = agent.ExecuteStreamingAsync(session, input, turnCts.Token);
+            var stream = SessionArtifactFactsStream.Wrap(
+                agent.ExecuteStreamingAsync(session, input, turnCts.Token),
+                turnCts.Token);
             var result = await ui.RenderStreamAsync(stream, turnCts.Token).ConfigureAwait(false);
             if (result is null)
             {
@@ -324,12 +467,47 @@ internal static class Program
         }
     }
 
+    internal static bool TryParseEditCommand(string input, out string? initialText)
+    {
+        var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 0 && string.Equals(parts[0], "/edit", StringComparison.OrdinalIgnoreCase))
+        {
+            initialText = parts.Length > 1 ? parts[1].Trim() : null;
+            return true;
+        }
+        initialText = null;
+        return false;
+    }
+
+    /// <summary>Recognizes <c>/code</c> and <c>/code &lt;path&gt;</c> (case-insensitive command).</summary>
+    internal static bool TryParseCodeCommand(string input, out string? path)
+    {
+        var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length > 0 && string.Equals(parts[0], "/code", StringComparison.OrdinalIgnoreCase))
+        {
+            path = parts.Length > 1 ? parts[1].Trim() : null;
+            return true;
+        }
+        path = null;
+        return false;
+    }
+
+    /// <summary>Handles /code [path]: opens VS Code on the workdir (host-side, even when sandboxed).</summary>
+    private static async Task HandleCodeCommandAsync(string workDirectory, string? path, ConsoleUi ui)
+    {
+        ui.Info($"opening VS Code: {(string.IsNullOrWhiteSpace(path) ? workDirectory : path)}");
+        var result = await VsCodeLauncher.LaunchAsync(workDirectory, path).ConfigureAwait(false);
+        if (!result.Succeeded)
+            ui.Error(result.ErrorMessage ?? "Could not open VS Code.");
+    }
+
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
     private static async Task<bool> HandleSlashCommandAsync(
         string input,
         ConsoleUi ui,
         ConfigManager config,
-        SessionCommandHandler sessionCommands)
+        SessionCommandHandler sessionCommands,
+        ModelCommandHandler? modelCommands = null)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -358,8 +536,43 @@ internal static class Program
                 await sessionCommands.HandleForkAsync(arg).ConfigureAwait(false);
                 return false;
 
+            case "/compact":
+            {
+                using var compactCts = new CancellationTokenSource();
+                _activeTurn = compactCts;
+                try
+                {
+                    await sessionCommands.HandleCompactAsync(arg, compactCts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _activeTurn = null;
+                }
+                return false;
+            }
+
             case "/session":
                 await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
+                return false;
+
+            case "/model":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/model", (c, token) => c.HandleModelAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/models":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/models", (c, token) => c.HandleModelsAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/reasoning":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/reasoning", (c, token) => c.HandleReasoningAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/context-window":
+                await DispatchModelCommandAsync(
+                    modelCommands, ui, "/context-window", (c, token) => c.HandleContextWindowAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/config":
@@ -371,6 +584,9 @@ internal static class Program
             case "/verbose":
                 return HandleVerboseCommand(arg, ui, config);
 
+            case "/statusbar":
+                return HandleStatusBarCommand(arg, ui, config);
+
             case "/save":
                 ui.Error("/save was removed — managed sessions are saved automatically; see /session");
                 return false;
@@ -378,6 +594,40 @@ internal static class Program
             default:
                 ui.Error($"unknown command '{cmd}' — /help lists available commands");
                 return false;
+        }
+    }
+
+    /// <summary>
+    /// Runs one model-settings command under the REPL's active-turn slot so Ctrl+C can
+    /// cancel it like a turn. Without a handler (not a REPL run) the command is reported
+    /// as unavailable.
+    /// </summary>
+    private static async Task DispatchModelCommandAsync(
+        ModelCommandHandler? handler,
+        ConsoleUi ui,
+        string command,
+        Func<ModelCommandHandler, CancellationToken, Task> invoke)
+    {
+        if (handler is null)
+        {
+            ui.Error($"{command} is not available in this session.");
+            return;
+        }
+
+        using var cts = new CancellationTokenSource();
+        _activeTurn = cts;
+        try
+        {
+            await invoke(handler, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+            ui.Info("cancelled.");
+        }
+        finally
+        {
+            _activeTurn = null;
         }
     }
 
@@ -465,10 +715,129 @@ internal static class Program
         return false;
     }
 
+    /// <summary>Handles /statusbar [on|off]: the inline status bar toggle.</summary>
+    private static bool HandleStatusBarCommand(string? arg, ConsoleUi ui, ConfigManager? config)
+    {
+        if (string.IsNullOrWhiteSpace(arg))
+        {
+            ui.Info($"status bar: {(ui.StatusBarEnabled ? "on" : "off")} (on|off)");
+            return false;
+        }
+
+        switch (arg.Trim().ToLowerInvariant())
+        {
+            case "on" or "true" or "yes":
+                ui.StatusBarEnabled = true;
+                break;
+            case "off" or "false" or "no":
+                ui.StatusBarEnabled = false;
+                break;
+            default:
+                ui.Error($"unknown status bar setting '{arg}' — use on or off");
+                return false;
+        }
+
+        config?.MarkLive("status-bar");
+        ui.Info($"status bar: {(ui.StatusBarEnabled ? "on" : "off")} (interactive ANSI terminals only)");
+        return false;
+    }
+
+    /// <summary>
+    /// Reads one line from <paramref name="reader"/> while distinguishing Enter-terminated lines
+    /// (<c>\n</c>, <c>\r\n</c>, or <c>\r</c>) from pending input flushed by EOF/Ctrl+D without a
+    /// trailing newline.
+    /// </summary>
+    internal static (string? Line, bool EndedWithNewline) ReadReplLine(TextReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        StringBuilder? sb = null;
+        while (true)
+        {
+            var ch = reader.Read();
+            if (ch == -1)
+                return sb is null ? (null, false) : (sb.ToString(), false);
+
+            if (ch == '\n')
+                return (sb?.ToString() ?? string.Empty, true);
+
+            if (ch == '\r')
+            {
+                if (reader.Peek() == '\n')
+                    reader.Read();
+                return (sb?.ToString() ?? string.Empty, true);
+            }
+
+            sb ??= new StringBuilder();
+            sb.Append((char)ch);
+        }
+    }
+
+    private static bool SlashCommandMayAffectStatusBar(string input)
+    {
+        var space = input.IndexOf(' ');
+        var cmd = (space < 0 ? input : input[..space]).ToLowerInvariant();
+        return cmd is "/new" or "/fork" or "/compact" or "/session" or "/statusbar" or "/markdown"
+            or "/model" or "/reasoning" or "/context-window";
+    }
+
+    /// <summary>Builds a fresh CLI-only snapshot for the inline status bar.</summary>
+    internal static StatusBarSnapshot BuildStatusBarSnapshot(
+        CliOptions options,
+        AgentSession? session,
+        ManagedSessionInfo? info,
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
+    {
+        var contextTokens = session is null
+            ? 0
+            : Math.Max(session.LastKnownContextTokens, session.EstimatedContextTokens);
+        return BuildStatusBarSnapshot(options, session, info, contextTokens, resolvedModel, settings);
+    }
+
+    /// <summary>Builds a fresh CLI-only snapshot using a precomputed context token count.</summary>
+    internal static StatusBarSnapshot BuildStatusBarSnapshot(
+        CliOptions options,
+        AgentSession? session,
+        ManagedSessionInfo? info,
+        long contextTokens,
+        string? resolvedModel = null,
+        RuntimeModelSettings? settings = null)
+    {
+        _ = session;
+        var provider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
+        var model = !string.IsNullOrWhiteSpace(resolvedModel)
+            ? resolvedModel.Trim()
+            : !string.IsNullOrWhiteSpace(options.Model)
+                ? options.Model.Trim()
+                : string.IsNullOrWhiteSpace(provider) ? "default" : provider.Trim() + "/default";
+        // Live REPL settings (which /model, /reasoning and /context-window may have changed)
+        // win over the startup options.
+        var live = settings?.Current;
+        if (live?.DisplayModel is { } liveModel && !string.IsNullOrWhiteSpace(liveModel))
+            model = liveModel;
+        var sessionName = info?.HistoryEnabled == true
+            ? info?.Name ?? "session"
+            : "ephemeral";
+        return new StatusBarSnapshot(
+            model,
+            // With live settings a null level means "provider default" (set by /reasoning
+            // default) and must win over the startup option.
+            live is null
+                ? options.ReasoningEffort?.ToString().ToLowerInvariant()
+                : live.Reasoning?.ToString().ToLowerInvariant(),
+            sessionName,
+            Math.Max(0, contextTokens),
+            live?.MaxContextTokens ?? options.ContextTokens ?? CliOptions.DefaultContextTokens,
+            ConsoleUi.DefaultCompactionThreshold,
+            // No bash tool means no container is ever started, so the bar reports host execution.
+            options.EnableBash ? options.Sandbox : SandboxMode.Off);
+    }
+
     /// <summary>
     /// Silently replaces the managed session's <c>latest.json</c> after a completed turn and
     /// appends a bounded turn event. Errors are reported through widgets but never turn a
-    /// successful agent response into a crash. Finalizers pass no user input and only save state.
+    /// successful agent response into a crash. Finalizers pass no user input and only save state,
+    /// leaving the session's recorded model unchanged because no turn ran.
     /// </summary>
     private static async Task SaveLatestAsync(
         ConsoleUi ui,
@@ -480,7 +849,7 @@ internal static class Program
             return;
         try
         {
-            await sessions.SaveLatestAsync(session).ConfigureAwait(false);
+            await sessions.SaveLatestAsync(session, recordLiveModel: userInput is not null).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsSessionWriteError(ex))
         {

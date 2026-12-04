@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Globalization;
+using System.Text.Json;
 using Spectre.Console;
 
 namespace SharpCoder.Cli;
@@ -35,6 +37,33 @@ internal static class ToolDisplayFormatters
         }
 
         var total = (long)Math.Round(shownSeconds, MidpointRounding.AwayFromZero);
+        var hours = total / 3600;
+        var minutes = total % 3600 / 60;
+        var secs = total % 60;
+
+        if (hours > 0)
+            return NonZeroUnits(("h", hours), ("m", minutes));
+        return NonZeroUnits(("m", minutes), ("s", secs));
+    }
+
+    /// <summary>
+    /// Formats an in-progress elapsed duration: sub-second values keep milliseconds
+    /// (<c>0ms</c>, <c>820ms</c>, <c>999ms</c>), whole seconds below one minute are floored without
+    /// decimals (<c>1s</c>, <c>59s</c>), and longer durations use compact units (<c>1m</c>,
+    /// <c>2m4s</c>, <c>1h5m</c>, <c>25h</c>). Culture-invariant.
+    /// </summary>
+    public static string Elapsed(TimeSpan value)
+    {
+        if (value <= TimeSpan.Zero || value.TotalMilliseconds < 1)
+            return "0ms";
+
+        if (value.TotalMilliseconds < 1000)
+            return Duration(value);
+
+        var total = (long)Math.Floor(value.TotalSeconds);
+        if (total < 60)
+            return total.ToString(CultureInfo.InvariantCulture) + "s";
+
         var hours = total / 3600;
         var minutes = total % 3600 / 60;
         var secs = total % 60;
@@ -109,4 +138,26 @@ internal static class ToolDisplayFormatters
     /// <summary>Reads a string argument from the structured tool-call payload.</summary>
     public static string? Argument(IReadOnlyDictionary<string, object?> args, string key) =>
         args.TryGetValue(key, out var value) ? value?.ToString() : null;
+
+    /// <summary>
+    /// Formats a tool argument value for human display (prompts, compact tool rows, verbose panels),
+    /// unwrapping arrays/lists (such as <c>object?[]</c>, <c>string[]</c>, or JSON arrays) instead of
+    /// printing <c>System.Object[]</c>.
+    /// </summary>
+    public static string FormatValue(object? value) => value switch
+    {
+        null => "(null)",
+        string s => s,
+        JsonElement je => FormatJsonElement(je),
+        IEnumerable items => "[" + string.Join(", ", items.Cast<object?>().Select(FormatValue)) + "]",
+        _ => value.ToString() ?? "(null)",
+    };
+
+    private static string FormatJsonElement(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => "(null)",
+        JsonValueKind.String => element.GetString() ?? string.Empty,
+        JsonValueKind.Array => "[" + string.Join(", ", element.EnumerateArray().Select(FormatJsonElement)) + "]",
+        _ => element.GetRawText(),
+    };
 }

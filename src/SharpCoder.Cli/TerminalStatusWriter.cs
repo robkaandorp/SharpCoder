@@ -19,16 +19,19 @@ namespace SharpCoder.Cli;
 internal static class TerminalStatusWriter
 {
     private const string EraseEntireLine = "\x1b[2K";
+    private const string AnsiReset = "\x1b[0m";
 
     /// <summary>
-    /// Writes a carriage-return-prefixed frame without adding a line break. A trailing
-    /// carriage return leaves the cursor at column zero for the next in-place repaint.
+    /// Writes a carriage-return-prefixed frame without adding a line break. On ANSI consoles each
+    /// frame erases the line first so shrinking widths never require space padding that could wrap;
+    /// a trailing carriage return leaves the cursor at column zero for the next in-place repaint.
     /// </summary>
     public static void WriteFrame(IAnsiConsole console, string frame,
         ColorSystem colorSystem = ColorSystem.Standard)
     {
         var value = frame.EndsWith('\r') ? frame[..^1] : frame;
-        WriteRaw(console, "\r" + NormalizeAnsi(value, colorSystem) + "\r");
+        var prefix = console.Profile.Capabilities.Ansi ? "\r" + EraseEntireLine : "\r";
+        WriteRaw(console, prefix + NormalizeAnsi(value, colorSystem) + "\r");
     }
 
     /// <summary>
@@ -59,7 +62,7 @@ internal static class TerminalStatusWriter
             return;
         if (lines.Count == 1)
         {
-            WriteFrame(console, lines[0]);
+            WriteFrame(console, lines[0], colorSystem);
             return;
         }
 
@@ -78,7 +81,7 @@ internal static class TerminalStatusWriter
             return;
         if (lines.Count == 1)
         {
-            WriteFrame(console, lines[0]);
+            WriteFrame(console, lines[0], colorSystem);
             return;
         }
         WriteRegion(console, lines, reserveRows: false, colorSystem);
@@ -88,16 +91,31 @@ internal static class TerminalStatusWriter
     /// <summary>
     /// Blanks every row and leaves the cursor at column zero of the first row, ready for normal
     /// Spectre output to replace the region. It begins at the first row and emits no linefeed.
+    /// ANSI consoles always use padding-free ANSI erase-entire-line and SGR reset (even when no
+    /// status-bar footer is active) so shrinking terminal widths never wrap space-padding runs;
+    /// only non-ANSI consoles fall back to clamped space overwriting.
     /// </summary>
-    public static void ClearRegion(IAnsiConsole console, int rowCount, int previousWidth)
+    public static void ClearRegion(
+        IAnsiConsole console,
+        int rowCount,
+        int previousWidth,
+        bool eraseWithAnsi = false)
     {
+        _ = eraseWithAnsi; // ANSI consoles always erase without space padding to stay resize-safe.
+        var useAnsiErase = console.Profile.Capabilities.Ansi;
+        var clampedWidth = Math.Max(1, Math.Min(previousWidth, Math.Max(1, console.Profile.Width - 1)));
         if (rowCount <= 1)
         {
-            ClearLine(console, previousWidth);
+            if (useAnsiErase)
+                SpectreWidgets.WriteRaw(console, $"\r{AnsiReset}{EraseEntireLine}\r");
+            else
+                ClearLine(console, clampedWidth);
             return;
         }
 
-        var blank = new string(' ', Math.Max(1, previousWidth));
+        var blank = useAnsiErase
+            ? AnsiReset
+            : new string(' ', clampedWidth);
         var rows = new string[rowCount];
         Array.Fill(rows, blank);
         WriteRegion(console, rows, reserveRows: false, ColorSystem.Standard);

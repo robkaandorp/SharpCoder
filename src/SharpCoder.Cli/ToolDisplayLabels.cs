@@ -18,11 +18,16 @@ internal static class ToolDisplayLabels
         "execute_bash_command" => "Bash",
         "web_search" => "Search",
         "web_fetch" => "Fetch",
-        "list_session_artifacts" => "Artifacts",
+        "list_session_artifacts" => "Artifact List",
         "read_session_artifact" => "Artifact Read",
         "write_session_artifact" => "Artifact Write",
+        "edit_session_artifact" => "Artifact Edit",
         "delete_session_artifact" => "Artifact Delete",
         "search_session_history" => "History Search",
+        "git_commit" => "Git Commit",
+        "git_push" => "Git Push",
+        "git_fetch" => "Git Fetch",
+        "git_pull" => "Git Pull",
         _ => name,
     };
 

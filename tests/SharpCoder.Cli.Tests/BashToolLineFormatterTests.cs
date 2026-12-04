@@ -102,4 +102,17 @@ public class BashToolLineFormatterTests
         Assert.Equal(80, ToolDisplayFormatters.CellWidth(Markup.Remove(error.SummaryMarkup)));
         Assert.Equal(80, ToolDisplayFormatters.CellWidth(Markup.Remove(timedOut.SummaryMarkup)));
     }
+
+    [Fact]
+    public void Busy_FormatsSubSecondAndMultiMinuteElapsedTime()
+    {
+        var subSecond = BashToolLineFormatter.Busy(
+            TimeSpan.FromMilliseconds(820), 120000, true, "sleep 10", 100, "⠋");
+        var multiMinute = BashToolLineFormatter.Busy(
+            TimeSpan.FromSeconds(124), 120000, true, "sleep 180", 100, "⠋");
+
+        Assert.Contains("820ms · running", subSecond.SummaryPlain, StringComparison.Ordinal);
+        Assert.Contains("2m4s · running", multiMinute.SummaryPlain, StringComparison.Ordinal);
+        Assert.DoesNotContain("124s", multiMinute.SummaryPlain, StringComparison.Ordinal);
+    }
 }

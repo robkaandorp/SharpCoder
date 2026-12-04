@@ -1,8 +1,8 @@
 namespace SharpCoder.Cli;
 
 /// <summary>
-/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c> and <c>/session ...</c>,
-/// including checkpoint browsing and retention pruning).
+/// REPL slash commands for managed sessions (<c>/new</c>, <c>/fork</c>, <c>/compact</c> and
+/// <c>/session ...</c>, including checkpoint browsing and retention pruning).
 /// A switch finalizes the current transcript first, then replaces the active folder and lock;
 /// errors are reported through the injected console so a failed command never terminates the REPL.
 /// </summary>
@@ -12,15 +12,19 @@ internal sealed class SessionCommandHandler(
     int? contextTokens,
     SessionArtifactTools artifactTools,
     Func<char?>? readPruneKey = null,
-    Func<bool>? canPromptInteractively = null)
+    Func<bool>? canPromptInteractively = null,
+    Func<AgentSession, CancellationToken, Task<bool>>? compactSession = null,
+    RuntimeModelSettings? settings = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
     private readonly int? _contextTokens = contextTokens;
+    private readonly RuntimeModelSettings? _settings = settings;
     private readonly SessionArtifactTools _artifactTools = artifactTools;
     private readonly Func<char?> _readPruneKey = readPruneKey ?? (() => ReadPruneKey(ui));
     private readonly Func<bool> _canPromptInteractively = canPromptInteractively ??
         (() => !Console.IsInputRedirected && !Console.IsOutputRedirected);
+    private readonly Func<AgentSession, CancellationToken, Task<bool>>? _compactSession = compactSession;
 
     private static char? ReadPruneKey(ConsoleUi ui)
     {
@@ -64,6 +68,126 @@ internal sealed class SessionCommandHandler(
     }
 
     /// <summary>
+    /// Manually compacts the active session's conversation history, bypassing threshold and
+    /// auto-compaction settings. Works in both managed and in-memory (<c>--no-session-history</c>)
+    /// sessions without warning. <c>/compact clear</c> is routed to <see cref="HandleCompactClearAsync"/>.
+    /// </summary>
+    public async Task HandleCompactAsync(string? arg, CancellationToken ct = default)
+    {
+        var subcommand = arg?.Trim();
+        if (!string.IsNullOrEmpty(subcommand))
+        {
+            var parts = subcommand.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (!string.Equals(parts[0], "clear", StringComparison.OrdinalIgnoreCase))
+            {
+                _ui.Error($"unknown /compact subcommand '{parts[0]}' — use /compact or /compact clear.");
+                return;
+            }
+            if (parts.Length > 1)
+            {
+                _ui.Error("/compact clear takes no arguments.");
+                return;
+            }
+            await HandleCompactClearAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        var active = _sessions.Active;
+        if (active is null)
+        {
+            _ui.Error("there is no active managed session.");
+            return;
+        }
+
+        if (_compactSession is null)
+        {
+            _ui.Error("compaction is unavailable in this session.");
+            return;
+        }
+
+        bool compacted;
+        try
+        {
+            compacted = await _ui.RenderStandaloneCompactionAsync(
+                () => _compactSession(active.Session, ct),
+                ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
+            _ui.Info("cancelled.");
+            return;
+        }
+        catch (Exception ex) when (SessionCommandErrors.IsRecoverable(ex) ||
+                                   ex is HttpRequestException or TimeoutException)
+        {
+            _ui.Error(ex.Message);
+            return;
+        }
+
+        if (!compacted)
+        {
+            if (_ui.LastStandaloneCompactionAttempted)
+                _ui.Error("context compaction failed or produced no summary; session history was left unchanged.");
+            else
+                _ui.Info("Nothing to compact — not enough messages in the active session.");
+            return;
+        }
+
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <c>/compact clear</c>: archives the active context as a <c>pre-clear</c> snapshot and empties
+    /// it, keeping the managed session, artifacts and checkpoint history. An archive failure
+    /// aborts the clear. Without managed history nothing can be archived, so the (irreversible)
+    /// clear needs a single-key confirmation.
+    /// </summary>
+    private async Task HandleCompactClearAsync(CancellationToken ct)
+    {
+        var active = _sessions.Active;
+        if (active is null)
+        {
+            _ui.Error("there is no active managed session.");
+            return;
+        }
+
+        if (active.Session.MessageHistory.Count == 0)
+        {
+            _ui.ContextCleared(new SessionClearResult(false, 0, 0, null, null));
+            return;
+        }
+
+        if (!_sessions.HistoryEnabled)
+        {
+            if (!_canPromptInteractively())
+            {
+                _ui.Error("/compact clear without session history cannot be undone and requires an interactive terminal for its single-key confirmation.");
+                return;
+            }
+            if (!ConsoleUi.AskConfirmation(
+                    _ui.RenderConsole,
+                    "Clear the context? It is not archived in --no-session-history mode.",
+                    _readPruneKey))
+            {
+                _ui.Info("Clear cancelled.");
+                return;
+            }
+        }
+
+        SessionClearResult? result = null;
+        await RunAsync(async () =>
+        {
+            result = await _sessions.ClearContextAsync(active.Session, ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        if (result is null)
+            return;
+
+        _ui.ContextCleared(result);
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Dispatches <c>/session</c> and its <c>open</c>, <c>rename</c>, <c>list</c>, <c>path</c>,
     /// <c>artifacts</c>, <c>checkpoints</c> and <c>prune</c> verbs.
     /// </summary>
@@ -83,11 +207,14 @@ internal sealed class SessionCommandHandler(
                     _ui.Error("there is no active managed session.");
                     return;
                 }
+                var live = _settings?.Current;
                 _ui.ShowSessionStats(
                     active.Session,
-                    _contextTokens,
+                    live is { ContextTokensIsDefault: false } ? live.MaxContextTokens : _contextTokens,
                     ConsoleUi.DefaultCompactionThreshold,
-                    active.Info);
+                    active.Info,
+                    model: live?.DisplayModel,
+                    reasoning: live is null ? null : RuntimeModelSettings.FormatReasoning(live.Reasoning));
                 return;
 
             case "open":

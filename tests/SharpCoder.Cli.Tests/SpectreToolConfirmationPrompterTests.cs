@@ -262,6 +262,25 @@ public class SpectreToolConfirmationPrompterTests
         Assert.Equal(2, fenceCount);
     }
 
+    [Fact]
+    public async Task AskAsync_ArtifactEdit_ShowsFullArgumentsWithoutRedaction()
+    {
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(console, _ => Key(null));
+
+        await prompter.AskAsync(
+            ContextFor(
+                SessionArtifactTools.EditToolName,
+                ("path", "notes.md"),
+                ("oldString", "BEFORE_TEXT"),
+                ("newString", "AFTER_TEXT")),
+            TestContext.Current.CancellationToken);
+
+        Assert.Contains("notes.md", console.Output, StringComparison.Ordinal);
+        Assert.Contains("BEFORE_TEXT", console.Output, StringComparison.Ordinal);
+        Assert.Contains("AFTER_TEXT", console.Output, StringComparison.Ordinal);
+    }
+
     private sealed class ThrowingPrompter : IToolConfirmationPrompter
     {
         public Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct) =>

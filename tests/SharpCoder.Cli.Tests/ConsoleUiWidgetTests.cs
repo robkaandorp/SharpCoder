@@ -142,6 +142,44 @@ public class ConsoleUiWidgetTests
     }
 
     [Fact]
+    public void ShowResult_StartsWithBlankLineAndGreyRuleBeforeStatusAndStats()
+    {
+        var console = TestConsoleFactory.Create(width: 60);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var session = SharpCoder.AgentSession.Create("result-session");
+        var result = new SharpCoder.AgentResult { Status = "Success", Message = "done", ModelId = "test/model", ToolCallCount = 1 };
+
+        ui.ShowResult(result, session);
+
+        var lines = console.Output.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        // Blank line, full-width dark grey rule, then the three outcome rows and one trailing blank line.
+        Assert.Equal(string.Empty, lines[0]);
+        Assert.Equal(new string('─', 60), lines[1]);
+        Assert.Contains("✓ Success", lines[2], StringComparison.Ordinal);
+        Assert.Contains("model: test/model", lines[2], StringComparison.Ordinal);
+        Assert.StartsWith("turn: in", lines[3], StringComparison.Ordinal);
+        Assert.Contains("1 tool call(s)", lines[3], StringComparison.Ordinal);
+        Assert.StartsWith("session: in", lines[4], StringComparison.Ordinal);
+        Assert.Equal(string.Empty, lines[5]);
+    }
+
+    [Fact]
+    public void ShowResult_NonSuccess_OutcomeIsAlsoSeparatedByRule()
+    {
+        var console = TestConsoleFactory.Create(width: 40);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var session = SharpCoder.AgentSession.Create("result-session");
+
+        ui.ShowResult(new SharpCoder.AgentResult { Status = "Failed", Message = "boom" }, session);
+
+        var lines = console.Output.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        Assert.Equal(string.Empty, lines[0]);
+        Assert.Equal(new string('─', 40), lines[1]);
+        Assert.Contains("✗ Failed", lines[2], StringComparison.Ordinal);
+        Assert.Contains("boom", lines[3], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Warning_WritesPlainStderrWidgetAndLeavesRenderedOutputUntouched()
     {
         using var diagnostics = new StringWriter();

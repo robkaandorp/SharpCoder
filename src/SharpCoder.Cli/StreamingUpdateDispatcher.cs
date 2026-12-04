@@ -48,10 +48,6 @@ internal sealed class StreamingUpdateDispatcher
     {
         if (update is null) throw new ArgumentNullException(nameof(update));
 
-        // Provider waits, compaction, and tool execution can all happen between stream
-        // updates. Start a fresh idle period for the next wait; each event-specific case
-        // below clears an active spinner before rendering its own output.
-        NoteWaiting(_clock());
         switch (update.Kind)
         {
             case StreamingUpdateKind.TextDelta when update.Text is { Length: > 0 } text:
@@ -118,15 +114,15 @@ internal sealed class StreamingUpdateDispatcher
         _expectingLegacyResultLine = false;
         ReceivedText = true;
         _writer.Append(text);
-        // A buffering markdown writer may emit no widget for this delta. Retire
-        // any pause it caused, preserving the idle timer started by NoteText.
-        NoteWaiting();
+        // If the markdown writer paused to render a completed block, immediately resume the
+        // solid thinking bar beneath it (preserving elapsed time) or re-arm the legacy spinner.
+        NoteWaiting(preserveElapsed: true);
     }
 
-    private void NoteWaiting(DateTimeOffset? now = null)
+    private void NoteWaiting(DateTimeOffset? now = null, bool preserveElapsed = false)
     {
         lock (_outputGate)
-            _status.NoteWaiting(now);
+            _status.NoteWaiting(now, preserveElapsed);
     }
 
     private void PauseStatus(bool restartIdle = false)

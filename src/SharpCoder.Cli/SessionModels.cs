@@ -131,6 +131,19 @@ internal sealed record SessionCheckpointEntry(
     int? ReductionPercent,
     string? Error);
 
+/// <summary>
+/// Outcome of <c>/compact clear</c>. <see cref="Cleared"/> is <see langword="false"/> only when the
+/// context was already empty. <see cref="File"/> (relative, <c>context/NNNNNN-pre-clear.json</c>) and
+/// <see cref="Number"/> are <see langword="null"/> when nothing was archived
+/// (<c>--no-session-history</c>).
+/// </summary>
+internal sealed record SessionClearResult(
+    bool Cleared,
+    int MessagesBefore,
+    long TokensBefore,
+    int? Number,
+    string? File);
+
 /// <summary>Bounded checkpoint listing plus warnings for skipped metadata or truncated output.</summary>
 internal sealed record SessionCheckpointListResult(
     IReadOnlyList<SessionCheckpointEntry> Checkpoints,

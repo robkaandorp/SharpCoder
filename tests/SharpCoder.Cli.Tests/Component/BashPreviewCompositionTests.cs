@@ -88,7 +88,7 @@ public class BashPreviewCompositionTests
 
         Assert.Contains("tool authorization: execute_bash_command", promptConsole.Output);
         Assert.Contains("\x1b[38;5;11m", pausedOutput); // initial busy state was colored
-        Assert.Contains(new string(' ', 40), pausedOutput); // both rows erased for the prompt
+        Assert.Contains("\x1b[2K\x1b[0m\x1b[1B\r\x1b[2K\x1b[0m\x1b[1A\r", pausedOutput); // both rows erased for the prompt
 
         // Explicit ticks while the prompt is open must not repaint the reserved rows.
         for (var i = 0; i < 10; i++)

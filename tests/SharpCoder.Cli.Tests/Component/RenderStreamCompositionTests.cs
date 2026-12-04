@@ -217,8 +217,8 @@ public class RenderStreamCompositionTests
             LongBufferedScript(clock, TestContext.Current.CancellationToken),
             TestContext.Current.CancellationToken);
 
-        Assert.Contains("… generating 600 chars · 0s", console.Output);
-        Assert.Contains("… generating 1,200 chars · 0s", console.Output);
+        Assert.Contains("… generating 600 chars · 0ms", console.Output);
+        Assert.Contains("… generating 1,200 chars · 0ms", console.Output);
         Assert.Contains("… generating 1,800 chars · 1s", console.Output);
         Assert.Contains("… generating 2,400 chars · 1s", console.Output);
         Assert.Equal(1, CountOccurrences(console.Output, "long response"));
@@ -245,7 +245,7 @@ public class RenderStreamCompositionTests
             TestContext.Current.CancellationToken);
 
         var output = console.Output;
-        Assert.Contains("… generating 10 chars · 0s", output);
+        Assert.Contains("… generating 10 chars · 0ms", output);
         Assert.Contains("↻ compacting context…", output);
         Assert.Contains("context compacted", output);
         Assert.Contains("compacted 8 → 2 messages", output);

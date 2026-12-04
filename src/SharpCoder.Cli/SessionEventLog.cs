@@ -6,7 +6,10 @@ namespace SharpCoder.Cli;
 /// <summary>Metadata-only row appended to <c>checkpoints.jsonl</c>.</summary>
 internal sealed class CheckpointRecord
 {
-    /// <summary><c>initial</c>, <c>pending</c>, <c>compacted</c>, <c>aborted</c> or <c>fork-source</c>.</summary>
+    /// <summary>
+    /// <c>initial</c>, <c>pending</c>, <c>compacted</c>, <c>aborted</c>, <c>fork-source</c> or
+    /// <c>cleared</c> (a <c>/compact clear</c>, which has no <c>pending</c> row).
+    /// </summary>
     public string Kind { get; set; } = string.Empty;
 
     public DateTimeOffset TimestampUtc { get; set; }

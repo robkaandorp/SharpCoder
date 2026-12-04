@@ -44,6 +44,11 @@ public class CompactToolInProgressTests
     [InlineData("read_file", "filePath", "src/SlowTool.cs", "Read", "SlowTool.cs")]
     [InlineData("grep", "pattern", "FlushPending", "Grep", "FlushPending")]
     [InlineData("web_fetch", "url", "https://example.com/a", "Fetch", "https://example.com/a")]
+    [InlineData(SessionArtifactTools.ReadToolName, "path", "nested/notes.md", "Artifact Read", "notes.md")]
+    [InlineData(SessionArtifactTools.WriteToolName, "path", "nested/plan.md", "Artifact Write", "plan.md")]
+    [InlineData(SessionArtifactTools.EditToolName, "path", "nested/plan.md", "Artifact Edit", "plan.md")]
+    [InlineData(SessionArtifactTools.DeleteToolName, "path", "nested/old.md", "Artifact Delete", "old.md")]
+    [InlineData(SessionArtifactTools.SearchToolName, "query", "compaction", "History Search", "compaction")]
     public void Started_UsesStyledCompactPreview(
         string name, string key, string value, string label, string subject)
     {
@@ -107,7 +112,7 @@ public class CompactToolInProgressTests
         });
 
         var final = console.Output[initialLength..];
-        Assert.Contains(new string(' ', 40), final); // transient row erased
+        Assert.Contains("\x1b[2K", final); // transient row erased via ANSI
         Assert.Equal(1, CountOccurrences(final, "✓"));
         Assert.Equal(1, CountOccurrences(final, "Read"));
         Assert.DoesNotContain("running", final);
@@ -177,6 +182,19 @@ public class CompactToolInProgressTests
         Assert.EndsWith("running", line.Plain);
         Assert.Contains("Read", line.Markup);
         Assert.Contains("SlowTool.cs", line.Markup);
+    }
+
+    [Fact]
+    public void BusyLine_UsesCompactElapsedFormatForSubSecondAndMultiMinuteCalls()
+    {
+        var start = new CompactToolStart("Artifact Read", CompactSubject.Path("nested/plan.md"));
+
+        var subSecond = CompactToolLineFormatter.Busy(TimeSpan.FromMilliseconds(820), start, 100, "⠋");
+        var multiMinute = CompactToolLineFormatter.Busy(TimeSpan.FromSeconds(124), start, 100, "⠋");
+
+        Assert.Contains("820ms · running", subSecond.Plain, StringComparison.Ordinal);
+        Assert.Contains("2m4s · running", multiMinute.Plain, StringComparison.Ordinal);
+        Assert.DoesNotContain("124s", multiMinute.Plain, StringComparison.Ordinal);
     }
 
     private static int CountOccurrences(string haystack, string needle)

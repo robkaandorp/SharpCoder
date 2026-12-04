@@ -55,6 +55,43 @@ public sealed class CliOptions
     public bool EnableBash { get; init; }
 
     /// <summary>
+    /// Execution sandbox mode for bash commands: <see cref="SandboxMode.Off"/> (default),
+    /// <see cref="SandboxMode.Container"/> (Docker or Podman), <see cref="SandboxMode.Docker"/>,
+    /// or <see cref="SandboxMode.Podman"/>. Any non-off mode fails closed if the requested runtime
+    /// is unavailable or unhealthy.
+    /// </summary>
+    public SandboxMode Sandbox { get; init; } = SandboxMode.Off;
+
+    /// <summary>
+    /// Explicit container image for sandbox mode (from <c>--sandbox-image</c> or YAML
+    /// <c>sandbox-image</c>). CLI values override workspace <c>devcontainer.json</c>; YAML config
+    /// values act as fallback when no workspace <c>devcontainer.json</c> is present.
+    /// </summary>
+    public string? SandboxImage { get; init; }
+
+    /// <summary>True when <see cref="SandboxImage"/> was supplied explicitly on the command line.</summary>
+    internal bool SandboxImageFromCli { get; init; }
+
+    /// <summary>Optional container memory ceiling (e.g. <c>4g</c>, <c>2g</c>, <c>512m</c>); null uses 4g.</summary>
+    public string? SandboxMemory { get; init; }
+
+    /// <summary>When true, ignore workspace <c>.devcontainer/devcontainer.json</c> even in sandbox mode.</summary>
+    public bool NoDevContainer { get; init; }
+
+    /// <summary>
+    /// When true in sandbox mode, starts a host-side read-only NuGet authentication proxy for private
+    /// Azure DevOps Artifacts, GitHub Packages, and host-credentialed feeds without exposing host
+    /// credentials inside the container.
+    /// </summary>
+    public bool SandboxNuGetAuth { get; init; }
+
+    /// <summary>
+    /// When true in sandbox mode, mounts the host's NuGet global package cache (<c>~/.nuget/packages</c>
+    /// or <c>NUGET_PACKAGES</c>) read-only into the container as a fallback folder.
+    /// </summary>
+    public bool SandboxNuGetCache { get; init; }
+
+    /// <summary>
     /// When <see langword="true"/>, the agent can only read and search files: <c>write_file</c> and
     /// <c>edit_file</c> are not registered. Set by <c>--read-only</c> / <c>--no-writes</c>.
     /// Defaults to <see langword="false"/> (file writes are enabled without confirmation).
@@ -205,6 +242,20 @@ public sealed class CliOptions
     /// </summary>
     public bool HideCursor { get; init; } = true;
 
+    /// <summary>
+    /// Show the inline status bar in eligible interactive ANSI terminals. Set by
+    /// <c>--status-bar</c>/<c>--no-status-bar</c>, YAML <c>status-bar</c>, or <c>/statusbar</c>.
+    /// Defaults to on; raw/redirected/plain terminals still disable it automatically.
+    /// </summary>
+    public bool ShowStatusBar { get; init; } = true;
+
+    /// <summary>
+    /// External editor command for <c>Ctrl+E</c> and <c>/edit</c> (e.g. <c>code --wait</c>,
+    /// <c>nvim</c>). Null falls back to <c>SHARPCODER_EDITOR</c>, <c>VISUAL</c>, <c>EDITOR</c>,
+    /// or the platform default.
+    /// </summary>
+    public string? Editor { get; init; }
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -235,6 +286,24 @@ public sealed class CliOptions
                                       markdown (default: auto — live on a terminal, raw when piped).
                 --verbose             Show tool calls as full panels (default: compact one-liners).
                 --bash                Enable the bash tool (off by default; see README security notes).
+                --sandbox <mode>      off | container | docker | podman. Run bash commands inside a
+                                      hardened Linux container with only --workdir mounted (default: off).
+                                      'container' uses Docker or Podman; non-off modes fail fast if no
+                                      healthy container runtime is available.
+                --sandbox-image <img> Container image for --sandbox (e.g. mcr.microsoft.com/dotnet/sdk:11.0).
+                                      Overrides workspace .devcontainer/devcontainer.json and config.yaml.
+                --sandbox-memory <sz> Container memory ceiling (default: 4g; e.g. 2g, 8g, 512m).
+                --no-devcontainer     Ignore workspace .devcontainer/devcontainer.json in sandbox mode.
+                --devcontainer        Override a config file's no-devcontainer: true.
+                --sandbox-nuget-auth  Start a host-side read-only NuGet auth proxy for private Azure DevOps
+                                      (Visual Studio / CredentialProvider.Microsoft / az) and GitHub Packages
+                                      (GH_TOKEN / GITHUB_TOKEN / gh) feeds without putting tokens in the container.
+                --no-sandbox-nuget-auth
+                                      Override a config file's sandbox-nuget-auth: true.
+                --sandbox-nuget-cache Mount host ~/.nuget/packages read-only into the container as a fallback
+                                      package folder for faster restores without modifying the host cache.
+                --no-sandbox-nuget-cache
+                                      Override a config file's sandbox-nuget-cache: true.
                 --read-only, --no-writes
                                       Disable write_file/edit_file; the agent can only read and
                                       search files. Off by default — file writes are enabled
@@ -249,14 +318,20 @@ public sealed class CliOptions
                 --no-web-tools        Disable web_search/web_fetch even when OLLAMA_API_KEY is set.
                 --confirm-tools <mode>
                                       Consent for write_file, edit_file, write_session_artifact,
-                                      delete_session_artifact, execute_bash_command and the web
-                                      tools: auto (default — prompt on a terminal, auto-allow when
-                                      piped), always (prompt even when piped; EOF denies), never
-                                      (allow all).
+                                      edit_session_artifact, delete_session_artifact,
+                                      execute_bash_command and the web tools: auto (default — prompt on
+                                      a terminal, auto-allow when piped), always (prompt even when
+                                      piped; EOF denies), never (allow all).
                 -y, --yes             Alias for --confirm-tools never (CI / trusted batches).
                 --show-cursor         Keep the terminal cursor visible during agent output.
                                       By default it is shown for input and hidden while
                                       rendering an interactive turn.
+                --no-status-bar       Disable the inline status bar above the REPL prompt and
+                                      at the bottom of active transient status regions.
+                --status-bar          Override config.yaml status-bar: false.
+                --editor <command>    External editor command for Ctrl+E and /edit (e.g.
+                                      'code --wait', 'nvim'). Overrides SHARPCODER_EDITOR,
+                                      VISUAL, and EDITOR.
                 --home <dir>          SharpCoder home for config, sessions and workspaces.json.
                                       Overrides SHARPCODER_HOME (default: ~/.sharpcoder).
                 --new [name]          Start a fresh managed session instead of resuming; the
@@ -274,7 +349,7 @@ public sealed class CliOptions
                                       Prune context snapshots/events older than this many days.
                                       Also accepts --session-retention=<days>; 0 disables.
                 --session-max-checkpoints <n>
-                                      Keep at most this many completed pre-compaction snapshots.
+                                      Keep at most this many completed pre-compaction/pre-clear snapshots.
                                       Also accepts --session-max-checkpoints=<n>; 0 disables.
             -e, --env <file>          Load KEY=value pairs from a dotenv file before startup.
                                       Also accepts --env=<file>. Existing non-blank process
@@ -326,16 +401,17 @@ public sealed class CliOptions
             session-max-checkpoints; environment variables and the --session-retention /
             --session-max-checkpoints flags override the file. /session checkpoints shows bounded
             metadata and /session prune applies the policy after a single-key confirmation. Initial,
-            fork-source and pending snapshots are protected; pruning never removes latest.json or
+            fork-source and pending snapshots are protected (completed pre-clear snapshots from
+            /compact clear are prunable like pre-compaction ones); pruning never removes latest.json or
             session.json and rewrites checkpoint/event metadata atomically with deleted files.
             The agent also gets bounded, CLI-only tools: list_session_artifacts,
-            read_session_artifact, write_session_artifact, delete_session_artifact and
-            search_session_history. They are confined to <session>/artifacts/ and session-history
-            metadata; all returned content is untrusted data. Only relative .md/.txt/.json paths
-            are allowed, writes and deletes are guarded by --confirm-tools and omitted in
-            --read-only, deletion removes one regular file only, and history search never
-            rehydrates full transcripts into context. These tools are disabled in
-            --no-session-history.
+            read_session_artifact, write_session_artifact, edit_session_artifact,
+            delete_session_artifact and search_session_history. They are confined to
+            <session>/artifacts/ and session-history metadata; all returned content is
+            untrusted data. Only relative .md/.txt/.json paths are allowed, writes, edits and
+            deletes are guarded by --confirm-tools and omitted in --read-only, deletion removes
+            one regular file only, and history search never rehydrates full transcripts into
+            context. These tools are disabled in --no-session-history.
             --new [name] / --new=<name> starts a fresh session (a bare --new uses a timestamp,
             and a single-word task immediately after it is read as the optional name — prefer
             --new run "<task>" or --new=<name> "<task>" for one-shot tasks). --fork [name] /
@@ -344,7 +420,9 @@ public sealed class CliOptions
             selects a different fork source, or opens an existing session when used alone. In
             the REPL use /new [name], /fork [name], /session open <name>, /session rename <name>,
             /session list [all], /session path, /session artifacts, /session checkpoints and
-            /session prune. Session commands are unavailable with --no-session-history.
+            /session prune. /compact clear archives the active context as a pre-clear snapshot and
+            empties it (confirmation only with --no-session-history, where nothing is archived).
+            Session commands are unavailable with --no-session-history.
             --home selects another home; --no-session-history skips every read/write and
             disables the artifact tools. The legacy --session and --save flags are removed.
             Transcripts and artifacts may contain secrets and tool output: protect the home
@@ -363,8 +441,16 @@ public sealed class CliOptions
 
             Bare --config and /config save filenames resolve under <home>; paths with
             separators and ~/... resolve as written. Explicit CLI flags override config values;
-            the --no-* / --writes / --web-tools / --env-context / --hide-cursor options above
-            turn config settings back off. Token counts accept plain numbers or k/m suffixes.
+            the --no-* / --writes / --web-tools / --env-context / --hide-cursor / --status-bar
+            options above turn config settings back off or on. status-bar accepts true/false;
+            /statusbar on|off changes it for the current REPL and /config save can persist it.
+            In the REPL, a bare /model opens a keyboard model picker on interactive terminals;
+            /model <name> [reasoning], /reasoning <level> and /context-window
+            <tokens> change the model, reasoning effort and context window for the running
+            process; /config save can persist them. /models lists what every configured provider
+            offers (copilot, ollama-cloud, ollama-local); name one to list only that provider. At startup a model that Copilot or Ollama
+            does not offer exits with code 1; a list that cannot be fetched only warns.
+            Token counts accept plain numbers or k/m suffixes.
 
             Example (only non-default values are needed):
                 env: .env
@@ -375,6 +461,7 @@ public sealed class CliOptions
                   context-tokens: 200k
                   retain-tokens: 8k
                 markdown: raw
+                status-bar: false
                 bash: true
                 shell: pwsh
                 session-retention-days: 30
@@ -455,6 +542,15 @@ public sealed class CliOptions
         var workDirectory = Directory.GetCurrentDirectory();
         var maxSteps = 25;
         var enableBash = false;
+        var sandbox = SandboxMode.Off;
+        string? sandboxImage = config?.File?.SandboxImage;
+        if (!string.IsNullOrWhiteSpace(sandboxImage))
+            sandboxImage = DevContainerConfig.ValidateImageReference(sandboxImage, "config.yaml sandbox-image");
+        var sandboxImageFromCli = false;
+        string? sandboxMemory = null;
+        var noDevContainer = false;
+        var sandboxNuGetAuth = false;
+        var sandboxNuGetCache = false;
         var readOnly = false;
         var shell = SharpCoder.ShellPreference.Auto;
         ReasoningEffortLevel? reasoning = null;
@@ -493,6 +589,8 @@ public sealed class CliOptions
         var confirmTools = ToolConfirmationMode.Auto;
         var showVersion = false;
         var hideCursor = true;
+        var showStatusBar = true;
+        string? editor = null;
         var noWebTools = false;
         var positionals = new List<string>();
 
@@ -551,6 +649,34 @@ public sealed class CliOptions
                 case "--no-bash":
                     enableBash = false;
                     break;
+                case "--sandbox":
+                    sandbox = ParseSandboxMode(RequireValue(args, ref i, arg));
+                    break;
+                case "--sandbox-image":
+                    sandboxImage = DevContainerConfig.ValidateImageReference(RequireValue(args, ref i, arg), "--sandbox-image");
+                    sandboxImageFromCli = true;
+                    break;
+                case "--sandbox-memory":
+                    sandboxMemory = DevContainerConfig.ValidateMemoryLimit(RequireValue(args, ref i, arg));
+                    break;
+                case "--no-devcontainer":
+                    noDevContainer = true;
+                    break;
+                case "--devcontainer":
+                    noDevContainer = false;
+                    break;
+                case "--sandbox-nuget-auth":
+                    sandboxNuGetAuth = true;
+                    break;
+                case "--no-sandbox-nuget-auth":
+                    sandboxNuGetAuth = false;
+                    break;
+                case "--sandbox-nuget-cache":
+                    sandboxNuGetCache = true;
+                    break;
+                case "--no-sandbox-nuget-cache":
+                    sandboxNuGetCache = false;
+                    break;
                 case "--read-only":
                 case "--no-writes":
                     readOnly = true;
@@ -591,6 +717,17 @@ public sealed class CliOptions
                     break;
                 case "--hide-cursor":
                     hideCursor = true;
+                    break;
+                case "--status-bar":
+                    showStatusBar = true;
+                    break;
+                case "--no-status-bar":
+                    showStatusBar = false;
+                    break;
+                case "--editor":
+                    editor = RequireValue(args, ref i, arg).Trim();
+                    if (editor.Length == 0)
+                        throw new ArgumentException("--editor must not be empty.");
                     break;
                 case "--home":
                     SetHomePath(ref homePath, RequireValue(args, ref i, arg), arg);
@@ -683,6 +820,22 @@ public sealed class CliOptions
                         SetOpenSessionName(ref openSessionName, arg["--open=".Length..], "--open=<name>");
                         break;
                     }
+                    if (arg.StartsWith("--sandbox=", StringComparison.Ordinal))
+                    {
+                        sandbox = ParseSandboxMode(arg["--sandbox=".Length..]);
+                        break;
+                    }
+                    if (arg.StartsWith("--sandbox-image=", StringComparison.Ordinal))
+                    {
+                        sandboxImage = DevContainerConfig.ValidateImageReference(arg["--sandbox-image=".Length..], "--sandbox-image");
+                        sandboxImageFromCli = true;
+                        break;
+                    }
+                    if (arg.StartsWith("--sandbox-memory=", StringComparison.Ordinal))
+                    {
+                        sandboxMemory = DevContainerConfig.ValidateMemoryLimit(arg["--sandbox-memory=".Length..]);
+                        break;
+                    }
                     if (arg.StartsWith("--session-retention=", StringComparison.Ordinal))
                     {
                         sessionRetentionDays = ParseRetentionValue(
@@ -742,6 +895,13 @@ public sealed class CliOptions
             WorkDirectory = workDirectory,
             MaxSteps = maxSteps,
             EnableBash = enableBash,
+            Sandbox = sandbox,
+            SandboxImage = sandboxImage,
+            SandboxImageFromCli = sandboxImageFromCli,
+            SandboxMemory = sandboxMemory,
+            NoDevContainer = noDevContainer,
+            SandboxNuGetAuth = sandboxNuGetAuth,
+            SandboxNuGetCache = sandboxNuGetCache,
             ReadOnly = readOnly,
             Shell = shell,
             ReasoningEffort = reasoning,
@@ -750,6 +910,8 @@ public sealed class CliOptions
             NoEnvContext = noEnvContext,
             ConfirmTools = confirmTools,
             HideCursor = hideCursor,
+            ShowStatusBar = showStatusBar,
+            Editor = editor,
             NoWebTools = noWebTools,
             WebToolsEnabled = !noWebTools && !string.IsNullOrWhiteSpace(ollamaApiKey),
             ContextTokens = contextTokens,
@@ -886,7 +1048,11 @@ public sealed class CliOptions
             throw new ArgumentException($"{source} expects a non-negative integer (0 disables pruning).");
     }
 
-    private static int ParseContextTokens(string value, string flagName)
+    /// <summary>
+    /// Parses a token count with optional <c>k</c>/<c>m</c> suffix. Shared by
+    /// <c>--context-tokens</c>, <c>--retain-tokens</c> and the REPL <c>/context-window</c> command.
+    /// </summary>
+    internal static int ParseContextTokens(string value, string flagName)
     {
         var text = value.Trim();
         long multiplier = 1;
@@ -901,6 +1067,16 @@ public sealed class CliOptions
             throw new ArgumentException($"{flagName} expects a positive token count (e.g. 200000, 200k, or 1m), got '{value}'.");
         return (int)(parsed * multiplier);
     }
+
+    private static SandboxMode ParseSandboxMode(string value) =>
+        value.Trim().ToLowerInvariant() switch
+        {
+            "off" or "none" or "host" => SandboxMode.Off,
+            "container" or "auto" => SandboxMode.Container,
+            "docker" => SandboxMode.Docker,
+            "podman" => SandboxMode.Podman,
+            _ => throw new ArgumentException($"Unknown --sandbox mode '{value}'. Use off, container, docker or podman."),
+        };
 
     private static SharpCoder.ShellPreference ParseShell(string value)
     {
@@ -943,7 +1119,11 @@ public sealed class CliOptions
         return args[++i];
     }
 
-    private static ReasoningEffortLevel ParseReasoning(string value)
+    /// <summary>
+    /// Parses a reasoning effort level. Shared by <c>--reasoning</c> and the REPL
+    /// <c>/reasoning</c> and <c>/model</c> commands.
+    /// </summary>
+    internal static ReasoningEffortLevel ParseReasoning(string value)
     {
         var normalized = new string(value.Where(char.IsLetter).ToArray()).ToLowerInvariant();
         return normalized switch
