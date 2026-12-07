@@ -230,6 +230,7 @@ internal sealed class SessionCommandHandler(
                     await FinalizeCurrentAsync(ct).ConfigureAwait(false);
                     var opened = await _sessions.OpenAsync(rest, ct).ConfigureAwait(false);
                     _ui.SessionActive(opened.Info, opened.Session);
+                    _ui.ShowRecentHistory(opened.Session, leadingBlankLine: true);
                 }).ConfigureAwait(false);
                 return;
 

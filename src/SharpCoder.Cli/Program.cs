@@ -286,6 +286,10 @@ internal static class Program
         StatusBarSnapshotCache statusBarCache,
         ConsoleReplKeySource keySource)
     {
+        // Show the trailing viewport of an existing conversation so resuming looks like where
+        // the user left off (suppressed automatically in --raw / redirected output and empty sessions).
+        ui.ShowRecentHistory(sessions.Active?.Session);
+
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
         if (options.Task is { Length: > 0 } initial)
         {
@@ -310,6 +314,8 @@ internal static class Program
         SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
         var replHistory = new ReplHistory();
+        replHistory.SeedFromSession(sessions.Active?.Session);
+        var activeSessionId = sessions.Active?.Session.SessionId;
         Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
             ExternalEditorLauncher.EditAsync(
                 initial,
@@ -426,6 +432,12 @@ internal static class Program
                     if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands)
                             .ConfigureAwait(false))
                         break;
+                    var currentSessionId = sessions.Active?.Session.SessionId;
+                    if (!string.Equals(currentSessionId, activeSessionId, StringComparison.Ordinal))
+                    {
+                        activeSessionId = currentSessionId;
+                        replHistory.SeedFromSession(sessions.Active?.Session);
+                    }
                     if (SlashCommandMayAffectStatusBar(input))
                         statusBarCache.MarkDirty();
                     continue;

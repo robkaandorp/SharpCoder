@@ -127,6 +127,24 @@ public class SessionCommandHandlerTests
     }
 
     [Fact]
+    public async Task HandleSessionAsync_Open_ReplaysRecentHistoryWhenSessionHasMessages()
+    {
+        using var harness = new Harness();
+        harness.Ui.MarkdownMode = MarkdownMode.Live;
+        var first = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var firstName = first.Info.Name!;
+        first.Session.MessageHistory.Add(new ChatMessage(ChatRole.User, "Check the release pipeline"));
+        first.Session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "The release pipeline looks healthy."));
+
+        await harness.Handler.HandleNewAsync("other", TestContext.Current.CancellationToken);
+        await harness.Handler.HandleSessionAsync($"open {firstName}", TestContext.Current.CancellationToken);
+
+        Assert.Contains("resumed · 1 turn", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("Check the release pipeline", harness.Console.Output, StringComparison.Ordinal);
+        Assert.Contains("The release pipeline looks healthy.", harness.Console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task HandleSessionAsync_Rename_UpdatesFolderAndReportsResult()
     {
         using var harness = new Harness();

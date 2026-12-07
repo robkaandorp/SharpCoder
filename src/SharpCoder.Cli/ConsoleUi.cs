@@ -365,6 +365,88 @@ public sealed class ConsoleUi
             $"id [dim]{Markup.Escape(session.SessionId)}[/], folder [dim]{folder}[/]");
     }
 
+    /// <summary>
+    /// Replays the trailing viewport (~1.5 screens, always at least the most recent turn) of an
+    /// existing session's chat history using the live REPL look (dark-navy <c>❯ </c> user prompt
+    /// bars, compact <c>🔧</c> tool lines, rendered Markdown replies, and compaction dividers).
+    /// Suppressed in raw/redirected mode and when the session has no displayable turns.
+    /// </summary>
+    internal void ShowRecentHistory(AgentSession? session, bool leadingBlankLine = false)
+    {
+        if (session is null || session.MessageHistory.Count == 0)
+            return;
+
+        var effectiveMode = EffectiveMarkdownMode(RenderConsole);
+        if (effectiveMode == MarkdownMode.Raw)
+            return;
+
+        var turns = SessionHistoryReplay.ExtractTurns(session.MessageHistory);
+        if (turns.Count == 0)
+            return;
+
+        var width = Math.Max(40, RenderConsole.Profile.Width);
+        var targetRows = SessionHistoryReplay.ComputeTargetRows(RenderConsole.Profile.Height);
+        var plan = SessionHistoryReplay.SelectTurns(turns, width, targetRows);
+        if (plan.SelectedTurns.Count == 0)
+            return;
+
+        if (leadingBlankLine)
+            SpectreWidgets.WriteBlankLine(RenderConsole);
+
+        SessionHistoryReplay.Render(RenderConsole, plan, WriteHistoricalUserPrompt);
+    }
+
+    private void WriteHistoricalUserPrompt(IReadOnlyList<SessionHistoryReplay.UserPromptLine> lines)
+    {
+        if (lines.Count == 0)
+            return;
+
+        lock (_turnOutputGate)
+        {
+            if (CanStyleReplInput)
+            {
+                var background = ReplInputBackground(RenderConsole.Profile.Capabilities.ColorSystem);
+                var rowWidth = Math.Max(1, RenderConsole.Profile.Width - 1);
+                var sb = new StringBuilder();
+                for (var i = 0; i < lines.Count; i++)
+                {
+                    var line = lines[i];
+                    var prefix = i == 0 ? "❯ " : "  ";
+                    var textWidth = ToolDisplayFormatters.CellWidth(prefix) + ToolDisplayFormatters.CellWidth(line.Text);
+                    var pad = Math.Max(0, rowWidth - textWidth);
+
+                    sb.Append(background);
+                    if (i == 0)
+                        sb.Append(ReplInputPromptForeground);
+                    sb.Append(prefix);
+                    sb.Append(AnsiReset);
+                    sb.Append(background);
+                    sb.Append(line.IsDimNote ? "\x1b[2;37m" : ReplInputTextForeground);
+                    sb.Append(line.Text);
+                    if (pad > 0)
+                        sb.Append(' ', pad);
+                    sb.Append(AnsiReset);
+                    sb.Append(Environment.NewLine);
+                }
+
+                TerminalStatusWriter.WriteRaw(RenderConsole, sb.ToString());
+                SpectreWidgets.WriteBlankLine(RenderConsole);
+                return;
+            }
+
+            for (var i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                var escaped = Markup.Escape(line.Text);
+                var body = line.IsDimNote ? $"[dim]{escaped}[/]" : escaped;
+                var prefix = i == 0 ? "[green]❯[/] " : "  ";
+                SpectreWidgets.WriteMarkupLine(RenderConsole, prefix + body);
+            }
+
+            SpectreWidgets.WriteBlankLine(RenderConsole);
+        }
+    }
+
     private static string FormatSandboxConfigurationRow(ContainerSandboxInfo sandbox)
     {
         var details = new List<string>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.Extensions.AI;
 
 namespace SharpCoder.Cli;
 
@@ -93,5 +94,24 @@ internal sealed class ReplHistory
     {
         _cursor = -1;
         _savedDraft = string.Empty;
+    }
+
+    /// <summary>Replaces the recorded prompt history with user turns from <paramref name="session"/>.</summary>
+    public void SeedFromSession(AgentSession? session)
+    {
+        _entries.Clear();
+        ResetNavigation();
+        if (session is null || session.MessageHistory.Count == 0)
+            return;
+
+        foreach (var message in session.MessageHistory)
+        {
+            if (message is null || message.Role != ChatRole.User)
+                continue;
+
+            var text = message.Text?.Trim();
+            if (!string.IsNullOrWhiteSpace(text))
+                Record(text);
+        }
     }
 }

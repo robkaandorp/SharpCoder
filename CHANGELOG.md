@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **CLI startup recent-history replay** — when resuming an interactive `chat` session (or switching via `/session open <name>`) that already has conversation history, the CLI now replays the trailing viewport (~1.5 terminal screens, always at least the most recent full turn) before the REPL prompt so the screen looks like where you left off at `/exit`. Reconstructed directly from `AgentSession.MessageHistory` using the live REPL look: dark-navy `❯ ` user prompt bars (plain `❯ ` on non-ANSI terminals, control-character sanitized, long prompts capped with `+N more lines`), compact `🔧` tool-call rows (including Bash commands/exit statuses and `ask_user` answers, collapsing huge tool bursts > 15 calls to the tail), full rendered Markdown assistant replies, and cyan `↻ context compacted` dividers. Also seeds REPL `↑` prompt history from the active session's user turns (and refreshes it on session switches). Suppressed automatically in one-shot `run`, `--raw`, redirected stdout, and empty sessions. CLI-only (`SessionHistoryReplay`, `ConsoleUi.ShowRecentHistory`, `ReplHistory.SeedFromSession`); no core or provider library change.
+
 ## [0.27.0] — 2026-12-04
 
 ### Added
