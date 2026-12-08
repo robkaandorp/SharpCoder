@@ -21,6 +21,8 @@ internal sealed class ConfigManager
     private readonly Func<bool> _canPromptInteractively;
     private readonly Func<char?> _readCreateFolderKey;
     private readonly RuntimeModelSettings? _settings;
+    private readonly bool? _cliSubAgentsEnabled;
+    private readonly InputOwnershipGate? _inputOwnership;
     private string _activePath;
     private bool _configFileLoaded;
 
@@ -38,15 +40,18 @@ internal sealed class ConfigManager
         Func<string, bool>? confirmCreateFolder = null,
         Func<bool>? canPromptInteractively = null,
         Func<char?>? readCreateFolderKey = null,
-        RuntimeModelSettings? settings = null)
+        RuntimeModelSettings? settings = null,
+        InputOwnershipGate? inputOwnership = null)
     {
         _options = options;
         _ui = ui;
         _settings = settings;
+        _inputOwnership = inputOwnership ?? ui.InputOwnership;
         _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
         _cliKeys = ScanCommandLineKeys(args);
+        _cliSubAgentsEnabled = ScanSubAgentsEnabled(args);
         _resolveSavePath = resolveSavePath ??
             (path => ConfigFile.ResolveConfigPath(path, options.HomePath));
         _confirmCreateFolder = confirmCreateFolder ?? ConfirmCreateFolder;
@@ -132,6 +137,46 @@ internal sealed class ConfigManager
         AddSetting(table, "confirm-tools", _options.ConfirmTools.ToString().ToLowerInvariant(), "confirm-tools");
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
         AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
+        var subAgents = _options.SubAgents;
+        AddSetting(table, "sub-agents", subAgents.Enabled
+            ? (subAgents.Models.Count == 0
+                ? "on [dim](main model)[/]"
+                : $"on [dim]({subAgents.Models.Count} model(s))[/]")
+            : "[dim]off[/]", "sub-agents.enabled");
+        if (subAgents.Enabled || subAgents.Models.Count > 0)
+        {
+            AddSetting(table, "sub-agents.models", subAgents.Models.Count == 0
+                ? "[dim]none (uses main model)[/]"
+                : Markup.Escape(string.Join(", ", subAgents.Models.Select(m => m.Id))),
+                "sub-agents.models");
+            AddSetting(table, "sub-agents.max-concurrent", subAgents.MaxConcurrent.ToString(),
+                "sub-agents.max-concurrent");
+            AddSetting(table, "sub-agents.timeouts",
+                $"default {subAgents.DefaultTimeout.TotalSeconds:0}s · max {subAgents.MaxTimeout.TotalSeconds:0}s",
+                "sub-agents.default-timeout");
+            AddSetting(table, "sub-agents.max-steps", subAgents.MaxSteps.ToString(),
+                "sub-agents.max-steps");
+            if (subAgents.Models.Count > 0)
+            {
+                foreach (var profile in subAgents.Models)
+                {
+                    var overrides = new List<string>();
+                    if (profile.ReasoningEffort is { } effort)
+                        overrides.Add($"reasoning {RuntimeModelSettings.FormatReasoning(effort)}");
+                    if (profile.MaxSteps is { } maxSteps)
+                        overrides.Add($"max-steps {maxSteps}");
+                    if (profile.ContextTokens is { } contextTokens)
+                        overrides.Add($"context-tokens {contextTokens:n0}");
+                    if (profile.RetainTokens is { } retainTokens)
+                        overrides.Add($"retain-tokens {retainTokens:n0}");
+                    if (profile.SupportsVision)
+                        overrides.Add("vision");
+                    var suffix = overrides.Count == 0 ? string.Empty : " [dim](" + string.Join(" · ", overrides) + ")[/]";
+                    AddSetting(table, $"sub-agent.{profile.Id}",
+                        Markup.Escape(profile.ModelName) + suffix, "sub-agents.models");
+                }
+            }
+        }
         AddSetting(table, "editor", _options.Editor is { } editorCmd
             ? Markup.Escape(editorCmd)
             : $"[dim]{Markup.Escape(ExternalEditorLauncher.ResolveEditorCommand(null))} (auto)[/]", "editor");
@@ -262,7 +307,48 @@ internal sealed class ConfigManager
         if (_options.SessionMaxCheckpoints is not null)
             file.SessionMaxCheckpoints = _options.SessionMaxCheckpoints;
 
+        var subAgents = _options.SubAgents;
+        if (_options.SubAgentsYaml is { } subAgentsYaml)
+        {
+            file.SubAgents = CloneSubAgents(subAgentsYaml);
+            if (_cliSubAgentsEnabled is { } cliEnabled)
+                file.SubAgents.Enabled = cliEnabled;
+        }
+        else if (subAgents.Enabled)
+        {
+            // --sub-agents enabled with no catalog: persist the activation only, not runtime
+            // defaults (those remain implicit and would just be noise in config.yaml).
+            file.SubAgents = new SubAgentsConfig { Enabled = true };
+        }
+
         return file;
+    }
+
+    private static SubAgentsConfig CloneSubAgents(SubAgentsConfig source)
+    {
+        var clone = new SubAgentsConfig
+        {
+            Enabled = source.Enabled,
+            MaxConcurrent = source.MaxConcurrent,
+            DefaultTimeoutSeconds = source.DefaultTimeoutSeconds,
+            MaxTimeoutSeconds = source.MaxTimeoutSeconds,
+            MaxSteps = source.MaxSteps
+        };
+        if (source.Models is { Count: > 0 })
+        {
+            clone.Models = source.Models.Select(m => new SubAgentModelConfig
+            {
+                Id = m.Id,
+                Name = m.Name,
+                Description = m.Description,
+                Reasoning = m.Reasoning,
+                MaxSteps = m.MaxSteps,
+                ContextTokens = m.ContextTokens,
+                RetainTokens = m.RetainTokens,
+                SupportsVision = m.SupportsVision
+            }).ToList();
+        }
+        return clone;
     }
 
     private void AddSetting(Table table, string key, string value, string sourceKey)
@@ -330,6 +416,7 @@ internal sealed class ConfigManager
         if (!_canPromptInteractively())
             throw new InvalidOperationException(
                 $"Config folder '{directory}' does not exist; create it or rerun interactively.");
+        using var inputLease = _inputOwnership?.EnterForeground();
         return AskCreateFolder(_ui.RenderConsole, directory, _readCreateFolderKey);
     }
 
@@ -373,6 +460,22 @@ internal sealed class ConfigManager
     internal static string CreateFolderPrompt(string directory) =>
         $"[yellow]?[/] Config folder [dim]{Markup.Escape(directory)}[/] does not exist. " +
         $"Create it? [dim]{Markup.Escape("[y/N]")}[/]";
+
+    /// <summary>
+    /// Last <c>--sub-agents</c>/<c>--no-sub-agents</c> on the command line, or null when neither
+    /// was passed. Used so <c>/config save</c> persists the CLI activation decision even when the
+    /// caller's <see cref="CliOptions.SubAgents"/> was built from the same args.
+    /// </summary>
+    private static bool? ScanSubAgentsEnabled(string[] args)
+    {
+        bool? enabled = null;
+        foreach (var arg in args)
+        {
+            if (arg == "--sub-agents") enabled = true;
+            else if (arg == "--no-sub-agents") enabled = false;
+        }
+        return enabled;
+    }
 
     private static HashSet<string> ScanCommandLineKeys(string[] args)
     {
@@ -511,6 +614,7 @@ internal sealed class ConfigManager
             "-y" or "--yes" => "confirm-tools",
             "--show-cursor" or "--hide-cursor" => "show-cursor",
             "--status-bar" or "--no-status-bar" => "status-bar",
+            "--sub-agents" or "--no-sub-agents" => "sub-agents.enabled",
             "--no-session-history" or "--session-history" => "no-session-history",
             _ => string.Empty,
         };

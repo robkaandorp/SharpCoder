@@ -85,10 +85,11 @@ public sealed class CodingAgent : IAsyncDisposable
     private static readonly HashSet<string> ReservedSubAgentToolNames =
         new HashSet<string>(StringComparer.Ordinal)
         {
-            "start_sub_agent", "await_sub_agents", "get_sub_agent_status", "list_sub_agent_models"
+            "start_sub_agent", "await_sub_agents", "get_sub_agent_status", "list_sub_agent_models",
+            "cancel_sub_agent"
         };
 
-    private static void ThrowOnReservedToolNames(IEnumerable<AITool> tools)
+    internal static void ThrowOnReservedToolNames(IEnumerable<AITool> tools)
     {
         foreach (var tool in tools)
         {
@@ -126,6 +127,9 @@ public sealed class CodingAgent : IAsyncDisposable
                 DefaultEnableFileWrites = source.DefaultEnableFileWrites,
                 DefaultEnableSkills = source.DefaultEnableSkills,
                 MaxSteps = source.MaxSteps,
+                AutoLoadWorkspaceInstructions = source.AutoLoadWorkspaceInstructions,
+                CustomInstructions = source.CustomInstructions,
+                ChildCustomToolsFactory = source.ChildCustomToolsFactory,
                 AdditionalImagesRoot = source.AdditionalImagesRoot
             };
             foreach (var model in source.AvailableModels)
@@ -201,7 +205,7 @@ public sealed class CodingAgent : IAsyncDisposable
         _compactor = new ContextCompactor(
             options.CompactionClient ?? client,
             _logger,
-            sharesClientWithAgent: options.CompactionClient is null);
+            sharesClientWithAgent: options.CompactionClient is null && !options.ForceBoundedCompaction);
 
         // Capture the authorization pair ONCE. Both members are read here (in
         // ToolAuthorizationCapture.Capture) and never again, so enabling, disabling, replacing or
@@ -249,7 +253,12 @@ public sealed class CodingAgent : IAsyncDisposable
                 $"When {nameof(AgentOptions.AuthorizeTool)} is set, every custom tool must be an invokable AIFunction so it can be authorized before it runs.");
         }
 
-        return ToolAuthorizationGuard.Wrap(function, capture.AuthorizeTool, capture.CorrelationId, _logger);
+        return ToolAuthorizationGuard.Wrap(
+            function,
+            capture.AuthorizeTool,
+            capture.CorrelationId,
+            _logger,
+            _options.ToolAuthorizationSubAgentId);
     }
 
     private void OnSubAgentChanged(SubAgentInfo info)
@@ -261,6 +270,7 @@ public sealed class CodingAgent : IAsyncDisposable
             var fresh = new SubAgentInfo
             {
                 Id = info.Id,
+                RunKey = info.RunKey,
                 Task = info.Task,
                 Status = info.Status,
                 StartedAt = info.StartedAt,
@@ -611,6 +621,13 @@ public sealed class CodingAgent : IAsyncDisposable
                 {
                     throw; // Propagate HTTP errors so callers can retry
                 }
+                catch (Exception ex) when (_options.RethrowStreamingNotImplemented &&
+                                               ex is NotImplementedException or NotSupportedException)
+                {
+                    // Host-managed sub-agent compatibility path: let the manager detect a
+                    // legacy non-streaming client before the stream turns this into an Error.
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     streamError = ex;
@@ -703,12 +720,16 @@ public sealed class CodingAgent : IAsyncDisposable
         // One recording wrapper for the whole execution: it records every round (all of them are
         // Agent-source calls) while still passing through the outbound tool-call name sanitizer, so
         // a malformed name in the request never reaches the provider.
-        var recordingClient = new UsageRecordingChatClient(_sanitizingClient, recorder);
+        var recordingClient = new UsageRecordingChatClient(
+            _sanitizingClient,
+            recorder,
+            ignoreUnsupportedStreaming: _options.RethrowStreamingNotImplemented);
 
         var allResponseMessages = new List<ChatMessage>();
         int totalToolCalls = 0;
         int steps = 0;
         int round = 0;
+        var budgetExhausted = false;
         string? lastModelId = null;
         UsageDetails? lastUsage = null;
         var structured = _options.EmitStructuredToolUpdates;
@@ -728,7 +749,15 @@ public sealed class CodingAgent : IAsyncDisposable
                     bool hasNext;
                     try { hasNext = await enumerator.MoveNextAsync(); }
                     catch (OperationCanceledException) { throw; }
-                    catch (HttpRequestException) { throw; }
+                    catch (HttpRequestException ex) when (!ContextCompactor.IsContextOverflowError(ex)) { throw; }
+                    catch (Exception ex) when (_options.RethrowStreamingNotImplemented &&
+                                               ex is NotImplementedException or NotSupportedException)
+                    {
+                        // Host-managed sub-agent compatibility path: the manager retries legacy
+                        // non-streaming clients through ExecuteAsync instead of reporting an
+                        // Error produced by a client that never implemented streaming.
+                        throw;
+                    }
                     catch (Exception ex) { streamError = ex; break; }
 
                     if (!hasNext) break;
@@ -750,12 +779,16 @@ public sealed class CodingAgent : IAsyncDisposable
                 if (ContextCompactor.IsContextOverflowError(streamError))
                 {
                     _logger.LogWarning(streamError, "Context overflow — compacting and retrying");
-                    if (session != null && await _compactor.ForceCompactAsync(
-                            session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
+                    if (await _compactor.ForceCompactLiveAsync(
+                            session, messages, _options, recorder, activeUserMessage,
+                            CompactionCheckpointReason.Overflow, ct).ConfigureAwait(false))
                     {
-                        messages = BuildMessages(session, userMessage, images); // rebuild from compacted session
-                        activeUserMessage = messages[messages.Count - 1];
-                        continue; // retry the round
+                        // The live list is authoritative after mid-loop compaction: it holds the
+                        // in-flight assistant/tool exchanges that are not in session.MessageHistory
+                        // yet. Retrying from a rebuilt session would drop those rounds.
+                        activeUserMessage = messages.LastOrDefault(m => ReferenceEquals(m, activeUserMessage))
+                            ?? messages[messages.Count - 1];
+                        continue; // retry the round once
                     }
                 }
 
@@ -804,9 +837,17 @@ public sealed class CodingAgent : IAsyncDisposable
             foreach (var msg in response.Messages)
                 messages.Add(msg);
 
-            // Process each tool call
+            // Process each tool call, but never exceed the step budget. A model can return a
+            // batch containing more calls than the remaining budget allows; the calls beyond the
+            // budget are not executed and do not get to run side effects.
             foreach (var fc in functionCalls)
             {
+                if (steps >= _options.MaxSteps)
+                {
+                    budgetExhausted = true;
+                    break;
+                }
+
                 steps++;
                 totalToolCalls++;
 
@@ -847,12 +888,16 @@ public sealed class CodingAgent : IAsyncDisposable
                             result = await tool.InvokeAsync(invokeArgs, ct);
                         }).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
                         throw;
                     }
                     catch (Exception ex)
                     {
+                        // An OperationCanceledException raised by the tool or its authorization
+                        // callback for a reason OTHER than this execution being cancelled is just
+                        // a tool failure: keep the run alive and let the model see the error. The
+                        // guard itself preserves genuine cancellation identity.
                         _logger.LogWarning(ex, "Tool {ToolName} failed", fc.Name);
                         result = $"Error: {ex.Message}";
                         isError = true;
@@ -904,6 +949,9 @@ public sealed class CodingAgent : IAsyncDisposable
             }
             round++;
 
+            if (budgetExhausted)
+                break;
+
             // Mid-loop compaction: check before next API call. Its summary calls are recorded
             // into this execution's summary (UsageSource.Compaction); with a null session the
             // recorder reports them to OnUsage only.
@@ -928,14 +976,18 @@ public sealed class CodingAgent : IAsyncDisposable
             // each round ended; no usage is added here any more (that would double-count).
         }
 
-        // Build final text from all assistant text messages
+        // Build final text from all assistant text messages. Only an actually empty message is
+        // excluded: a whitespace-only final answer is still the model's answer and must be
+        // preserved verbatim for sub-agent summaries and session history.
         var finalText = string.Join("\n\n",
             allResponseMessages
-                .Where(m => m.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(m.Text))
+                .Where(m => m.Role == ChatRole.Assistant && !string.IsNullOrEmpty(m.Text))
                 .Select(m => m.Text));
-        if (string.IsNullOrEmpty(finalText)) finalText = "No text response.";
+        if (finalText.Length == 0) finalText = "No text response.";
 
-        var status = steps >= _options.MaxSteps ? "MaxStepsReached" : "Success";
+        // MaxStepsReached only when the budget actually prevented a requested tool call. If the
+        // final allowed action was followed by a normal tool-free answer, the turn succeeded.
+        var status = budgetExhausted ? "MaxStepsReached" : "Success";
         if (status == "MaxStepsReached")
         {
             _logger.LogWarning("Agent reached MaxSteps limit ({MaxSteps}) with {ToolCalls} tool calls.",
@@ -1239,9 +1291,48 @@ public sealed class CodingAgent : IAsyncDisposable
         {
             sb.AppendLine();
             sb.AppendLine("You can delegate self-contained subtasks (codebase analysis, large text summarization, parallel research) to background sub-sessions using start_sub_agent. Their full output never enters this conversation — only a summary returns when you call await_sub_agents. Sub-sessions run read-only by default and cannot exceed your own tool capabilities.");
+            sb.AppendLine("Start independent subtasks in parallel with start_sub_agent, then collect them with await_sub_agents. Use get_sub_agent_status to inspect a running sub-agent and cancel_sub_agent to stop one that is no longer needed.");
+
+            var catalog = _options.SubAgents?.AvailableModels;
+            if (catalog is { Count: > 0 })
+            {
+                sb.AppendLine("Configured sub-agent models (pass the id as start_sub_agent's model argument):");
+                foreach (var model in catalog)
+                {
+                    if (model is null || string.IsNullOrWhiteSpace(model.Id)) continue;
+
+                    var details = new List<string>();
+                    if (model.ContextWindow is > 0) details.Add("context=" + model.ContextWindow.Value);
+                    if (model.ReasoningEffort.HasValue)
+                        details.Add("reasoning=" + model.ReasoningEffort.Value.ToString().ToLowerInvariant());
+                    if (model.MaxSteps.HasValue) details.Add("max_steps=" + model.MaxSteps.Value);
+                    if (model.SupportsVision) details.Add("vision");
+
+                    sb.Append("- ").Append(model.Id);
+                    if (details.Count > 0)
+                        sb.Append(" [").Append(string.Join(", ", details)).Append(']');
+
+                    var description = SingleLine(model.Description, 300);
+                    if (!string.IsNullOrWhiteSpace(description))
+                        sb.Append(": ").Append(description);
+                    sb.AppendLine();
+                }
+            }
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Collapses whitespace/newlines to single spaces and truncates to <paramref name="maxLength"/>
+    /// characters. Used for untrusted model descriptions embedded in the system prompt.
+    /// </summary>
+    private static string SingleLine(string? text, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        var collapsed = string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (collapsed.Length <= maxLength) return collapsed;
+        return collapsed.Substring(0, maxLength - 1) + "…";
     }
 
     private SessionDiagnostics BuildDiagnostics(

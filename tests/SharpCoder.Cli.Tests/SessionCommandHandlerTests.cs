@@ -27,6 +27,39 @@ public class SessionCommandHandlerTests
     }
 
     [Fact]
+    public async Task HandleNewAsync_RetiresChildrenWhileOldLockIsHeld_ThenRebindsAfterSwitch()
+    {
+        using var harness = new Harness();
+        var first = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var firstDirectory = first.Info.Directory!;
+        var calls = new List<string>();
+        var handler = new SessionCommandHandler(
+            harness.Manager,
+            harness.Ui,
+            contextTokens: null,
+            harness.ArtifactTools,
+            retireSubAgents: _ =>
+            {
+                calls.Add($"retire:{harness.Manager.Active!.Info.Name}");
+                Assert.True(File.Exists(Path.Combine(firstDirectory, ".lock")));
+                return Task.CompletedTask;
+            },
+            rebindAgent: _ =>
+            {
+                calls.Add($"rebind:{harness.Manager.Active!.Info.Name}");
+                Assert.False(File.Exists(Path.Combine(firstDirectory, ".lock")));
+                return Task.CompletedTask;
+            });
+
+        await handler.HandleNewAsync("branch", TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, calls.Count);
+        Assert.StartsWith("retire:", calls[0], StringComparison.Ordinal);
+        Assert.Equal("rebind:branch", calls[1]);
+        Assert.Equal("branch", harness.Manager.Active!.Info.Name);
+    }
+
+    [Fact]
     public async Task HandleNewAsync_BareForm_UsesTimestampNameAndCreatesCompleteFolder()
     {
         using var harness = new Harness();
@@ -101,6 +134,7 @@ public class SessionCommandHandlerTests
             harness.Ui,
             null!,
             harness.Handler,
+            null,
             null,
         ])!;
 

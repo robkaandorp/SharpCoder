@@ -131,6 +131,27 @@ description in sync; never expose a model-controlled bypass.
   local `.git/config` auditing and disabled repo hooks; and `NuGetAuthProxy`
   must stay strictly `GET`/`HEAD`-only with domain-scoped host credentials and
   cross-origin redirect `Authorization` stripping.
+- **Sub-agents are flat and child-safe:** core `SharpCoder.SubAgents` supports
+  per-model `SubAgentModelInfo.ReasoningEffort`/`MaxSteps`/`CompactionRetainTokens`
+  (applied only when set; `ContextWindow` sets the child window), `CancelAsync` +
+  the reserved `cancel_sub_agent` tool, opt-in `AutoLoadWorkspaceInstructions`
+  (default false), `CustomInstructions`, and `ChildCustomToolsFactory` validated
+  by `CodingAgent.ThrowOnReservedToolNames`; `ToolAuthorizationContext.SubAgentId`
+  is separate from `ToolAuthorizationCorrelationId`, which must never change.
+  In `SharpCoder.Cli`, YAML `sub-agents:` (runtime limits + `models:` profiles
+  with optional `id` defaulting to `name`) auto-enables sub-agents;
+  `--sub-agents`/`--no-sub-agents` are last-wins and `/config save` must preserve
+  the model catalog. Children receive parent-capped built-in tools plus
+  `SessionArtifactTools` read-only tools, with artifact writes only when child
+  writes are enabled and `--read-only` is false; **never** expose `ask_user`,
+  host `git_*`, `web_*`, or nested sub-agent tools to children. Startup
+  sub-agent model validation uses the shared `IModelCatalog` and always fails
+  open (warnings only); the main model check stays fail-closed. CLI-only
+  `SubAgentTracker`, `SubAgentToolDisplay`, `SubAgentCommandHandler` and
+  `SessionManager.RecordSubAgentEventAsync` own compact rendering, the status-bar
+  running count, `/subagents`, and bounded `sub_agent_started`/`completed` rows;
+  `AgentFactory` keeps `DefaultClient = null` with per-run `ClientFactory`
+  clients and re-subscribes `SubAgentChanged` across `/model` switches.
 - **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
   `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
   Keep the public API source-compatible where practical, but the package now
@@ -381,6 +402,7 @@ description in sync; never expose a model-controlled bypass.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
+  The full suite is 2,885 tests (1,036 core, 583 provider, 1,266 CLI).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in

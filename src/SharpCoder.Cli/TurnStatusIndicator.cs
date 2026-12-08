@@ -168,6 +168,30 @@ internal sealed class TurnStatusIndicator
 
     private bool PromptPaused => _promptPauseCount > 0;
 
+    /// <summary>
+    /// True while a streaming turn (or standalone compaction) owns the status channel. A completion
+    /// notice rendered after the turn must not call <see cref="NoteWaiting"/> and paint a spurious
+    /// thinking row for an idle prompt.
+    /// </summary>
+    public bool IsTurnActive
+    {
+        get { lock (_gate) return _turnActive; }
+    }
+
+    private bool _turnActive;
+
+    /// <summary>Marks the start of a turn-owned status scope.</summary>
+    public void BeginTurnScope()
+    {
+        lock (_gate) _turnActive = true;
+    }
+
+    /// <summary>Marks the end of a turn-owned status scope.</summary>
+    public void EndTurnScope()
+    {
+        lock (_gate) _turnActive = false;
+    }
+
     /// <summary>The start of the current eligible idle period, or MaxValue when none exists.</summary>
     internal DateTimeOffset IdleSince
     {

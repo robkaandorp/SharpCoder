@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using SharpCoder;
+using SharpCoder.SubAgents;
+using Spectre.Console;
+
+namespace SharpCoder.Cli;
+
+/// <summary>
+/// REPL <c>/subagents</c> commands: read-only status/model/health tables and cancellation.
+/// Uses only the CLI-owned tracker for display; cancellation requires the live
+/// <see cref="CodingAgent.ActiveSubAgentManager"/> snapshot.
+/// </summary>
+internal sealed class SubAgentCommandHandler
+{
+    private readonly ConsoleUi _ui;
+    private readonly Func<ResolvedSubAgentsConfig> _configuration;
+    private readonly Func<SubAgentTracker> _tracker;
+    private readonly Func<SubAgentManager?> _manager;
+
+    public SubAgentCommandHandler(
+        ConsoleUi ui,
+        Func<ResolvedSubAgentsConfig> configuration,
+        Func<SubAgentTracker> tracker,
+        Func<SubAgentManager?> manager)
+    {
+        _ui = ui;
+        _configuration = configuration;
+        _tracker = tracker;
+        _manager = manager;
+    }
+
+    /// <summary>Handles <c>/subagents</c> and <c>/subagents cancel &lt;id|all&gt;</c>.</summary>
+    public async Task HandleAsync(string? arg, CancellationToken ct = default)
+    {
+        var trimmed = arg?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            ShowStatus();
+            return;
+        }
+
+        var parts = trimmed.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+        if (!string.Equals(parts[0], "cancel", StringComparison.OrdinalIgnoreCase))
+        {
+            _ui.Error("usage: /subagents [cancel <id|all>]");
+            return;
+        }
+
+        var id = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+        if (string.IsNullOrEmpty(id))
+        {
+            _ui.Error("usage: /subagents cancel <id|all>");
+            return;
+        }
+
+        var manager = _manager();
+        if (manager is null)
+        {
+            _ui.Error("sub-agents are not available in this session.");
+            return;
+        }
+
+        if (string.Equals(id, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            await manager.CancelAllAsync().ConfigureAwait(false);
+            _ui.Info("cancelled all running sub-agents.");
+            return;
+        }
+
+        // The run key is the process-unique handle shown in the table. Accept it first so a
+        // cancellation cannot hit a different run that reused the same short id after /model;
+        // fall back to the raw manager id for hosts that still use it.
+        var info = await manager.CancelByRunKeyAsync(id, ct).ConfigureAwait(false)
+                   ?? await manager.CancelAsync(id, ct).ConfigureAwait(false);
+        if (info is null)
+        {
+            _ui.Error($"unknown sub-agent id '{id}'.");
+            return;
+        }
+
+        var run = string.IsNullOrEmpty(info.RunKey) ? string.Empty : $" ({ShortRunKey(info.RunKey)})";
+        _ui.Info($"{info.Id} {info.Status.ToString().ToLowerInvariant()}{run}");
+    }
+
+    private void ShowStatus()
+    {
+        var config = _configuration();
+        var tracker = _tracker();
+        var status = config.Enabled
+            ? $"[green]enabled[/] · {config.Models.Count} model(s) · max {config.MaxConcurrent} concurrent · " +
+              $"{tracker.RunningCount} running"
+            : "[dim]disabled[/]";
+        SpectreWidgets.WriteMarkupLine(_ui.RenderConsole, $"[bold]Sub-agents[/] {status}");
+        SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
+
+        var health = tracker.GetModelHealth().ToDictionary(h => h.Id, StringComparer.Ordinal);
+        var modelTable = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]Id[/]")
+            .AddColumn("[dim]Model[/]")
+            .AddColumn("[dim]Reasoning[/]")
+            .AddColumn("[dim]Steps[/]")
+            .AddColumn("[dim]Context[/]")
+            .AddColumn("[dim]Health[/]")
+            .AddColumn("[dim]Description[/]");
+        foreach (var model in config.Models)
+        {
+            health.TryGetValue(model.Id, out var healthRow);
+            modelTable.AddRow(
+                Markup.Escape(model.Id),
+                Markup.Escape(model.ModelName),
+                model.ReasoningEffort?.ToString().ToLowerInvariant() ?? "[dim]-[/]",
+                model.MaxSteps?.ToString(CultureInfo.InvariantCulture) ?? "[dim]-[/]",
+                model.ContextTokens?.ToString("n0", CultureInfo.InvariantCulture) ?? "[dim]-[/]",
+                HealthMarkup(healthRow?.Health),
+                Markup.Escape(Shorten(model.Description, 60) ?? "-"));
+        }
+        if (config.Models.Count == 0)
+            modelTable.AddRow("[dim]default[/]", "[dim](active main model)[/]", "-", "-", "-", "[dim]-[/]", "[dim]-[/]");
+        SpectreWidgets.WriteWidget(_ui.RenderConsole, modelTable);
+
+        var runs = tracker.GetAll();
+        var runTable = new Table().Border(TableBorder.Rounded)
+            .AddColumn("[dim]Id[/]")
+            .AddColumn("[dim]Status[/]")
+            .AddColumn("[dim]Model[/]")
+            .AddColumn("[dim]Elapsed[/]")
+            .AddColumn("[dim]Tokens[/]")
+            .AddColumn("[dim]Task[/]");
+        foreach (var info in runs)
+        {
+            var elapsed = (info.CompletedAt ?? DateTimeOffset.UtcNow) - info.StartedAt;
+            if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+            runTable.AddRow(
+                Markup.Escape(string.IsNullOrEmpty(info.RunKey)
+                    ? info.Id
+                    : $"{info.Id} ({ShortRunKey(info.RunKey)})"),
+                StatusMarkup(info.Status),
+                Markup.Escape(info.Model ?? "-"),
+                ToolDisplayFormatters.Elapsed(elapsed),
+                info.InputTokens is null && info.OutputTokens is null
+                    ? "[dim]-[/]"
+                    : $"{info.InputTokens ?? 0:n0} in / {info.OutputTokens ?? 0:n0} out",
+                Markup.Escape(Shorten(info.Task, 60) ?? "-"));
+        }
+        if (runs.Count == 0)
+            runTable.AddRow("[dim]-[/]", "[dim]no sub-agents started[/]", "-", "-", "-", "-");
+        SpectreWidgets.WriteWidget(_ui.RenderConsole, runTable);
+    }
+
+    private static string HealthMarkup(SubAgentModelHealth? health) => health switch
+    {
+        SubAgentModelHealth.Ok => "[green]ok[/]",
+        SubAgentModelHealth.Warning => "[yellow]warning[/]",
+        SubAgentModelHealth.Unavailable => "[red]unavailable[/]",
+        _ => "[dim]unchecked[/]",
+    };
+
+    private static string StatusMarkup(SubAgentStatus status) => status switch
+    {
+        SubAgentStatus.Running => "[cyan]running[/]",
+        SubAgentStatus.Completed => "[green]completed[/]",
+        SubAgentStatus.Cancelled => "[yellow]cancelled[/]",
+        SubAgentStatus.TimedOut => "[yellow]timed out[/]",
+        _ => "[red]failed[/]",
+    };
+
+    private static string ShortRunKey(string? runKey)
+        => string.IsNullOrEmpty(runKey) ? "-" : runKey.Length <= 8 ? runKey : runKey[..8];
+
+    private static string? Shorten(string? text, int max)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var single = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')[0].Trim();
+        return single.Length <= max ? single : single[..(max - 1)] + "…";
+    }
+}

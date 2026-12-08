@@ -16,14 +16,17 @@ internal static class AuthorizationContextFactory
         var ctor = typeof(ToolAuthorizationContext).GetConstructor(
             BindingFlags.Instance | BindingFlags.NonPublic,
             binder: null,
-            new[] { typeof(string), typeof(string), typeof(IReadOnlyDictionary<string, object?>) },
+            new[]
+            {
+                typeof(string), typeof(string), typeof(IReadOnlyDictionary<string, object?>), typeof(string),
+            },
             modifiers: null)!;
         var dictionary = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var (name, value) in args)
             dictionary[name] = value;
         return (ToolAuthorizationContext)ctor.Invoke(new object?[]
         {
-            toolName, "test-correlation", dictionary,
+            toolName, "test-correlation", dictionary, null,
         });
     }
 }

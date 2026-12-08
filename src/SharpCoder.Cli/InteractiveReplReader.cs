@@ -47,6 +47,7 @@ internal sealed class InteractiveReplReader
     private readonly Func<string, CancellationToken, Task<ExternalEditorLauncher.EditResult>> _openEditor;
     private readonly Action<bool>? _setTreatControlCAsInput;
     private readonly bool _isUnix;
+    private readonly InputOwnershipGate? _inputOwnership;
 
     private int _renderedRows = 1;
     private int _cursorRow;
@@ -57,7 +58,8 @@ internal sealed class InteractiveReplReader
         ReplHistory history,
         Func<string, CancellationToken, Task<ExternalEditorLauncher.EditResult>> openEditor,
         Action<bool>? setTreatControlCAsInput = null,
-        bool? isUnix = null)
+        bool? isUnix = null,
+        InputOwnershipGate? inputOwnership = null)
     {
         _ui = ui;
         _keySource = keySource;
@@ -65,6 +67,7 @@ internal sealed class InteractiveReplReader
         _openEditor = openEditor;
         _setTreatControlCAsInput = setTreatControlCAsInput;
         _isUnix = isUnix ?? !OperatingSystem.IsWindows();
+        _inputOwnership = inputOwnership ?? ui.InputOwnership;
     }
 
     /// <summary>
@@ -81,6 +84,10 @@ internal sealed class InteractiveReplReader
 
         _setTreatControlCAsInput?.Invoke(true);
         _ui.BeginBracketedPaste();
+        // Foreground ownership wraps the entire read, including the external-editor round-trip:
+        // a background sub-agent authorization prompt must not consume keys typed for the editor
+        // or the prompt before/after it.
+        using var inputLease = _inputOwnership?.EnterForeground();
         try
         {
             if (!string.IsNullOrEmpty(initialDraft))

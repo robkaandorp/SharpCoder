@@ -661,6 +661,7 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
     private readonly UsageSource _source;
     private readonly string? _subAgentId;
     private readonly string? _metadataModelId;
+    private readonly bool _ignoreUnsupportedStreaming;
 
     /// <summary>Creates a recording wrapper around <paramref name="inner"/>.</summary>
     /// <param name="inner">The client whose calls are recorded.</param>
@@ -671,13 +672,24 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
     /// a sub-agent. Callers that wrap a sub-agent's own client pass <c>null</c> here: the manager's
     /// forwarder stamps <see cref="UsageEvent.SubAgentId"/> on the way to the parent recorder.
     /// </param>
-    internal UsageRecordingChatClient(IChatClient inner, UsageRecorder recorder, UsageSource source = UsageSource.Agent, string? subAgentId = null)
+    /// <param name="ignoreUnsupportedStreaming">
+    /// When true, a streaming call that fails immediately because the client does not implement
+    /// streaming is not recorded. This lets a host retry the same request through the
+    /// non-streaming API without creating a phantom zero-usage call.
+    /// </param>
+    internal UsageRecordingChatClient(
+        IChatClient inner,
+        UsageRecorder recorder,
+        UsageSource source = UsageSource.Agent,
+        string? subAgentId = null,
+        bool ignoreUnsupportedStreaming = false)
         : base(inner)
     {
         _recorder = recorder ?? throw new ArgumentNullException(nameof(recorder));
         _source = source;
         _subAgentId = subAgentId;
         _metadataModelId = recorder.ResolveClientModel(inner);
+        _ignoreUnsupportedStreaming = ignoreUnsupportedStreaming;
     }
 
     /// <summary>
@@ -735,16 +747,57 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
         string? responseModelId = null;
         long[]? inputWeights = null;
         Exception? estimationFailure = null;
+        var unsupported = false;
+        var sawAnyUpdate = false;
 
+        // Materialised at most once, and this same instance goes to the inner client, so a
+        // one-shot sequence is never enumerated twice.
+        var materialised = Materialise(messages);
+        inputWeights = MeasureInput(materialised, chatOptions, ref estimationFailure);
+
+        // Iterator state machines cannot catch exceptions around a yield, so pump the inner
+        // enumerator explicitly. This lets a legacy client's NotImplemented/NotSupported streaming
+        // failure escape unrecorded when a host is about to retry it through GetResponseAsync.
+        IAsyncEnumerator<ChatResponseUpdate>? enumerator = null;
         try
         {
-            // Materialised at most once, and this same instance goes to the inner client, so a
-            // one-shot sequence is never enumerated twice.
-            var materialised = Materialise(messages);
-            inputWeights = MeasureInput(materialised, chatOptions, ref estimationFailure);
-
-            await foreach (var update in InnerClient.GetStreamingResponseAsync(materialised, chatOptions, ct).WithCancellation(ct))
+            try
             {
+                enumerator = InnerClient.GetStreamingResponseAsync(materialised, chatOptions, ct)
+                    .GetAsyncEnumerator(ct);
+            }
+            catch (Exception ex) when (_ignoreUnsupportedStreaming &&
+                                       ex is NotImplementedException or NotSupportedException)
+            {
+                // The legacy client failed before an enumerator existed: the host will retry via
+                // GetResponseAsync, which records the real call. Do not create a phantom call.
+                unsupported = true;
+                throw;
+            }
+
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync();
+                }
+                catch (Exception ex) when (_ignoreUnsupportedStreaming &&
+                                           !sawAnyUpdate &&
+                                           ex is NotImplementedException or NotSupportedException)
+                {
+                    // A legacy client's streaming method was never implemented. The host retries
+                    // the request through GetResponseAsync, which records the real call. Recording
+                    // this probe would add a phantom zero-token call (and, for sub-agents, a
+                    // duplicate usage event).
+                    unsupported = true;
+                    throw;
+                }
+
+                if (!hasNext) break;
+
+                sawAnyUpdate = true;
+                var update = enumerator.Current;
                 if (!string.IsNullOrWhiteSpace(update.ModelId)) responseModelId = update.ModelId;
                 usage.Add(update);
                 yield return update;
@@ -752,17 +805,26 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
         }
         finally
         {
-            // Reached on completion, on failure, and when the consumer disposes the enumeration
-            // early: either way the call is recorded exactly once, with whatever usage arrived —
-            // and the estimate describes exactly the updates that arrived.
-            if (usage.InputReported)
-                LastRoundInputTokens = usage.MaxInputTokens;
+            if (enumerator is not null)
+            {
+                try { await enumerator.DisposeAsync(); }
+                catch { /* recording must not lose a call because disposal failed */ }
+            }
 
-            var tokenUsage = usage.ToTokenUsage();
-            tokenUsage.Estimated = BuildStreamingEstimate(inputWeights, estimationFailure, usage);
+            if (!unsupported)
+            {
+                // Reached on completion, on failure, and when the consumer disposes the enumeration
+                // early: either way the call is recorded exactly once, with whatever usage arrived —
+                // and the estimate describes exactly the updates that arrived.
+                if (usage.InputReported)
+                    LastRoundInputTokens = usage.MaxInputTokens;
 
-            _recorder.Record(new UsageEvent(
-                _source, ResolveModel(responseModelId), tokenUsage, _subAgentId));
+                var tokenUsage = usage.ToTokenUsage();
+                tokenUsage.Estimated = BuildStreamingEstimate(inputWeights, estimationFailure, usage);
+
+                _recorder.Record(new UsageEvent(
+                    _source, ResolveModel(responseModelId), tokenUsage, _subAgentId));
+            }
         }
     }
 

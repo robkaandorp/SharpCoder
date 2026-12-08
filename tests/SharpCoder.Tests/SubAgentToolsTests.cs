@@ -63,12 +63,27 @@ public class SubAgentToolsTests
             ReceivedMessages.Add(messages.ToList());
             LastOptions = options;
             CallCount++;
+
+            if (_gate is not null)
+            {
+                var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (cancellationToken.Register(() => cancelTcs.TrySetResult(true)))
+                {
+                    await Task.WhenAny(_gate.Task, cancelTcs.Task).ConfigureAwait(false);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             await Task.Yield();
             yield return new ChatResponseUpdate
             {
                 Role = ChatRole.Assistant,
                 Contents = [new TextContent(_response)],
                 FinishReason = ChatFinishReason.Stop
+            };
+            yield return new ChatResponseUpdate
+            {
+                Contents = [new UsageContent(new UsageDetails { InputTokenCount = 11, OutputTokenCount = 7 })]
             };
         }
 

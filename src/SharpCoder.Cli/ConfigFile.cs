@@ -93,6 +93,10 @@ internal sealed class ConfigFile
     [YamlMember(Alias = "editor", Order = 21)]
     public string? Editor { get; set; }
 
+    /// <summary>Optional sub-agent runtime limits and model catalog.</summary>
+    [YamlMember(Alias = "sub-agents", Order = 22)]
+    public SubAgentsConfig? SubAgents { get; set; }
+
     /// <summary>Default config directory, expanded from the current user's home.</summary>
     internal static string DefaultDirectory => SharpCoderHome.DefaultPath;
 
@@ -338,6 +342,16 @@ internal sealed class ConfigFile
         if (NoDevContainer is not null) keys.Add("no-devcontainer");
         if (SandboxNuGetAuth is not null) keys.Add("sandbox-nuget-auth");
         if (SandboxNuGetCache is not null) keys.Add("sandbox-nuget-cache");
+        if (SubAgents is { } subAgents)
+        {
+            keys.Add("sub-agents");
+            if (subAgents.Enabled is not null) keys.Add("sub-agents.enabled");
+            if (subAgents.MaxConcurrent is not null) keys.Add("sub-agents.max-concurrent");
+            if (subAgents.DefaultTimeoutSeconds is not null) keys.Add("sub-agents.default-timeout");
+            if (subAgents.MaxTimeoutSeconds is not null) keys.Add("sub-agents.max-timeout");
+            if (subAgents.MaxSteps is not null) keys.Add("sub-agents.max-steps");
+            if (subAgents.Models is { Count: > 0 }) keys.Add("sub-agents.models");
+        }
         return keys;
     }
 
@@ -349,6 +363,18 @@ internal sealed class ConfigFile
             throw new ArgumentException("Invalid --config file: session-max-checkpoints must be 0 or greater.");
         if (!string.IsNullOrWhiteSpace(SandboxImage))
             DevContainerConfig.ValidateImageReference(SandboxImage, "config.yaml sandbox-image");
+
+        // Sub-agent config is intentionally excluded from ToCliArgs(): CliOptions.Parse reads it
+        // directly from the ConfigLoadResult so --sub-agents/--no-sub-agents can override
+        // activation and model profiles are never flattened into command-line arguments.
+        try
+        {
+            _ = SubAgentConfigParser.Resolve(SubAgents, cliOverride: null);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException($"Invalid --config file '{path}': {ex.Message}", innerException: ex);
+        }
 
         // Retention keys are intentionally excluded from ToCliArgs(): CliOptions.Parse reads them
         // directly from this ConfigLoadResult so environment variables can still override the file.
@@ -365,6 +391,56 @@ internal sealed class ConfigFile
 
     private static bool HasDirectorySeparator(string value) =>
         value.Contains(Path.DirectorySeparatorChar) || value.Contains(Path.AltDirectorySeparatorChar);
+}
+
+/// <summary>Sub-agent runtime limits stored under the YAML <c>sub-agents:</c> key.</summary>
+internal sealed class SubAgentsConfig
+{
+    [YamlMember(Alias = "enabled", Order = 0)]
+    public bool? Enabled { get; set; }
+
+    [YamlMember(Alias = "max-concurrent", Order = 1)]
+    public int? MaxConcurrent { get; set; }
+
+    [YamlMember(Alias = "default-timeout", Order = 2)]
+    public int? DefaultTimeoutSeconds { get; set; }
+
+    [YamlMember(Alias = "max-timeout", Order = 3)]
+    public int? MaxTimeoutSeconds { get; set; }
+
+    [YamlMember(Alias = "max-steps", Order = 4)]
+    public int? MaxSteps { get; set; }
+
+    [YamlMember(Alias = "models", Order = 5)]
+    public List<SubAgentModelConfig>? Models { get; set; }
+}
+
+/// <summary>One model profile stored under <c>sub-agents.models</c>.</summary>
+internal sealed class SubAgentModelConfig
+{
+    [YamlMember(Alias = "id", Order = 0)]
+    public string? Id { get; set; }
+
+    [YamlMember(Alias = "name", Order = 1)]
+    public string? Name { get; set; }
+
+    [YamlMember(Alias = "description", Order = 2)]
+    public string? Description { get; set; }
+
+    [YamlMember(Alias = "reasoning", Order = 3)]
+    public string? Reasoning { get; set; }
+
+    [YamlMember(Alias = "max-steps", Order = 4)]
+    public int? MaxSteps { get; set; }
+
+    [YamlMember(Alias = "context-tokens", Order = 5)]
+    public string? ContextTokens { get; set; }
+
+    [YamlMember(Alias = "retain-tokens", Order = 6)]
+    public string? RetainTokens { get; set; }
+
+    [YamlMember(Alias = "supports-vision", Order = 7)]
+    public bool? SupportsVision { get; set; }
 }
 
 /// <summary>Model-related CLI settings stored under the YAML <c>model:</c> key.</summary>

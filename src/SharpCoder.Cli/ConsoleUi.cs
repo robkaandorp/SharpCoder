@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using SharpCoder.SubAgents;
 using Spectre.Console;
 
 namespace SharpCoder.Cli;
@@ -147,6 +148,13 @@ public sealed class ConsoleUi
     internal TextWriter? StatusErrorWriter { get; init; }
 
     /// <summary>
+    /// Terminal-input ownership shared with the REPL, picker, question and confirmation readers.
+    /// Set by the composition root. Completion notices arriving while a foreground reader owns
+    /// the terminal are queued instead of corrupting the active input row.
+    /// </summary>
+    internal InputOwnershipGate? InputOwnership { get; set; }
+
+    /// <summary>
     /// Hides the terminal cursor while the agent renders a turn. The REPL prompt and tool
     /// authorization prompts temporarily show it so the user can see where input goes.
     /// Set from <c>--show-cursor</c> at the composition root.
@@ -175,6 +183,8 @@ public sealed class ConsoleUi
     private bool _replPromptHasStatusBar;
     private bool _bracketedPasteEnabled;
     private int _compactionStartCount;
+    private readonly Queue<SubAgentInfo> _pendingSubAgentNotices = new();
+    private const int MaxPendingSubAgentNotices = 32;
 
     /// <summary>True when the most recent <see cref="RenderStandaloneCompactionAsync"/> invoked <see cref="Compacting"/>.</summary>
     internal bool LastStandaloneCompactionAttempted { get; private set; }
@@ -258,7 +268,8 @@ public sealed class ConsoleUi
         ManagedSessionInfo? managedSession = null,
         bool bashHomeGuard = true,
         ContainerSandboxInfo? sandbox = null,
-        bool statusBar = true)
+        bool statusBar = true,
+        string? subAgents = null)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -328,6 +339,8 @@ public sealed class ConsoleUi
         table.AddRow("Status bar", statusBar
             ? "[green]on[/] [dim](interactive ANSI terminals)[/]"
             : "[dim]off[/]");
+        if (subAgents is not null)
+            table.AddRow("Sub-agents", subAgents);
         if (managedSession is not null)
         {
             table.AddRow("Session home",
@@ -569,6 +582,7 @@ public sealed class ConsoleUi
     {
         var status = Status;
         status.ResetForTurn(CurrentStatusTime(), showStatusBarImmediately: true);
+        status.BeginTurnScope();
         var writer = new StreamingMarkdownWriter(
             RenderConsole,
             MarkdownMode,
@@ -614,6 +628,7 @@ public sealed class ConsoleUi
                 writer.Flush();
                 if (dispatcher.ReceivedText && rawMode)
                     SpectreWidgets.WriteBlankLine(RenderConsole);
+                status.EndTurnScope();
             }
         }
 
@@ -647,6 +662,7 @@ public sealed class ConsoleUi
             startCountBefore = _compactionStartCount;
             LastStandaloneCompactionAttempted = false;
             status.ResetForTurn(CurrentStatusTime());
+            status.BeginTurnScope();
         }
 
         var heartbeat = HeartbeatFactory?.Create() ?? NullStatusHeartbeat.Instance;
@@ -668,6 +684,7 @@ public sealed class ConsoleUi
                     LastStandaloneCompactionAttempted = _compactionStartCount != startCountBefore;
                     status.EndCompaction();
                     status.Clear();
+                    status.EndTurnScope();
                 }
                 EndCursorHiddenTurn(hideCursor);
             }
@@ -713,6 +730,18 @@ public sealed class ConsoleUi
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[dim]turn:[/] in {turn.InputTokens:n0}{cached} / out {turn.OutputTokens:n0}{reasoning} · " +
             $"{result.ToolCallCount} tool call(s)");
+        var subAgentEntries = result.TokenUsage.Entries
+            .Where(e => e.Source is UsageSource.SubAgent or UsageSource.SubAgentCompaction)
+            .ToList();
+        if (subAgentEntries.Count > 0)
+        {
+            var subIn = subAgentEntries.Sum(e => e.Usage.InputTokens);
+            var subOut = subAgentEntries.Sum(e => e.Usage.OutputTokens);
+            var subCalls = subAgentEntries.Sum(e => e.Usage.Calls);
+            SpectreWidgets.WriteMarkupLine(RenderConsole,
+                $"[dim]sub-agents:[/] in {subIn:n0} / out {subOut:n0} · {subCalls} call(s) " +
+                "[dim](included in turn total)[/]");
+        }
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             $"[dim]session:[/] in {cumulativeIn:n0} / out {cumulativeOut:n0} · " +
             $"{session.TotalToolCalls} tool call(s)");
@@ -737,6 +766,102 @@ public sealed class ConsoleUi
             SpectreWidgets.WriteTextLine(StatusConsole, $"warning: {message}");
     }
 
+    /// <summary>
+    /// Prints one compact background completion notice for a terminal sub-agent state. Raw,
+    /// redirected and non-interactive output suppress it. If a foreground prompt/picker/question
+    /// owns terminal input (or status is explicitly paused), the notice is queued and replayed at
+    /// the next safe boundary instead of corrupting the interactive region.
+    /// </summary>
+    public void ShowSubAgentNotice(SubAgentInfo info)
+    {
+        if (info is null || string.IsNullOrEmpty(info.Id) ||
+            info.Status == SubAgentStatus.Running ||
+            EffectiveMarkdownMode(RenderConsole) == MarkdownMode.Raw ||
+            !CanPromptInteractive)
+        {
+            return;
+        }
+
+        lock (_turnOutputGate)
+        {
+            if (InputOwnership?.IsOwned == true || Status.IsPromptPaused)
+            {
+                QueueSubAgentNoticeCore(info);
+                return;
+            }
+
+            WriteSubAgentNoticeCore(info);
+        }
+    }
+
+    private void QueueSubAgentNoticeCore(SubAgentInfo info)
+    {
+        if (_pendingSubAgentNotices.Count >= MaxPendingSubAgentNotices)
+            _pendingSubAgentNotices.Dequeue();
+        _pendingSubAgentNotices.Enqueue(SnapshotNotice(info));
+    }
+
+    private static SubAgentInfo SnapshotNotice(SubAgentInfo info) => new()
+    {
+        Id = info.Id,
+        RunKey = info.RunKey,
+        Task = info.Task,
+        Status = info.Status,
+        StartedAt = info.StartedAt,
+        CompletedAt = info.CompletedAt,
+        Model = info.Model,
+        Summary = info.Summary,
+        Error = info.Error,
+        InputTokens = info.InputTokens,
+        OutputTokens = info.OutputTokens,
+        Usage = info.Usage?.Clone(),
+    };
+
+    private void WriteSubAgentNoticeCore(SubAgentInfo info)
+    {
+        Status.Pause();
+        var glyph = info.Status == SubAgentStatus.Completed ? "[green]✓[/]" : "[red]✗[/]";
+        var elapsed = (info.CompletedAt ?? CurrentStatusTime()) - info.StartedAt;
+        if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+        var details = new List<string>();
+        if (!string.IsNullOrWhiteSpace(info.Model))
+            details.Add(Markup.Escape(info.Model));
+        if (info.Usage is { } usage && (usage.InputTokens > 0 || usage.OutputTokens > 0))
+            details.Add($"{usage.InputTokens:n0} in / {usage.OutputTokens:n0} out");
+        details.Add(ToolDisplayFormatters.Elapsed(elapsed));
+        var suffix = details.Count == 0 ? string.Empty : " [dim](" + string.Join(" · ", details) + ")[/]";
+        var run = string.IsNullOrEmpty(info.RunKey)
+            ? string.Empty
+            : $" [dim]({ShortRunKey(info.RunKey)})[/]";
+        SpectreWidgets.WriteMarkupLine(RenderConsole,
+            $"  [dim]↳[/] {glyph} {Markup.Escape(info.Id)} " +
+            $"{info.Status.ToString().ToLowerInvariant()}{run}{suffix}");
+        // Pair the pause above with a best-effort resume only when a turn is actually active.
+        // Painting a thinking row after a one-shot run would leave a spurious status line behind.
+        if (Status.IsTurnActive)
+            Status.NoteWaiting();
+    }
+
+    private static string ShortRunKey(string? runKey)
+        => string.IsNullOrEmpty(runKey) ? "-" : runKey.Length <= 8 ? runKey : runKey[..8];
+
+    /// <summary>
+    /// Replays completion notices queued while an interactive reader owned terminal input. The
+    /// composition root calls this after the foreground reader releases ownership (after the REPL
+    /// line is read, a slash command finishes, or a turn completes). Safe to call at any time.
+    /// </summary>
+    internal void FlushPendingSubAgentNotices()
+    {
+        lock (_turnOutputGate)
+        {
+            if (InputOwnership?.IsOwned == true || Status.IsPromptPaused)
+                return;
+
+            while (_pendingSubAgentNotices.Count > 0)
+                WriteSubAgentNoticeCore(_pendingSubAgentNotices.Dequeue());
+        }
+    }
+
     /// <summary>Prints the in-REPL slash-command help.</summary>
     public void ShowReplHelp()
     {
@@ -758,6 +883,8 @@ public sealed class ConsoleUi
         table.AddRow("/session artifacts", "List bounded metadata for this session's artifact files");
         table.AddRow("/session checkpoints", "Show numbered checkpoints and compaction metadata");
         table.AddRow("/session prune", "Apply configured session retention after confirmation");
+        table.AddRow("/subagents", "Show configured sub-agent models and this session's sub-agent runs");
+        table.AddRow("/subagents cancel [[id|all]]", "Cancel one running sub-agent or all of them");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");

@@ -48,6 +48,27 @@ public sealed class SubAgentOptions
     public int MaxSteps { get; set; } = 25;
 
     /// <summary>
+    /// When <see langword="true"/>, sub-agents append workspace instruction files found under the
+    /// work directory to their system prompt. Defaults to <see langword="false"/>: sub-agents do
+    /// not automatically inherit the parent's workspace instructions.
+    /// </summary>
+    public bool AutoLoadWorkspaceInstructions { get; set; }
+
+    /// <summary>
+    /// Optional instructions appended under a <c>Custom Instructions</c> heading in each
+    /// sub-agent's system prompt. Defaults to <see langword="null"/>.
+    /// </summary>
+    public string? CustomInstructions { get; set; }
+
+    /// <summary>
+    /// Optional factory that supplies additional model tools for one accepted sub-agent run.
+    /// The returned tools are registered on the child agent and validated against the reserved
+    /// sub-agent tool names, so a child can never spawn further sub-agents. Defaults to
+    /// <see langword="null"/>, which adds no custom tools.
+    /// </summary>
+    public Func<SubAgentChildContext, IReadOnlyList<AITool>>? ChildCustomToolsFactory { get; set; }
+
+    /// <summary>
     /// Optional host-designated directory that sub-agent image/PDF attachments may ALSO be loaded
     /// from, IN ADDITION to the parent agent's work directory. Null (the default) means not
     /// configured, and image loading uses the work directory only.

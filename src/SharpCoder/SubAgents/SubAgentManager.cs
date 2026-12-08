@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using SharpCoder;
 using SharpCoder.Tools;
 
 namespace SharpCoder.SubAgents;
@@ -55,10 +56,18 @@ public sealed class SubAgentManager : IAsyncDisposable
         public bool EnableSkills;
         public string? Model;
         public IChatClient Client = null!;
+        public SubAgentModelInfo? SelectedModel;
 
         /// <summary>Client created by the manager's ClientFactory and owned by the manager, if any.</summary>
         public IChatClient? OwnedClientForDisposal;
         public int MaxSteps;
+        public int CompactionRetainTokens;
+        public int CompactionRetainRecent;
+        public double CompactionThreshold;
+        public bool ForceBoundedCompaction;
+        public bool AutoLoadWorkspaceInstructions;
+        public string? CustomInstructions;
+        public Func<SubAgentChildContext, IReadOnlyList<AITool>>? ChildCustomToolsFactory;
 
         /// <summary>
         /// The usage sink this sub-agent's model calls are forwarded to: the parent execution's
@@ -96,6 +105,7 @@ public sealed class SubAgentManager : IAsyncDisposable
     private sealed class Entry
     {
         public string Id = string.Empty;
+        public string RunKey = string.Empty;
         public string Task = string.Empty;
         public string? Model;
         public DateTimeOffset StartedAt;
@@ -156,6 +166,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 return new SubAgentInfo
                 {
                     Id = Id,
+                    RunKey = RunKey,
                     Task = Task,
                     Model = Model,
                     StartedAt = StartedAt,
@@ -219,6 +230,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly ICommandExecutor? _bashCommandExecutorSnapshot;
     private readonly string? _additionalImagesRootSnapshot;
 
+    // Sub-agent child-customization snapshots, fixed at manager construction.
+    private readonly bool _autoLoadWorkspaceInstructionsSnapshot;
+    private readonly string? _customInstructionsSnapshot;
+    private readonly Func<SubAgentChildContext, IReadOnlyList<AITool>>? _childCustomToolsFactorySnapshot;
+
     /// <summary>
     /// Test seam: invoked with the freshly built <see cref="AgentOptions"/> for each sub-agent,
     /// immediately before the sub-agent's <see cref="CodingAgent"/> is constructed.
@@ -239,6 +255,8 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal Action? OnSlotAcquiredBeforeStart { get; set; }
 
     private AgentOptions? _lastChildOptions;
+    private AgentSession? _lastChildSession;
+    private int _lastChildUsedStreaming;
 
     /// <summary>
     /// Test seam: the most recently built child <see cref="AgentOptions"/> — captured at the moment
@@ -247,6 +265,19 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// run. <c>null</c> until the first child is constructed.
     /// </summary>
     internal AgentOptions? LastChildOptions => Volatile.Read(ref _lastChildOptions);
+
+    /// <summary>
+    /// Test seam: the isolated in-memory session the most recent child executed in. Sub-agents use
+    /// the streaming tool loop when the client supports it, so mid-loop compaction honors their
+    /// context-window and <see cref="AgentOptions.CompactionRetainTokens"/> overrides.
+    /// </summary>
+    internal AgentSession? LastChildSession => Volatile.Read(ref _lastChildSession);
+
+    /// <summary>
+    /// Test seam: true when the most recent child used the streaming tool loop; false when its
+    /// client only implemented the non-streaming API and the compatibility path was used.
+    /// </summary>
+    internal bool LastChildUsedStreaming => Volatile.Read(ref _lastChildUsedStreaming) != 0;
 
     /// <summary>
     /// Test seam: the tool-authorization pair this manager fixed at creation, which every child is
@@ -353,6 +384,9 @@ public sealed class SubAgentManager : IAsyncDisposable
         _virtualWorkDirectorySnapshot = parentOptions.VirtualWorkDirectory;
         _bashCommandExecutorSnapshot = parentOptions.BashCommandExecutor;
         _additionalImagesRootSnapshot = CanonicalizeAdditionalImagesRoot(options.AdditionalImagesRoot);
+        _autoLoadWorkspaceInstructionsSnapshot = options.AutoLoadWorkspaceInstructions;
+        _customInstructionsSnapshot = options.CustomInstructions;
+        _childCustomToolsFactorySnapshot = options.ChildCustomToolsFactory;
 
         // Fixed ONCE, at creation, exactly like the capability ceiling above. Every RunSpec copies
         // this value at acceptance time, so neither later AgentOptions mutation nor a later change of
@@ -375,6 +409,16 @@ public sealed class SubAgentManager : IAsyncDisposable
                 throw new ArgumentException("AvailableModels contains an entry with a null or blank Id.", nameof(options));
             if (!seen.Add(model.Id))
                 throw new ArgumentException($"Duplicate model id '{model.Id}' in AvailableModels.", nameof(options));
+            if (model.MaxSteps is <= 0)
+                throw new ArgumentException(
+                    $"AvailableModels entry '{model.Id}' has MaxSteps {model.MaxSteps}; it must be greater than zero.",
+                    nameof(options));
+            if (model.CompactionRetainTokens is <= 0)
+                throw new ArgumentException(
+                    $"AvailableModels entry '{model.Id}' has CompactionRetainTokens {model.CompactionRetainTokens}; it must be greater than zero.",
+                    nameof(options));
+            // ContextWindow <= 0 is legacy metadata meaning "unspecified" (it was accepted before
+                // per-model context overrides existed), matching the application branch below.
         }
 
         _slots = new SemaphoreSlim(options.MaxConcurrentSubAgents, options.MaxConcurrentSubAgents);
@@ -490,6 +534,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         IChatClient client;
         IChatClient? ownedClient = null;
         string? modelId = null;
+        SubAgentModelInfo? selectedModel = null;
         var requestedModel = request.Model;
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
@@ -507,6 +552,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (_options.ClientFactory is null)
                 return ValidationFailure($"ClientFactory is required to resolve model '{model.Id}'");
             modelId = model.Id;
+            selectedModel = model;
             // A throwing factory is a pre-slot failure: nothing was created, nothing to clean up.
             client = _options.ClientFactory(model.Id);
             ownedClient = client;
@@ -554,14 +600,24 @@ public sealed class SubAgentManager : IAsyncDisposable
                 EnableSkills = (request.EnableSkills ?? _options.DefaultEnableSkills) && _parentEnableSkillsSnapshot,
                 Model = modelId,
                 Client = client,
+                SelectedModel = selectedModel,
                 OwnedClientForDisposal = ownedClient,
-                MaxSteps = _options.MaxSteps,
+                MaxSteps = selectedModel?.MaxSteps ?? _options.MaxSteps,
+                CompactionRetainTokens = selectedModel?.CompactionRetainTokens ?? _parentOptions.CompactionRetainTokens,
+                CompactionRetainRecent = _parentOptions.CompactionRetainRecent,
+                CompactionThreshold = _parentOptions.CompactionThreshold,
+                ForceBoundedCompaction = _parentOptions.ForceBoundedCompaction,
+                AutoLoadWorkspaceInstructions = _autoLoadWorkspaceInstructionsSnapshot,
+                CustomInstructions = _customInstructionsSnapshot,
+                ChildCustomToolsFactory = _childCustomToolsFactorySnapshot,
                 UsageSink = usageSink,
                 WorkDirectory = _workDirectorySnapshot,
-                MaxContextTokens = _parentOptions.MaxContextTokens,
+                MaxContextTokens = selectedModel?.ContextWindow is > 0
+                    ? selectedModel.ContextWindow.Value
+                    : _parentOptions.MaxContextTokens,
                 CompactionClient = _parentOptions.CompactionClient,
                 CompactionMaxTokens = _parentOptions.CompactionMaxTokens,
-                ReasoningEffort = _parentOptions.ReasoningEffort,
+                ReasoningEffort = selectedModel?.ReasoningEffort ?? _parentOptions.ReasoningEffort,
                 BashShell = _parentOptions.BashShell,
                 BashShellPath = _parentOptions.BashShellPath,
                 BashShellArgsFormat = _parentOptions.BashShellArgsFormat,
@@ -607,6 +663,9 @@ public sealed class SubAgentManager : IAsyncDisposable
                     entry = new Entry
                     {
                         Id = id,
+                        // Manager-scoped ids are deliberately short for model-facing tools; this
+                        // separate key keeps CLI observations distinct across manager generations.
+                        RunKey = Guid.NewGuid().ToString("N"),
                         Task = SubAgentInfo.Truncate(spec.Task, 200),
                         Model = modelId,
                         StartedAt = DateTimeOffset.UtcNow,
@@ -653,6 +712,50 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (ownedClient != null)
                 await DisposeOwnedClientAsync(ownedClient).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Runs one child execution, preferring the streaming tool loop and falling back to the
+    /// non-streaming API for legacy clients that do not implement streaming. The fallback is
+    /// limited to NotImplementedException/NotSupportedException so real provider failures still
+    /// surface through the normal child failure path.
+    /// </summary>
+    private async Task<AgentResult> ExecuteChildAsync(
+        CodingAgent agent,
+        AgentSession childSession,
+        RunSpec spec,
+        CancellationToken ct)
+    {
+        Volatile.Write(ref _lastChildUsedStreaming, 0);
+        AgentResult? result = null;
+        var streamingStarted = false;
+        try
+        {
+            await foreach (var update in agent.ExecuteStreamingAsync(
+                               childSession, spec.Task, spec.Images, ct).ConfigureAwait(false))
+            {
+                // Only a failure to start streaming may fall back to the legacy non-streaming
+                // path. Once any update arrived (or a tool round ran), restarting would replay
+                // side effects: a child could write the same artifact or run the same shell
+                // command twice. After this boundary a streaming failure is a normal failure.
+                streamingStarted = true;
+                if (update.Kind == StreamingUpdateKind.Completed)
+                    result = update.Result;
+            }
+        }
+        catch (Exception ex) when (!streamingStarted && ex is NotImplementedException or NotSupportedException)
+        {
+            // Legacy clients may never have implemented GetStreamingResponseAsync. Keep the
+            // pre-streaming child contract for them instead of failing every sub-agent run.
+            return await agent.ExecuteAsync(spec.Task, spec.Images, ct).ConfigureAwait(false);
+        }
+
+        Volatile.Write(ref _lastChildUsedStreaming, 1);
+        return result ?? new AgentResult
+        {
+            Status = "Error",
+            Message = "Sub-agent produced no result.",
+        };
     }
 
     /// <summary>Disposes a manager-owned client, never throwing and never blocking synchronously.</summary>
@@ -728,6 +831,25 @@ public sealed class SubAgentManager : IAsyncDisposable
             linked = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancelCts.Token);
             timeoutCts.CancelAfter(spec.Timeout);
 
+            var childContext = new SubAgentChildContext
+            {
+                SubAgentId = entry.Id,
+                ModelId = spec.Model,
+                EnableBash = spec.EnableBash,
+                EnableFileOps = spec.EnableFileOps,
+                EnableFileWrites = spec.EnableFileWrites,
+                EnableSkills = spec.EnableSkills,
+                WorkDirectory = spec.WorkDirectory,
+                VirtualWorkDirectory = spec.VirtualWorkDirectory
+            };
+
+            // Copy and validate exactly the list that is registered. A factory returning a mutable or
+            // stateful list must not be able to change the tool surface between validation and use.
+            var childCustomTools = spec.ChildCustomToolsFactory?.Invoke(childContext)?.ToList()
+                                   ?? new List<AITool>();
+            CodingAgent.ThrowOnReservedToolNames(childCustomTools);
+            linked.Token.ThrowIfCancellationRequested();
+
             var subOptions = new AgentOptions
             {
                 WorkDirectory = spec.WorkDirectory,
@@ -736,11 +858,19 @@ public sealed class SubAgentManager : IAsyncDisposable
                 EnableFileOps = spec.EnableFileOps,
                 EnableFileWrites = spec.EnableFileWrites,
                 EnableSkills = spec.EnableSkills,
-                CustomTools = new List<AITool>(),
-                AutoLoadWorkspaceInstructions = false,
+                CustomTools = childCustomTools,
+                AutoLoadWorkspaceInstructions = spec.AutoLoadWorkspaceInstructions,
+                CustomInstructions = spec.CustomInstructions,
+                ShowToolCallsInStream = true,
+                RethrowStreamingNotImplemented = true,
+                ForceBoundedCompaction = spec.ForceBoundedCompaction ||
+                                         spec.SelectedModel?.CompactionRetainTokens is not null,
                 MaxContextTokens = spec.MaxContextTokens,
                 CompactionClient = spec.CompactionClient,
                 CompactionMaxTokens = spec.CompactionMaxTokens,
+                CompactionRetainTokens = spec.CompactionRetainTokens,
+                CompactionRetainRecent = spec.CompactionRetainRecent,
+                CompactionThreshold = spec.CompactionThreshold,
                 ReasoningEffort = spec.ReasoningEffort,
                 BashShell = spec.BashShell,
                 BashShellPath = spec.BashShellPath,
@@ -768,6 +898,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             // FileTools/BashTools/SkillTools keep the pre-authorization shape byte for byte.
             subOptions.AuthorizeTool = spec.ToolAuthorization?.AuthorizeTool;
             subOptions.ToolAuthorizationCorrelationId = spec.ToolAuthorization?.CorrelationId;
+            subOptions.ToolAuthorizationSubAgentId = entry.Id;
 
             OnSubAgentOptionsCreated?.Invoke(subOptions);
 
@@ -776,7 +907,22 @@ public sealed class SubAgentManager : IAsyncDisposable
             Volatile.Write(ref _lastChildOptions, subOptions);
 
             var agent = new CodingAgent(spec.Client, subOptions);
-            var result = await agent.ExecuteAsync(spec.Task, spec.Images, linked.Token).ConfigureAwait(false);
+            // Execute in an isolated in-memory session. The streaming tool loop is preferred because
+            // it preserves the child's multi-round history and makes per-model
+            // ContextWindow/CompactionRetainTokens overrides effective: the stateless
+            // ExecuteAsync(task, ...) path skips both the initial and mid-loop compaction checks.
+            //
+            // Compatibility fallback: older/host-supplied IChatClient implementations may implement
+            // only GetResponseAsync (their streaming method throws NotImplementedException). The
+            // pre-0.9 child path was non-streaming for exactly those clients, so keep it working
+            // while real provider clients use the streaming path.
+            var childSession = AgentSession.Create();
+            Volatile.Write(ref _lastChildSession, childSession);
+            var result = await ExecuteChildAsync(agent, childSession, spec, linked.Token).ConfigureAwait(false);
+
+            // A client that ignores cancellation can return normally after the token fired. Do
+            // not let that turn a cancelled/timed-out run into a Completed one.
+            linked.Token.ThrowIfCancellationRequested();
 
             if (!string.Equals(result.Status, "Success", StringComparison.Ordinal))
             {
@@ -1019,6 +1165,66 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Cancels one tracked sub-agent and waits for it to reach a terminal status. Unknown or blank
+    /// ids return <see langword="null"/>. Cancelling a sub-agent that already completed is a no-op
+    /// that returns its final snapshot.
+    /// </summary>
+    /// <param name="id">The sub-agent id to cancel.</param>
+    /// <param name="ct">Cancels this wait without cancelling the sub-agent.</param>
+    /// <returns>The sub-agent's final snapshot, or <see langword="null"/> when the id is unknown.</returns>
+    public async Task<SubAgentInfo?> CancelAsync(string? id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        if (!_entries.TryGetValue(id, out var entry)) return null;
+
+        if (Volatile.Read(ref entry.Terminal) == 0)
+        {
+            try { entry.CancelCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+        }
+
+        await WaitForAsync(entry, ct).ConfigureAwait(false);
+        return entry.Snapshot();
+    }
+
+    /// <summary>
+    /// Cancels the sub-agent with the given process-unique <see cref="SubAgentInfo.RunKey"/>.
+    /// Unlike <see cref="CancelAsync(string?, CancellationToken)"/>, this cannot be ambiguous when
+    /// more than one manager generation has used the same short id (for example <c>sub-1</c>).
+    /// </summary>
+    /// <param name="runKey">The run key shown by a host for the run to cancel.</param>
+    /// <param name="ct">Cancels this wait without cancelling the sub-agent.</param>
+    /// <returns>The final snapshot, or <c>null</c> when no tracked run has that key.</returns>
+    public async Task<SubAgentInfo?> CancelByRunKeyAsync(string? runKey, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(runKey)) return null;
+
+        Entry? match = null;
+        foreach (var entry in _entries.Values)
+        {
+            if (string.Equals(entry.RunKey, runKey, StringComparison.Ordinal))
+            {
+                match = entry;
+                break;
+            }
+        }
+
+        if (match is null)
+            return null;
+
+        if (Volatile.Read(ref match.Terminal) == 0)
+        {
+            try { match.CancelCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", match.Id); }
+        }
+
+        await WaitForAsync(match, ct).ConfigureAwait(false);
+        return match.Snapshot();
+    }
+
     /// <summary>Cancels all running sub-agents and waits until each has reached a terminal status.</summary>
     public Task CancelAllAsync() => CancelAllCoreAsync();
 
@@ -1065,6 +1271,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             var fresh = new SubAgentInfo
             {
                 Id = info.Id,
+                RunKey = info.RunKey,
                 Task = info.Task,
                 Status = info.Status,
                 StartedAt = info.StartedAt,

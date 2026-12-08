@@ -15,6 +15,12 @@ internal sealed class ManagedSession : IDisposable
 
     public SessionLock? Lock { get; set; }
 
+    /// <summary>
+    /// True while the session's folder is being renamed or switched. New artifact mutations fail
+    /// closed instead of racing a directory move or lock transfer.
+    /// </summary>
+    public bool IsTransitioning { get; set; }
+
     public string? Directory => Info.Directory;
 
     public string? LatestPath => Directory is null ? null : Path.Combine(Directory, "latest.json");

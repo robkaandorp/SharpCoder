@@ -98,13 +98,19 @@ internal static class Program
         // /model, /reasoning and /context-window change. Read by /config, the status bar and
         // /session; never written to config.yaml unless the user runs /config save.
         var modelSettings = new RuntimeModelSettings(options);
+        // One terminal-input gate for the REPL prompt, model picker, structured questions,
+        // single-key confirmations and sub-agent authorization prompts. A background child may
+        // never read a key that belongs to the foreground UI.
+        var inputOwnership = new InputOwnershipGate();
+        ui.InputOwnership = inputOwnership;
         var configManager = new ConfigManager(
             options,
             ui,
             config,
             args,
             path => ConfigFile.ResolveConfigPath(path, home.Path),
-            settings: modelSettings);
+            settings: modelSettings,
+            inputOwnership: inputOwnership);
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
@@ -139,10 +145,12 @@ internal static class Program
             keySource,
             openEditor: OpenExternalEditorAsync,
             setTreatControlCAsInput: SetTreatControlCAsInput,
-            isTerminal: IsInteractiveTerminal);
+            isTerminal: IsInteractiveTerminal,
+            inputOwnership: inputOwnership);
         var questionTools = new UserQuestionTools(
             questionPrompter,
-            recordEvent: sessions.RecordUserQuestionAsync);
+            recordEvent: sessions.RecordUserQuestionAsync,
+            turnCancellationSource: () => _activeTurn);
         await using var factory = new AgentFactory(options, ui)
         {
             // The manager reads its active session on every notification, so REPL switches are
@@ -151,19 +159,44 @@ internal static class Program
             ArtifactTools = artifactTools,
             QuestionTools = questionTools,
             ModelSettings = modelSettings,
+            InputOwnership = inputOwnership,
+            SubAgentOriginSessionProvider = () => sessions.Active,
         };
+        factory.OnSubAgentEventsDrained = sessions.DrainPendingEventWritesAsync;
         var sessionCommands = new SessionCommandHandler(
             sessions,
             ui,
             options.ContextTokens,
             artifactTools,
             compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
-            settings: modelSettings);
+            settings: modelSettings,
+            retireSubAgents: factory.RetireSubAgentsForSessionSwitchAsync,
+            rebindAgent: factory.RebindAgentToActiveSessionAsync,
+            inputOwnership: inputOwnership);
+        var subAgentCommands = new SubAgentCommandHandler(
+            ui,
+            () => options.SubAgents,
+            () => factory.SubAgentTracker,
+            () => factory.Agent.ActiveSubAgentManager);
+        // The status bar reads the live running count on every repaint, so a sub-agent
+        // transition does not need to mark the baseline dirty.
+        statusBarCache.RunningSubAgentsProvider = () => factory.SubAgentTracker.RunningCount;
+        // Completion notices and event logging are non-blocking observers of core transitions.
+        factory.OnSubAgentChanged = info =>
+        {
+            ui.ShowSubAgentNotice(info);
+            var origin = factory.SubAgentOriginSession;
+            var write = origin is null
+                ? sessions.RecordSubAgentEventAsync(info)
+                : sessions.RecordSubAgentEventAsync(origin, info);
+            sessions.TrackBackgroundEventWrite(write);
+        };
         var modelPicker = new ModelPicker(
             ui,
             keySource,
             setTreatControlCAsInput: SetTreatControlCAsInput,
-            isTerminal: IsInteractiveTerminal);
+            isTerminal: IsInteractiveTerminal,
+            inputOwnership: inputOwnership);
         var modelCommands = new ModelCommandHandler(
             ui,
             modelSettings,
@@ -187,6 +220,7 @@ internal static class Program
         {
             // Resolve managed state before any provider credentials or clients are touched.
             active = await sessions.LoadOrCreateAsync().ConfigureAwait(false);
+            factory.SetSubAgentOriginSession(active);
             (_, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -231,11 +265,14 @@ internal static class Program
         {
             exitCode = options.Command == Command.Run
                 ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
-                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache, keySource)
+                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache, keySource, subAgentCommands)
                     .ConfigureAwait(false);
         }
         finally
         {
+            // Stop and join sub-agents before the final save: their last usage events are
+            // forwarded into the active in-memory session and must be persisted too.
+            await QuiesceForShutdownAsync(factory, sessions).ConfigureAwait(false);
             SaveLatestToDisk(ui, sessions);
             ui.RestoreCursor();
         }
@@ -246,6 +283,23 @@ internal static class Program
         typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
         ?? typeof(Program).Assembly.GetName().Version?.ToString()
         ?? "0.0.0").Split('+')[0];
+
+    /// <summary>
+    /// Stops and joins the active sub-agent manager, then drains its lifecycle writes, so the
+    /// final save includes usage that children reported while winding down.
+    /// </summary>
+    private static async Task QuiesceForShutdownAsync(AgentFactory factory, SessionManager sessions)
+    {
+        try
+        {
+            await factory.RetireSubAgentsForSessionSwitchAsync(CancellationToken.None).ConfigureAwait(false);
+            await sessions.DrainPendingEventWritesAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Shutdown must remain best-effort: the session save still happens afterwards.
+        }
+    }
 
     /// <summary>Executes a single task (the <c>run</c> command). Returns the process exit code.</summary>
     private static async Task<int> RunOnceAsync(
@@ -264,6 +318,7 @@ internal static class Program
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                 factory.ModelSettings);
             exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+            ui.FlushPendingSubAgentNotices();
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
         }
@@ -284,7 +339,8 @@ internal static class Program
         SessionCommandHandler sessionCommands,
         ModelCommandHandler modelCommands,
         StatusBarSnapshotCache statusBarCache,
-        ConsoleReplKeySource keySource)
+        ConsoleReplKeySource keySource,
+        SubAgentCommandHandler subAgentCommands)
     {
         // Show the trailing viewport of an existing conversation so resuming looks like where
         // the user left off (suppressed automatically in --raw / redirected output and empty sessions).
@@ -316,6 +372,7 @@ internal static class Program
         var replHistory = new ReplHistory();
         replHistory.SeedFromSession(sessions.Active?.Session);
         var activeSessionId = sessions.Active?.Session.SessionId;
+        var inputOwnership = ui.InputOwnership;
         Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
             ExternalEditorLauncher.EditAsync(
                 initial,
@@ -349,45 +406,57 @@ internal static class Program
                 // translated from CR ('\r') to LF ('\n').
                 try { _ = Console.KeyAvailable; } catch { }
             }
-            ui.WriteReplPrompt();
-            ui.BeginReplInput();
+            // Own terminal input from just before the prompt is painted until the submitted line is
+            // fully rendered. Background sub-agent authorization prompts can then never steal a
+            // keystroke from the prompt; completion notices are queued and flushed below.
             string? line = null;
             string? displayLine = null;
             var endedWithNewline = false;
             int? renderedRows = null;
             var readSucceeded = false;
+            var promptInputLease = inputOwnership?.EnterForeground();
             try
             {
-                if (useInteractiveEditor)
+                ui.WriteReplPrompt();
+                ui.BeginReplInput();
+                try
                 {
-                    var draft = pendingDraft;
-                    pendingDraft = null;
-                    var result = await interactiveReader.ReadAsync(draft).ConfigureAwait(false);
-                    line = result.Line;
-                    displayLine = result.DisplayText;
-                    endedWithNewline = result.EndedWithNewline;
-                    renderedRows = result.RenderedRows;
+                    if (useInteractiveEditor)
+                    {
+                        var draft = pendingDraft;
+                        pendingDraft = null;
+                        var result = await interactiveReader.ReadAsync(draft).ConfigureAwait(false);
+                        line = result.Line;
+                        displayLine = result.DisplayText;
+                        endedWithNewline = result.EndedWithNewline;
+                        renderedRows = result.RenderedRows;
+                    }
+                    else
+                    {
+                        // High-level Spectre prompts repaint their own prompt line and reprompt on
+                        // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
+                        // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
+                        (line, endedWithNewline) = ReadReplLine(Console.In);
+                        displayLine = line;
+                    }
+                    readSucceeded = true;
                 }
-                else
+                finally
                 {
-                    // High-level Spectre prompts repaint their own prompt line and reprompt on
-                    // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
-                    // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
-                    (line, endedWithNewline) = ReadReplLine(Console.In);
-                    displayLine = line;
+                    // Only Enter creates a new echoed row; EOF at an empty prompt blanks the bar 1 row
+                    // above without a blank separator, while EOF after pending text stays non-destructive
+                    // so upward erasure can never delete the preceding output row.
+                    if (readSucceeded)
+                        ui.EndReplInput(line is not null, displayLine, endedWithNewline, renderedRows);
+                    else
+                        ui.EndReplInputNonDestructively();
                 }
-                readSucceeded = true;
             }
             finally
             {
-                // Only Enter creates a new echoed row; EOF at an empty prompt blanks the bar 1 row
-                // above without a blank separator, while EOF after pending text stays non-destructive
-                // so upward erasure can never delete the preceding output row.
-                if (readSucceeded)
-                    ui.EndReplInput(line is not null, displayLine, endedWithNewline, renderedRows);
-                else
-                    ui.EndReplInputNonDestructively();
+                promptInputLease?.Dispose();
             }
+            ui.FlushPendingSubAgentNotices();
             if (line is null) // Ctrl+D / empty-prompt Ctrl+C / end of redirected input
             {
                 SpectreWidgets.WriteBlankLine(ui.RenderConsole);
@@ -429,9 +498,16 @@ internal static class Program
                         continue;
                     }
 
-                    if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands)
-                            .ConfigureAwait(false))
-                        break;
+                    try
+                    {
+                        if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands, subAgentCommands)
+                                .ConfigureAwait(false))
+                            break;
+                    }
+                    finally
+                    {
+                        ui.FlushPendingSubAgentNotices();
+                    }
                     var currentSessionId = sessions.Active?.Session.SessionId;
                     if (!string.Equals(currentSessionId, activeSessionId, StringComparison.Ordinal))
                     {
@@ -457,6 +533,7 @@ internal static class Program
             }
             finally
             {
+                ui.FlushPendingSubAgentNotices();
                 ui.EndCursorHiddenTurn(hideCursor);
             }
         }
@@ -547,7 +624,8 @@ internal static class Program
         ConsoleUi ui,
         ConfigManager config,
         SessionCommandHandler sessionCommands,
-        ModelCommandHandler? modelCommands = null)
+        ModelCommandHandler? modelCommands = null,
+        SubAgentCommandHandler? subAgentCommands = null)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -593,6 +671,15 @@ internal static class Program
 
             case "/session":
                 await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
+                return false;
+
+            case "/subagents":
+                if (subAgentCommands is null)
+                {
+                    ui.Error("/subagents is not available in this session.");
+                    return false;
+                }
+                await subAgentCommands.HandleAsync(arg).ConfigureAwait(false);
                 return false;
 
             case "/model":

@@ -368,14 +368,14 @@ public class ModelCommandHandlerTests
 
         foreach (var command in new[] { "/model", "/reasoning", "/context-window" })
         {
-            Assert.False(await (Task<bool>)method.Invoke(null, [command, ui, null!, null!, handler])!);
+            Assert.False(await (Task<bool>)method.Invoke(null, [command, ui, null!, null!, handler, null])!);
         }
 
         Assert.Contains("model: provider default", console.Output, StringComparison.Ordinal);
         Assert.Contains("reasoning: provider default", console.Output, StringComparison.Ordinal);
         Assert.Contains("context window: 1,000,000 tokens", console.Output, StringComparison.Ordinal);
 
-        Assert.False(await (Task<bool>)method.Invoke(null, ["/model", ui, null!, null!, null])!);
+        Assert.False(await (Task<bool>)method.Invoke(null, ["/model", ui, null!, null!, null, null])!);
         Assert.Contains("/model is not available in this session.", console.Output, StringComparison.Ordinal);
     }
 

@@ -29,6 +29,11 @@ internal static class ToolDisplayLabels
         "git_fetch" => "Git Fetch",
         "git_pull" => "Git Pull",
         "ask_user" => "Question",
+        "start_sub_agent" => "Sub-Agent Start",
+        "await_sub_agents" => "Sub-Agents Await",
+        "get_sub_agent_status" => "Sub-Agent Status",
+        "list_sub_agent_models" => "Sub-Agent Models",
+        "cancel_sub_agent" => "Sub-Agent Cancel",
         _ => name,
     };
 

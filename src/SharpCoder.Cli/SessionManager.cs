@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SharpCoder.SubAgents;
 
 namespace SharpCoder.Cli;
 
@@ -20,6 +21,8 @@ internal sealed class SessionManager : IDisposable
     private readonly string _workDirectoryKey;
 
     private readonly SemaphoreSlim _checkpointGate = new(1, 1);
+    private readonly object _eventWritesLock = new();
+    private readonly HashSet<Task> _pendingEventWrites = [];
     private ManagedSession? _active;
     private int? _pendingCheckpointNumber;
     private string? _pendingCheckpointFile;
@@ -105,6 +108,9 @@ internal sealed class SessionManager : IDisposable
 
     /// <summary>Resolved SharpCoder home, used as the private root for new session directories.</summary>
     public string HomePath => _home.Path;
+
+    /// <summary>The directory that contains all managed session folders.</summary>
+    public string SessionsPath => _home.SessionsPath;
 
     /// <summary>Name of the active managed session, or null in ephemeral mode.</summary>
     public string? ActiveSessionName => _active?.Info.Name;
@@ -212,12 +218,43 @@ internal sealed class SessionManager : IDisposable
         SessionArtifactPaths.Resolve(RequireArtifactsRoot(), relativePath);
 
     /// <summary>
+    /// Resolves an artifact path inside an explicit session's folder. This is the origin-bound
+    /// counterpart used by sub-agent tools, which must not follow a later REPL session switch.
+    /// </summary>
+    public string ResolveArtifactPath(ManagedSession session, string? relativePath)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        var root = session.ArtifactsDirectory
+                   ?? throw new InvalidOperationException("The session has no artifacts folder.");
+        return SessionArtifactPaths.Resolve(Path.GetFullPath(root), relativePath);
+    }
+
+    /// <summary>
     /// Creates the private parent directories for an already-resolved artifact path and rechecks
     /// that no symlink/reparse point was introduced before the atomic write.
     /// </summary>
     public void EnsureArtifactParentDirectory(string artifactPath)
     {
         var root = EnsureArtifactsDirectory();
+        EnsureArtifactParentDirectory(root, artifactPath);
+    }
+
+    /// <summary>
+    /// Creates artifact parent directories under an explicit origin session's root, without
+    /// consulting the live active session.
+    /// </summary>
+    public void EnsureArtifactParentDirectory(ManagedSession session, string artifactPath)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        var root = session.ArtifactsDirectory
+                   ?? throw new InvalidOperationException("The session has no artifacts folder.");
+        root = Path.GetFullPath(root);
+        SessionPermissions.CreateDirectory(root, _home.Path);
+        EnsureArtifactParentDirectory(root, artifactPath);
+    }
+
+    private void EnsureArtifactParentDirectory(string root, string artifactPath)
+    {
         var fullPath = Path.GetFullPath(artifactPath);
         if (!WorkspacePaths.IsAtOrUnder(fullPath, root))
             throw new ArgumentException("The artifact path escapes the session artifacts directory.");
@@ -245,6 +282,28 @@ internal sealed class SessionManager : IDisposable
         });
     }
 
+    /// <summary>
+    /// Appends a bounded, non-fatal artifact-write record to an explicit origin session's event
+    /// log. A sub-agent started before a session switch keeps its event in that session.
+    /// </summary>
+    public Task RecordArtifactWriteAsync(
+        ManagedSession origin, string relativePath, long bytes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        _ = ct;
+        if (!CanWriteOriginMetadata(origin))
+            return Task.CompletedTask;
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "artifact_written",
+            TimestampUtc = _utcNow(),
+            SessionId = origin.Session.SessionId,
+            Name = origin.Manifest?.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{relativePath} ({bytes} bytes)", SessionEventLog.MaxDetailChars),
+        }, origin.EventsPath);
+    }
+
     /// <summary>Appends a bounded, non-fatal artifact-deletion record to the active session's event log.</summary>
     public Task RecordArtifactDeletedAsync(string relativePath, long bytes, CancellationToken ct = default)
     {
@@ -260,6 +319,48 @@ internal sealed class SessionManager : IDisposable
             Detail = SessionEventLog.Sanitize(
                 $"{relativePath} ({bytes} bytes)", SessionEventLog.MaxDetailChars),
         });
+    }
+
+    /// <summary>
+    /// Appends a bounded, non-fatal artifact-deletion record to an explicit origin session.
+    /// </summary>
+    public Task RecordArtifactDeletedAsync(
+        ManagedSession origin, string relativePath, long bytes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        _ = ct;
+        if (!CanWriteOriginMetadata(origin))
+            return Task.CompletedTask;
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "artifact_deleted",
+            TimestampUtc = _utcNow(),
+            SessionId = origin.Session.SessionId,
+            Name = origin.Manifest?.DisplayName,
+            Detail = SessionEventLog.Sanitize(
+                $"{relativePath} ({bytes} bytes)", SessionEventLog.MaxDetailChars),
+        }, origin.EventsPath);
+    }
+
+    /// <summary>
+    /// Quiesces child-originated writes before a session-folder operation that must not race an
+    /// artifact operation or lifecycle append. The caller holds the old owner lock; this awaits
+    /// in-flight event writes and waits for artifact mutations already admitted by the origin to
+    /// finish. New operations fail closed while the transition flag is set.
+    /// </summary>
+    public async Task BeginSessionFolderTransitionAsync(ManagedSession origin, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        origin.IsTransitioning = true;
+        await DrainPendingEventWritesAsync(ct).ConfigureAwait(false);
+        await SessionArtifactTools.WaitForOriginWritesAsync(origin, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Releases the transition gate after a successful folder operation.</summary>
+    public static void EndSessionFolderTransition(ManagedSession origin)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        origin.IsTransitioning = false;
     }
 
     /// <summary>Appends a bounded, non-fatal user-question record to the active session's event log.</summary>
@@ -283,6 +384,121 @@ internal sealed class SessionManager : IDisposable
             UserInput = SessionEventLog.Sanitize(
                 result.ToCompactSummary(SessionEventLog.MaxPreviewChars), SessionEventLog.MaxPreviewChars),
         });
+    }
+
+    /// <summary>
+    /// Appends a bounded, non-fatal sub-agent lifecycle record (<c>sub_agent_started</c> or
+    /// <c>sub_agent_completed</c>) to the active session's event log.
+    /// </summary>
+    public Task RecordSubAgentEventAsync(SubAgentInfo info, CancellationToken ct = default)
+    {
+        _ = ct;
+        if (!CanWriteMetadata() || info is null || string.IsNullOrEmpty(info.Id))
+            return Task.CompletedTask;
+        return TryAppendEventAsync(BuildSubAgentEvent(_active!, info, _utcNow()), _active!.EventsPath);
+    }
+
+    /// <summary>
+    /// Appends a bounded, non-fatal sub-agent lifecycle record to the session that was active
+    /// when the sub-agent started, even if the REPL switched to another session while it ran.
+    /// Returns the actual append task so callers can observe/drain it before releasing the
+    /// origin session's lock.
+    /// </summary>
+    public Task RecordSubAgentEventAsync(
+        ManagedSession origin, SubAgentInfo info, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        _ = ct;
+        if (!CanWriteOriginMetadata(origin) || info is null || string.IsNullOrEmpty(info.Id))
+            return Task.CompletedTask;
+        return TryAppendEventAsync(BuildSubAgentEvent(origin, info, _utcNow()), origin.EventsPath);
+    }
+
+    private SessionEventRecord BuildSubAgentEvent(ManagedSession session, SubAgentInfo info, DateTimeOffset now)
+    {
+        var started = info.Status == SubAgentStatus.Running;
+        var elapsed = (info.CompletedAt ?? now) - info.StartedAt;
+        if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+        var detail = $"{(started ? "running" : info.Status.ToString().ToLowerInvariant())} · " +
+                     $"{SessionEventLog.Sanitize(info.Model, 60)} · {elapsed.TotalSeconds:0.0}s · " +
+                     $"in={info.InputTokens ?? 0}/out={info.OutputTokens ?? 0}";
+        var userInput = started ? info.Task : info.Error;
+        return new SessionEventRecord
+        {
+            Kind = started ? "sub_agent_started" : "sub_agent_completed",
+            TimestampUtc = now,
+            SessionId = session.Session.SessionId,
+            Name = SessionEventLog.Sanitize(info.Id, 60),
+            Detail = SessionEventLog.Sanitize(detail, SessionEventLog.MaxDetailChars),
+            UserInput = string.IsNullOrWhiteSpace(userInput)
+                ? null
+                : SessionEventLog.Sanitize(userInput, SessionEventLog.MaxPreviewChars),
+        };
+    }
+
+    private bool CanWriteOriginMetadata(ManagedSession session) =>
+        HistoryEnabled && session.Manifest is not null && session.Info.Directory is not null;
+
+    /// <summary>
+    /// Tracks an event-write task started by a lifecycle observer. Session switches call
+    /// <see cref="DrainPendingEventWritesAsync"/> before releasing the old session lock so a
+    /// late append cannot race the transition.
+    /// </summary>
+    public void TrackBackgroundEventWrite(Task task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (task.IsCompleted)
+            return;
+        lock (_eventWritesLock)
+            _pendingEventWrites.Add(task);
+
+        // Observe faults immediately and remove completed entries, so a long-lived session does
+        // not retain every event write forever. Drain still picks up anything still in flight.
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var (owner, tracked) = ((SessionManager, Task))state!;
+                lock (owner._eventWritesLock)
+                    owner._pendingEventWrites.Remove(tracked);
+                _ = completed.Exception; // observed; writes are non-fatal by contract
+            },
+            (this, task),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Awaits all event writes accepted so far. Each observer uses an origin-bound session, so
+    /// draining here cannot redirect a write to whichever session happens to be active later.
+    /// </summary>
+    public async Task DrainPendingEventWritesAsync(CancellationToken ct = default)
+    {
+        while (true)
+        {
+            Task[] pending;
+            lock (_eventWritesLock)
+                pending = _pendingEventWrites.ToArray();
+            if (pending.Length == 0)
+                return;
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Event writes are non-fatal by contract; a fault here must not block a switch.
+            }
+            lock (_eventWritesLock)
+            {
+                foreach (var done in pending)
+                    _pendingEventWrites.Remove(done);
+            }
+        }
     }
 
     private string RequireArtifactsRoot()

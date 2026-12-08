@@ -42,6 +42,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
     private readonly Func<CancellationToken, ValueTask<char?>> _readFallbackKey;
     private readonly bool _isUnix;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly InputOwnershipGate? _inputOwnership;
 
     public TerminalQuestionPrompter(
         ConsoleUi ui,
@@ -51,7 +52,8 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         Func<bool>? isTerminal = null,
         Func<string?>? readFallbackLine = null,
         Func<CancellationToken, ValueTask<char?>>? readFallbackKey = null,
-        bool? isUnix = null)
+        bool? isUnix = null,
+        InputOwnershipGate? inputOwnership = null)
     {
         _ui = ui ?? throw new ArgumentNullException(nameof(ui));
         _keys = keys ?? throw new ArgumentNullException(nameof(keys));
@@ -61,6 +63,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         _readFallbackLine = readFallbackLine ?? Console.In.ReadLine;
         _readFallbackKey = readFallbackKey ?? (ct => ReadSingleKeyAsync(ui.RenderConsole, ct));
         _isUnix = isUnix ?? !OperatingSystem.IsWindows();
+        _inputOwnership = inputOwnership ?? ui.InputOwnership;
     }
 
     public bool IsAvailable => _isTerminal() && _ui.CanPromptInteractive;
@@ -81,6 +84,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         ct.ThrowIfCancellationRequested();
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
+        var inputLease = _inputOwnership?.EnterForeground();
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -119,6 +123,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         }
         finally
         {
+            inputLease?.Dispose();
             _gate.Release();
         }
     }

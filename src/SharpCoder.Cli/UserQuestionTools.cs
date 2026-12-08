@@ -20,13 +20,16 @@ internal sealed class UserQuestionTools
     private readonly IUserQuestionPrompter _prompter;
     private readonly Func<UserQuestionRequest, UserQuestionResult, CancellationToken, Task>? _recordEvent;
     private readonly IReadOnlyList<AITool> _tools;
+    private readonly Func<CancellationTokenSource?>? _turnCancellationSource;
 
     public UserQuestionTools(
         IUserQuestionPrompter prompter,
-        Func<UserQuestionRequest, UserQuestionResult, CancellationToken, Task>? recordEvent = null)
+        Func<UserQuestionRequest, UserQuestionResult, CancellationToken, Task>? recordEvent = null,
+        Func<CancellationTokenSource?>? turnCancellationSource = null)
     {
         _prompter = prompter ?? throw new ArgumentNullException(nameof(prompter));
         _recordEvent = recordEvent;
+        _turnCancellationSource = turnCancellationSource;
         _tools =
         [
             AIFunctionFactory.Create(
@@ -112,7 +115,19 @@ internal sealed class UserQuestionTools
             return error ?? "Invalid ask_user arguments.";
         }
 
-        var result = await _prompter.AskAsync(request, cancellationToken).ConfigureAwait(false);
+        UserQuestionResult result;
+        try
+        {
+            result = await _prompter.AskAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The rich prompt reads Ctrl+C as a key (the OS does not cancel the token). Translate
+            // that key into the owning turn's cancellation so no further model/tool round runs,
+            // then preserve the cancellation identity expected by the agent loop.
+            try { _turnCancellationSource?.Invoke()?.Cancel(); } catch { }
+            throw;
+        }
 
         SessionArtifactFactsContext.PublishQuestion(new UserQuestionRenderFacts(
             Subject: request.DisplaySubject,

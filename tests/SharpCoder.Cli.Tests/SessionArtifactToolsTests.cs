@@ -560,6 +560,70 @@ public class SessionArtifactToolsTests
     }
 
     [Fact]
+    public async Task OriginBoundTools_AfterActiveSwitch_WriteFilesAndEventsOnlyToOrigin()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var origin = harness.Active;
+        var originTools = harness.Tools.ForOrigin(origin);
+
+        var branch = await harness.Manager.NewAsync("branch", TestContext.Current.CancellationToken);
+        Assert.NotSame(origin, branch);
+
+        var first = await originTools.WriteSessionArtifactAsync(
+            "origin-note.md", "written before switch", TestContext.Current.CancellationToken);
+        var second = await originTools.WriteSessionArtifactAsync(
+            "origin-note.md", "written after switch", TestContext.Current.CancellationToken);
+
+        Assert.Contains("Wrote", first, StringComparison.Ordinal);
+        Assert.Contains("Wrote", second, StringComparison.Ordinal);
+        Assert.Equal(
+            "written after switch",
+            await File.ReadAllTextAsync(
+                Path.Combine(origin.ArtifactsDirectory!, "origin-note.md"),
+                TestContext.Current.CancellationToken));
+        Assert.False(File.Exists(Path.Combine(branch.ArtifactsDirectory!, "origin-note.md")));
+
+        var originEvents = await File.ReadAllTextAsync(
+            origin.EventsPath!, TestContext.Current.CancellationToken);
+        var branchEvents = await File.ReadAllTextAsync(
+            branch.EventsPath!, TestContext.Current.CancellationToken);
+        Assert.Equal(2, CountOccurrences(originEvents, "artifact_written"));
+        Assert.DoesNotContain("artifact_written", branchEvents, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EditSessionArtifactAsync_ConcurrentDistinctEdits_AreSerializedAndAllApplied()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        const int editCount = 16;
+        var lines = Enumerable.Range(0, editCount).Select(i => $"line-{i}").ToArray();
+        await File.WriteAllTextAsync(
+            Path.Combine(harness.ArtifactsDirectory, "shared.md"),
+            string.Join("\n", lines) + "\n",
+            TestContext.Current.CancellationToken);
+
+        var tasks = Enumerable.Range(0, editCount).Select(async i =>
+        {
+            await Task.Yield();
+            // Include line boundaries: "line-1" alone is also a prefix of "line-10" and would
+            // correctly be rejected as ambiguous.
+            var result = await harness.Tools.EditSessionArtifactAsync(
+                "shared.md", $"line-{i}\n", $"edited-{i}\n", TestContext.Current.CancellationToken);
+            Assert.Contains("Edited artifact", result, StringComparison.Ordinal);
+        });
+        await Task.WhenAll(tasks);
+
+        var final = await File.ReadAllTextAsync(
+            Path.Combine(harness.ArtifactsDirectory, "shared.md"),
+            TestContext.Current.CancellationToken);
+        for (var i = 0; i < editCount; i++)
+        {
+            Assert.Contains($"edited-{i}", final, StringComparison.Ordinal);
+            Assert.DoesNotContain($"line-{i}", final, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task RenderFacts_NotPublishedOnHandledFailures()
     {
         await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);

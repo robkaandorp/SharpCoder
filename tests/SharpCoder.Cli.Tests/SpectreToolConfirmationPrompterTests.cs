@@ -281,6 +281,60 @@ public class SpectreToolConfirmationPrompterTests
         Assert.Contains("AFTER_TEXT", console.Output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task SubAgentPrompt_ForegroundOwnsInput_FailsClosedWithoutReadingOrDrawing()
+    {
+        var gate = new InputOwnershipGate();
+        using var foreground = gate.EnterForeground();
+        var console = TestConsoleFactory.Create();
+        var keyReads = 0;
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => { keyReads++; return Key('y'); },
+            inputOwnership: gate);
+        var ctx = SubAgentAuthorizationContextFactory.Create("write_file", "sub-7", ("filePath", "a.cs"));
+
+        var answer = await prompter.AskAsync(ctx, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolConfirmationAnswer.No, answer);
+        Assert.Equal(0, keyReads);
+        Assert.Equal(string.Empty, console.Output);
+    }
+
+    [Fact]
+    public async Task SubAgentPrompt_NoForegroundOwner_CanUseBackgroundLease()
+    {
+        var gate = new InputOwnershipGate();
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => Key('y'),
+            inputOwnership: gate);
+        var ctx = SubAgentAuthorizationContextFactory.Create("write_file", "sub-7", ("filePath", "a.cs"));
+
+        var answer = await prompter.AskAsync(ctx, TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolConfirmationAnswer.Yes, answer);
+        Assert.False(gate.IsOwned);
+    }
+
+    [Fact]
+    public async Task ParentPrompt_InSameFlow_IsReentrantAndStillReadsAnswer()
+    {
+        var gate = new InputOwnershipGate();
+        var console = TestConsoleFactory.Create();
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => Key('y'),
+            inputOwnership: gate);
+        using var foreground = gate.EnterForeground();
+
+        var answer = await prompter.AskAsync(Context(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(ToolConfirmationAnswer.Yes, answer);
+        Assert.True(gate.IsOwned);
+    }
+
     private sealed class ThrowingPrompter : IToolConfirmationPrompter
     {
         public Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct) =>

@@ -69,6 +69,8 @@ internal sealed class StructuredToolCallRenderer
             "web_search" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
             "web_fetch" => ToolDisplayFormatters.Argument(detail.Arguments, "url"),
             "ask_user" => QuestionSubjectFromArgs(detail.Arguments),
+            _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
+                SubAgentToolDisplay.StartSubject(detail.Name, detail.Arguments).Clip(_width).Plain,
             _ => null,
         };
         // Keep the status label as plain text: TurnStatusIndicator writes transient frames raw
@@ -125,7 +127,17 @@ internal sealed class StructuredToolCallRenderer
         if (detail.Name == UserQuestionTools.AskUserToolName)
             UserQuestionRenderFactsStore.TryGet(detail, out questionFacts);
 
-        var status = detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true
+        // Sub-agent tools report failures inside their JSON payload rather than via IsError.
+        // Parse once here so the glyph reflects the true outcome.
+        SubAgentToolDisplayResult? subAgentResult = null;
+        if (SubAgentToolDisplay.IsSubAgentTool(detail.Name))
+        {
+            var parsed = SubAgentToolDisplay.Result(detail.Name, detail.Arguments, detail.Result);
+            subAgentResult = new SubAgentToolDisplayResult(parsed.Subject, parsed.Metrics, parsed.Failed);
+        }
+
+        var status = detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true ||
+                     subAgentResult?.Failed == true
             ? "[red]✗[/]"
             : "[green]✓[/]";
         var label = Label(detail.Name);
@@ -161,6 +173,7 @@ internal sealed class StructuredToolCallRenderer
             "web_search" => WebSearchParts(args),
             "web_fetch" => WebFetchParts(args),
             UserQuestionTools.AskUserToolName => QuestionParts(args, questionFacts),
+            _ when subAgentResult is { } sub => (sub.Subject, sub.Metrics),
             _ => GenericParts(detail),
         };
 
@@ -451,6 +464,8 @@ internal sealed class StructuredToolCallRenderer
             "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
             "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
             UserQuestionTools.AskUserToolName => CompactSubject.Plain(QuestionSubjectFromArgs(args) ?? "?"),
+            _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
+                SubAgentToolDisplay.StartSubject(detail.Name, args),
             _ => CompactSubject.Plain(string.Join(", ", args.Take(3)
                 .Select(a => $"{a.Key}={ToolDisplayFormatters.FormatValue(a.Value)}"))),
         };

@@ -860,6 +860,18 @@ public class UsageBreakdownEstimateTests
             ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             var index = Receive(messages, options);
+            if (StreamScript is null && response is not null)
+            {
+                // Sub-agents now execute through the streaming tool loop. A response-only fake
+                // still has a scripted answer, so expose it as one equivalent stream.
+                foreach (var update in response(index).ToChatResponseUpdates())
+                {
+                    DeliveredUpdates++;
+                    yield return update;
+                }
+                yield break;
+            }
+
             await foreach (var update in (StreamScript ?? throw new NotSupportedException())(index).WithCancellation(cancellationToken))
             {
                 DeliveredUpdates++;

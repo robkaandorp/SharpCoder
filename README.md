@@ -80,7 +80,7 @@ var agent = new CodingAgent(chatClient, options);
 
 The callback and correlation ID are captured together when the `CodingAgent` is constructed and stay fixed for its lifetime. Accepted sub-agent children inherit that captured pair; later `AgentOptions` mutations affect only agents constructed afterwards. A denial, callback fault or null decision fails closed before tool side effects. Callback-fault details are sanitized and never shown to the model on both the manual-streaming and `FunctionInvokingChatClient` paths; the host-approved reason supplied to `Deny` is model-visible. Caller cancellation propagates.
 
-All locally invokable tools are guarded: built-in bash, file-operation and skills tools, custom `AIFunction` tools, and the four sub-agent tools. When authorization is enabled, non-`AIFunction` custom tools fail closed while `BuildChatOptions` builds the model request. With no callback configured, tool behavior is unchanged from previous versions.
+All locally invokable tools are guarded: built-in bash, file-operation and skills tools, custom `AIFunction` tools, and the five sub-agent tools. When authorization is enabled, non-`AIFunction` custom tools fail closed while `BuildChatOptions` builds the model request. With no callback configured, tool behavior is unchanged from previous versions.
 
 This callback boundary covers only tools SharpCoder registers for the model. Trusted host entry points are outside it and must be authorized by the host when needed: direct use of raw `FileTools`, host-retained unwrapped custom functions, and public `SubAgentManager.StartAsync`.
 
@@ -210,14 +210,20 @@ var agent = new CodingAgent(mainClient, new AgentOptions
         AvailableModels =
         {
             new SubAgentModelInfo("llama3.2", "Fast summarizer", 128_000),
+            // Per-profile overrides are optional; unset values inherit the parent/defaults.
             new SubAgentModelInfo("qwen2.5-coder", "Coding specialist", 131_072)
+            {
+                ReasoningEffort = ReasoningEffort.High,
+                MaxSteps = 30,
+                CompactionRetainTokens = 8_000,
+            }
         },
         ClientFactory = modelId => new OllamaApiClient(new Uri("http://localhost:11434"), modelId)
     }
 });
 
-// The agent gains four tools: start_sub_agent, await_sub_agents,
-// get_sub_agent_status, list_sub_agent_models.
+// The agent gains five tools: start_sub_agent, await_sub_agents,
+// get_sub_agent_status, list_sub_agent_models, cancel_sub_agent.
 // Sub-agents run read-only by default and cannot exceed the parent's capabilities.
 
 var result = await agent.ExecuteAsync("Analyze the codebase and summarize the architecture");
@@ -235,11 +241,14 @@ await agent.DisposeAsync();
 | `DefaultEnableFileOps` | true | Default file-ops tool flag for sub-agents |
 | `DefaultEnableFileWrites` | false | Default file-writes tool flag for sub-agents |
 | `DefaultEnableSkills` | true | Default skills tool flag for sub-agents |
-| `MaxSteps` | 25 | Maximum agent-loop steps per sub-agent |
+| `MaxSteps` | 25 | Maximum agent-loop steps per sub-agent (overridable per model via `SubAgentModelInfo.MaxSteps`) |
+| `AutoLoadWorkspaceInstructions` | false | Opt-in child loading of `AGENTS.md` and `.github/copilot-instructions.md` |
+| `CustomInstructions` | null | Extra instructions appended to every child system prompt |
+| `ChildCustomToolsFactory` | null | Builds child-only custom tools from a `SubAgentChildContext`; names colliding with sub-agent tools are rejected |
 | `ClientFactory` | null | Maps a model ID to an `IChatClient`; required when a sub-agent requests a model from `AvailableModels` |
 | `DefaultClient` | null | Fallback client when no model is specified; when null the parent agent's client is used |
 
-Sub-agents can never exceed the parent agent's enabled capabilities (bash, file ops, file writes, skills). LLM-supplied overrides are clamped by the parent's flags, snapshotted at manager creation. Sub-agents run read-only by default.
+`SubAgentModelInfo` adds optional `ReasoningEffort`, `MaxSteps`, and `CompactionRetainTokens` init properties; when set they override the child's reasoning, step budget and compaction tail for that model, and a positive `ContextWindow` also becomes the child's `MaxContextTokens`. `start_sub_agent`, `await_sub_agents`, `get_sub_agent_status`, `list_sub_agent_models`, and `cancel_sub_agent` are the five model-visible tools. `ToolAuthorizationContext.SubAgentId` identifies which child invoked a guarded tool; `ToolAuthorizationCorrelationId` is unchanged. Sub-agents can never exceed the parent agent's enabled capabilities (bash, file ops, file writes, skills). LLM-supplied overrides are clamped by the parent's flags, snapshotted at manager creation. Sub-agents run read-only by default.
 
 ### Observing sub-agent progress
 
@@ -549,7 +558,13 @@ dotnet run --project src/SharpCoder.Cli
 
 Examples below use the source binary name `SharpCoder.Cli`; substitute `sharpcoder` when using the installed .NET tool.
 
-In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/new`, `/fork`, `/compact`, `/session`, `/model`, `/models`, `/reasoning`, `/context-window`, `/config`, `/markdown`, `/verbose`, `/statusbar`, `/edit`, `/code`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. The interactive REPL prompt supports **multiline paste** (bracketed paste mode plus a burst-paste fallback, collapsing multiline or >200-char pastes into atomic compact `[Pasted text #1 +N lines]` pills that expand to the full text on Enter or `Ctrl+E`), **`Ctrl+E`** (or `/edit`) to open your external editor (`--editor` / YAML `editor` → `SHARPCODER_EDITOR` → `VISUAL` → `EDITOR` → OS default) and load the edited text back into the prompt for review before hitting Enter, manual newlines (`Shift+Enter`, `Alt+Enter`, `Ctrl+J`, or trailing `\` + `Enter`), word editing (`Ctrl+Left`/`Ctrl+Right`, `Ctrl+Backspace`/`Ctrl+W`, `Ctrl+Delete`/`Alt+D`, `Ctrl+U`/`Ctrl+K`, `Home`/`End`), per-session `Up`/`Down` prompt history, and non-destructive `Ctrl+C` (clears a non-empty draft; exits cleanly when empty). An inline status bar sits on the row above the input, showing model/reasoning, session name, live activity (`idle`, `thinking`, `tool: …`, `compacting`) with elapsed time and color-coded context usage; during active turns it replaces the separate `thinking…` spinner with a solid single-row `thinking` bar (refreshing once per second to avoid flicker) and becomes the bottom row of the transient status region during tool calls or compaction. Because user input wraps downward below the bar, long prompts never overwrite it, and the idle bar row is blanked on Enter or empty-prompt EOF whenever it remains inside the viewport (leaving very long pastes that scroll the bar out of view, and pending input submitted with Ctrl+D, untouched so prior output is never erased). It is disabled automatically on raw/redirected, non-interactive, non-ANSI, no-color and very narrow terminals; use `--no-status-bar`, `status-bar: false` in YAML, or `/statusbar off` to opt out. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; plain consoles keep the existing prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--home <dir>` for the managed-session/config home, `--new [name]` / `--new=<name>` to start a fresh session, `--fork [name]` / `--fork=<name>` to branch the current session, `--open <name>` to switch to an existing one, `--no-session-history` for an in-memory run, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file` and omit `write_session_artifact`/`delete_session_artifact`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for workspace writes, session-artifact writes/deletes, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--no-status-bar` to hide the inline status bar, `--editor <cmd>` to choose the external editor for `Ctrl+E`/`/edit`, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `-m|--model` for provider-prefixed model ids (`copilot/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir. The latest managed session for that workdir resumes by default; see [managed sessions](#managed-sessions).
+In interactive mode the banner is followed by a prompt; `/help` lists the slash commands (`/new`, `/fork`, `/compact`, `/session`, `/subagents`, `/model`, `/models`, `/reasoning`, `/context-window`, `/config`, `/markdown`, `/verbose`, `/statusbar`, `/edit`, `/code`, `/clear`, `/exit`). On interactive ANSI terminals each REPL input line is highlighted with a subdued dark-navy background and bright-white typed text, so the prompt and the text you type stand out from earlier output without reducing readability. The interactive REPL prompt supports **multiline paste** (bracketed paste mode plus a burst-paste fallback, collapsing multiline or >200-char pastes into atomic compact `[Pasted text #1 +N lines]` pills that expand to the full text on Enter or `Ctrl+E`), **`Ctrl+E`** (or `/edit`) to open your external editor (`--editor` / YAML `editor` → `SHARPCODER_EDITOR` → `VISUAL` → `EDITOR` → OS default) and load the edited text back into the prompt for review before hitting Enter, manual newlines (`Shift+Enter`, `Alt+Enter`, `Ctrl+J`, or trailing `\` + `Enter`), word editing (`Ctrl+Left`/`Ctrl+Right`, `Ctrl+Backspace`/`Ctrl+W`, `Ctrl+Delete`/`Alt+D`, `Ctrl+U`/`Ctrl+K`, `Home`/`End`), per-session `Up`/`Down` prompt history, and non-destructive `Ctrl+C` (clears a non-empty draft; exits cleanly when empty). An inline status bar sits on the row above the input, showing model/reasoning, session name, live activity (`idle`, `thinking`, `tool: …`, `compacting`) with elapsed time and color-coded context usage; during active turns it replaces the separate `thinking…` spinner with a solid single-row `thinking` bar (refreshing once per second to avoid flicker) and becomes the bottom row of the transient status region during tool calls or compaction. Because user input wraps downward below the bar, long prompts never overwrite it, and the idle bar row is blanked on Enter or empty-prompt EOF whenever it remains inside the viewport (leaving very long pastes that scroll the bar out of view, and pending input submitted with Ctrl+D, untouched so prior output is never erased). It is disabled automatically on raw/redirected, non-interactive, non-ANSI, no-color and very narrow terminals; use `--no-status-bar`, `status-bar: false` in YAML, or `/statusbar off` to opt out. After Enter, the following row is cleared back to the terminal's default background and one blank line is written before subsequent output, so the highlight stays on the input line only; plain consoles keep the existing prompt. A task given without a subcommand runs once as a one-shot (`SharpCoder.Cli "fix the build"` is shorthand for `SharpCoder.Cli run "fix the build"`). Useful options: `--env <file>` for a dotenv file, `--config <file>` for YAML settings, `--home <dir>` for the managed-session/config home, `--new [name]` / `--new=<name>` to start a fresh session, `--fork [name]` / `--fork=<name>` to branch the current session, `--open <name>` to switch to an existing one, `--no-session-history` for an in-memory run, `--workdir`, `--max-steps`, `--reasoning`, `--bash` (with `--shell auto|pwsh|powershell|cmd|bash` to pick the shell), `--read-only`/`--no-writes` to disable `write_file`/`edit_file` and omit `write_session_artifact`/`delete_session_artifact`, `--confirm-tools auto|always|never` (or `-y`/`--yes`) to control consent prompts for workspace writes, session-artifact writes/deletes, bash and web tools, `--no-web-tools` to disable `web_search`/`web_fetch`, `--verbose` (or `/verbose`) for full tool-call panels, `--no-status-bar` to hide the inline status bar, `--editor <cmd>` to choose the external editor for `Ctrl+E`/`/edit`, `--bash-timeout <ms>` for the default bash timeout, `--no-env-context` to skip the startup environment snapshot, `-m|--model` for provider-prefixed model ids (`copilot/…`, `ollama-local/…`, `ollama-cloud/…`), `--context-tokens` for the model's context window, `--retain-tokens` for the verbatim tail kept on compaction, and `--markdown` for how assistant output is rendered. Credentials come from the same environment variables as `SharpCoder.Providers` (`GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `OLLAMA_URL`, `LLM_PROVIDER`) or from `--env`. Repeated CLI settings can be stored in [YAML configuration files](#yaml-configuration-files); the current startup folder always remains the workdir. The latest managed session for that workdir resumes by default; see [managed sessions](#managed-sessions).
+
+#### Sub-agents
+
+The CLI can delegate self-contained subtasks (analysis, summarization, parallel research) to background sub-sessions. Configure the `sub-agents:` YAML block with runtime limits and a `models:` list of provider-prefixed model profiles, each with an optional `id` alias (defaults to `name`), `reasoning`, `max-steps`, `context-tokens`, `retain-tokens`, and `supports-vision`. A non-empty model list auto-enables sub-agents; `--sub-agents` forces them on (using the active main model when no profiles are configured) and `--no-sub-agents` disables them for a run (last flag wins). Startup validates configured profiles through the shared provider model list: missing credentials, fetch failures/timeouts, and absent or non-chat models warn and continue — only the main model check can fail startup.
+
+Children run with the parent-capped built-in tools plus managed-session artifact tools: read/list/search always when session history is enabled, and artifact write/edit/delete only when the child requests file writes and `--read-only` is not set. `ask_user`, host-side `git_*`, `web_*`, and nested sub-agent tools are never exposed to children. In the REPL, `/subagents` shows the configured profiles with health, model details and the session's runs; `/subagents cancel <id|all>` stops running children. Compact tool rows cover all five sub-agent tools, the status bar shows the live running count, completion notices are printed as compact `↳ ✓/✗ sub-N …` lines, `--confirm-tools` panels carry a `[sub-N]` badge, the turn summary adds a `sub-agents:` token line, and `events.jsonl` records bounded `sub_agent_started`/`sub_agent_completed` metadata.
 
 #### Environment files
 
@@ -609,6 +624,12 @@ The current startup folder always remains the workdir and is deliberately **not*
 | `editor` | `--editor <cmd>` | External editor command for `Ctrl+E` and `/edit` (e.g. `code --wait`, `nvim`). Overrides `SHARPCODER_EDITOR`, `VISUAL`, and `EDITOR`. |
 | `session-retention-days` | `--session-retention <days>` | System-wide age limit for retained context snapshots/events; `0` disables age pruning. |
 | `session-max-checkpoints` | `--session-max-checkpoints <n>` | System-wide cap on retained completed pre-compaction snapshots; `0` disables count pruning. |
+| `sub-agents.enabled` | `--sub-agents` / `--no-sub-agents` | Enables sub-agent delegation. Auto-enabled when `sub-agents.models` is non-empty. |
+| `sub-agents.max-concurrent` | — | Maximum concurrently running sub-agents (default `4`). |
+| `sub-agents.default-timeout` | — | Per-sub-agent timeout in seconds (default `600`). |
+| `sub-agents.max-timeout` | — | Upper bound in seconds for model-requested timeouts (default `1800`; must be >= default). |
+| `sub-agents.max-steps` | — | Default agent-loop step budget per sub-agent (default `25`). |
+| `sub-agents.models` | — | Catalog of model profiles: `id` (optional, defaults to `name`), `name`, `description`, `reasoning`, `max-steps`, `context-tokens`, `retain-tokens`, `supports-vision`. |
 
 Example (`env: .env` resolves to `<home>/.env`; only non-default values are needed):
 
@@ -629,6 +650,21 @@ confirm-tools: never
 show-cursor: true
 session-retention-days: 30
 session-max-checkpoints: 20
+sub-agents:
+  max-concurrent: 2
+  models:
+    - id: reviewer
+      name: copilot/claude-sonnet-4.6
+      description: Thorough code review and security analysis
+      reasoning: high
+      max-steps: 30
+      context-tokens: 200k
+      retain-tokens: 16k
+      supports-vision: true
+    - name: ollama-local/qwen3-coder:30b
+      description: Fast local summarization and inspection
+      reasoning: low
+      context-tokens: 128k
 ```
 
 ```bash

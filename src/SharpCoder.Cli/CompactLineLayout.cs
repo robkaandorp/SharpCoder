@@ -63,15 +63,73 @@ internal static class CompactLineLayout
     /// Converts the small Spectre markup vocabulary used by compact lines to ANSI SGR sequences,
     /// so raw transient frames emit colors without leaving markup tags on the terminal.
     /// </summary>
-    internal static string PlainAnsi(string markup) =>
-        markup.Replace("[green]", "\x1b[32m", StringComparison.Ordinal)
-            .Replace("[red]", "\x1b[91m", StringComparison.Ordinal)
-            .Replace("[yellow]", "\x1b[93m", StringComparison.Ordinal)
-            .Replace("[cyan]", "\x1b[96m", StringComparison.Ordinal)
-            .Replace("[magenta]", "\x1b[95m", StringComparison.Ordinal)
-            .Replace("[dim]", "\x1b[2m", StringComparison.Ordinal)
-            .Replace("[bold]", "\x1b[1m", StringComparison.Ordinal)
-            .Replace("[/]", Reset, StringComparison.Ordinal);
+    /// <remarks>
+    /// This is a tokenizer, not a chain of string replacements. Dynamic content is escaped by
+    /// <see cref="Markup.Escape"/> first, which turns a literal <c>[red]</c> into <c>[[red]]</c>;
+    /// blindly replacing <c>[red]</c> would leave the first bracket and still emit an ANSI color
+    /// sequence inside untrusted text. Escaped brackets are copied as literals and only the
+    /// exact known style tags are converted.
+    /// </remarks>
+    internal static string PlainAnsi(string markup)
+    {
+        if (string.IsNullOrEmpty(markup))
+            return string.Empty;
+
+        var result = new System.Text.StringBuilder(markup.Length);
+        for (var i = 0; i < markup.Length; i++)
+        {
+            var ch = markup[i];
+            if (ch == '[' && i + 1 < markup.Length && markup[i + 1] == '[')
+            {
+                result.Append('[');
+                i++;
+                continue;
+            }
+            if (ch == ']' && i + 1 < markup.Length && markup[i + 1] == ']')
+            {
+                result.Append(']');
+                i++;
+                continue;
+            }
+            if (ch != '[')
+            {
+                result.Append(ch);
+                continue;
+            }
+
+            var close = markup.IndexOf(']', i + 1);
+            if (close < 0)
+            {
+                result.Append(ch);
+                continue;
+            }
+
+            var tag = markup.Substring(i + 1, close - i - 1);
+            var ansi = tag switch
+            {
+                "green" => "\x1b[32m",
+                "red" => "\x1b[91m",
+                "yellow" => "\x1b[93m",
+                "cyan" => "\x1b[96m",
+                "magenta" => "\x1b[95m",
+                "dim" => "\x1b[2m",
+                "bold" => "\x1b[1m",
+                "/" => Reset,
+                _ => null,
+            };
+            if (ansi is null)
+            {
+                // Unknown tag: copy the opening bracket literally and let the scanner continue
+                // through its contents, so untrusted text can never gain an SGR sequence.
+                result.Append('[');
+                continue;
+            }
+
+            result.Append(ansi);
+            i = close;
+        }
+        return result.ToString();
+    }
 
     /// <summary>Drops whole leading metric segments until the right column fits.</summary>
     internal static string TrimMetrics(string right, int maxWidth)

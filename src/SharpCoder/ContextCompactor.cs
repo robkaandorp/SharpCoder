@@ -612,6 +612,78 @@ public sealed class ContextCompactor
     }
 
     /// <summary>
+    /// Force-compacts a live streaming-tool-loop message list in place and returns whether the
+    /// current round may be retried. The session's history is only a mirror here: during a tool
+    /// loop the in-flight assistant and tool messages live in <paramref name="messages"/> and may
+    /// not have been persisted yet, so compacting the session alone would silently drop them.
+    /// The active user turn is restored after the generated summary.
+    /// </summary>
+    internal async Task<bool> ForceCompactLiveAsync(
+        AgentSession? session,
+        IList<ChatMessage> messages,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatMessage? protectedMessage,
+        CompactionCheckpointReason reason,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(options);
+
+        var startIndex = FindStartIndex(messages);
+        if (messages.Count - startIndex <= options.CompactionRetainRecent)
+            return false;
+
+        var tokensBefore = EstimateTokens(messages.Skip(startIndex).ToList());
+        var messagesBefore = messages.Count - startIndex;
+        var checkpoint = CreateCheckpointScope(session, options, reason);
+        try
+        {
+            var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
+                messages, startIndex, null, options,
+                substituteNullSummary: false, ResolveRecorder(recorder, session, options),
+                protectedMessage, ct, checkpoint).ConfigureAwait(false);
+
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
+
+            while (messages.Count > startIndex)
+                messages.RemoveAt(messages.Count - 1);
+            foreach (var message in compactedMessages)
+                messages.Add(message);
+
+            if (session is not null)
+            {
+                session.MessageHistory = new List<ChatMessage>(messages.Skip(startIndex));
+                session.LastKnownContextTokens = 0;
+            }
+
+            var result = new CompactionResult(
+                tokensBefore, session?.EstimatedContextTokens ?? 0,
+                messagesBefore, compactedMessages.Count)
+                { TokensElided = tokensElided };
+
+            await checkpoint.CompleteAsync(messages, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
+            _logger.LogWarning(ex, "Live-list force compaction failed");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Compact-if-needed overload that operates on a live <see cref="IList{ChatMessage}"/>
     /// that may have diverged from <see cref="AgentSession.MessageHistory"/> during a streaming
     /// tool loop. When compaction occurs, both the <paramref name="messages"/> list and

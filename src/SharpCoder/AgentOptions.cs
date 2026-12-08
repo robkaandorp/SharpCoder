@@ -344,6 +344,14 @@ public sealed class AgentOptions
     public string? ToolAuthorizationCorrelationId { get; set; }
 
     /// <summary>
+    /// Internal sub-agent identity stamped into <see cref="ToolAuthorizationContext.SubAgentId"/>
+    /// for child tool calls. The parent agent leaves this null; <c>SubAgentManager</c> sets it on
+    /// each child's options. It is deliberately separate from
+    /// <see cref="ToolAuthorizationCorrelationId"/>, which is preserved for the whole agent family.
+    /// </summary>
+    internal string? ToolAuthorizationSubAgentId { get; set; }
+
+    /// <summary>
     /// Optional reasoning effort level for models that support extended thinking.
     /// When set, the model will adjust its reasoning depth accordingly.
     /// When <c>null</c>, no reasoning configuration is sent (provider default).
@@ -378,6 +386,28 @@ public sealed class AgentOptions
     /// </para>
     /// </summary>
     public bool EmitStructuredToolUpdates { get; set; }
+
+    /// <summary>
+    /// Internal compatibility switch for host-managed sub-agents: rethrow
+    /// <see cref="NotImplementedException"/>/<see cref="NotSupportedException"/> from a streaming
+    /// model call instead of converting it into an <c>Error</c> result. The sub-agent runtime uses
+    /// this to detect legacy clients that only implement non-streaming chat and retry them through
+    /// the non-streaming path. Never exposed in the CLI; default false.
+    /// </summary>
+    internal bool RethrowStreamingNotImplemented { get; set; }
+
+    /// <summary>
+    /// Host hint: an explicit retain-token budget was configured, so compaction must use the
+    /// bounded summary/tail strategy even when the compactor shares the agent's client.
+    /// Cache-replay compaction cannot honor a token-budgeted tail. Defaults to false.
+    /// </summary>
+    /// <remarks>
+    /// The library itself does not set this automatically because <see cref="CompactionRetainTokens"/>
+    /// always has a default value. Hosts that expose a per-model/per-run retain override set it only
+    /// when the user actually configured one. Sub-agents also set it for their child options when
+    /// the selected model profile supplies <c>SubAgentModelInfo.CompactionRetainTokens</c>.
+    /// </remarks>
+    public bool ForceBoundedCompaction { get; set; }
 
     /// <summary>
     /// Optional <see cref="IChatClient"/> to use for context compaction summaries.
