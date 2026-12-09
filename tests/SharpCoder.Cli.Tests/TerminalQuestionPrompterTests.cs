@@ -184,6 +184,114 @@ public class TerminalQuestionPrompterTests
         Assert.Equal([true, false], rig.CtrlCInput);
     }
 
+    [Fact]
+    public async Task SingleSelect_LongDescriptionWrapsInFull_RepaintsCleanly_AndErasesCompletely()
+    {
+        var rig = new Rig(width: 60, height: 24);
+        const string longDesc =
+            "Keeps every checkpoint on disk in an isolated per-session directory so restarts " +
+            "recover cleanly without losing message history or corrupting concurrent terminals.";
+        var (req, _) = QuestionRequestValidator.TryValidate(
+            "single_select",
+            "Choose persistence mode",
+            options:
+            [
+                new("Disk-backed", Id: "disk", Description: longDesc),
+                new("Ephemeral", Id: "mem", Description: "In-memory only."),
+            ],
+            allowOther: false);
+
+        string screenOnFirstOption = string.Empty;
+        string screenOnSecondOption = string.Empty;
+        var script = new Script([Down, Enter])
+        {
+            OnRead = read =>
+            {
+                rig.Flush();
+                if (read == 1)
+                    screenOnFirstOption = rig.AllRowsText();
+                else if (read == 2)
+                    screenOnSecondOption = rig.AllRowsText();
+            },
+        };
+
+        var result = await rig.Prompter(script).AskAsync(req!, TestContext.Current.CancellationToken);
+        Assert.Equal("mem", result.SelectedValue);
+
+        // Full multi-line description is readable on option 1 (every word intact across wrapped lines).
+        var renderedDesc1 = string.Join(' ', screenOnFirstOption
+            .Split('\n')
+            .Where(l => l.Contains('│'))
+            .Select(l => l[(l.IndexOf('│') + 1)..].Trim()));
+        Assert.Equal(longDesc, renderedDesc1);
+
+        // Moving to option 2 replaces the explanation without leaving stale trailing lines.
+        Assert.Contains("In-memory only.", screenOnSecondOption);
+        Assert.DoesNotContain("concurrent terminals.", screenOnSecondOption);
+        Assert.DoesNotContain("Keeps every checkpoint", screenOnSecondOption);
+
+        // Final screen erases the entire expanded region while leaving the question panel intact.
+        rig.Flush();
+        var after = rig.AllRowsText();
+        Assert.Contains("Choose persistence mode", after);
+        Assert.DoesNotContain("In-memory only.", after);
+        Assert.DoesNotContain("Enter select", after);
+    }
+
+    [Fact]
+    public async Task MultiSelect_LongDescriptionWrapsInFull_AndErasesCompletely()
+    {
+        var rig = new Rig(width: 60, height: 24);
+        const string longDesc =
+            "Executes every provider wire fixture and container sandbox regression check to " +
+            "confirm request payloads, streaming deltas, and error recovery remain compatible.";
+        var (req, _) = QuestionRequestValidator.TryValidate(
+            "multi_select",
+            "Select checks",
+            options:
+            [
+                new("Full verification", Id: "full", Description: longDesc),
+                new("Quick lint", Id: "lint"),
+            ],
+            allowOther: false);
+
+        string screenOnFirstOption = string.Empty;
+        string screenOnSecondOption = string.Empty;
+        var script = new Script([Space, Down, Enter])
+        {
+            OnRead = read =>
+            {
+                rig.Flush();
+                if (read == 1)
+                    screenOnFirstOption = rig.AllRowsText();
+                else if (read == 3)
+                    screenOnSecondOption = rig.AllRowsText();
+            },
+        };
+
+        var result = await rig.Prompter(script).AskAsync(req!, TestContext.Current.CancellationToken);
+        Assert.Equal(["full"], result.SelectedValues);
+
+        // Entire wrapped description plus dedicated Selected counter visible on option 1.
+        var renderedDesc1 = string.Join(' ', screenOnFirstOption
+            .Split('\n')
+            .Where(l => l.Contains('│'))
+            .Select(l => l[(l.IndexOf('│') + 1)..].Trim()));
+        Assert.Equal(longDesc, renderedDesc1);
+        Assert.Contains("Selected: 0", screenOnFirstOption);
+
+        // Moving to option 2 (no description) clears all detail lines and shows updated selection count.
+        Assert.Contains("Selected: 1", screenOnSecondOption);
+        Assert.DoesNotContain('│', screenOnSecondOption);
+
+        // Final screen erases the entire multi-line region cleanly.
+        rig.Flush();
+        var after = rig.AllRowsText();
+        Assert.Contains("Select checks", after);
+        Assert.DoesNotContain("Selected: 1", after);
+        Assert.DoesNotContain("Enter confirm", after);
+    }
+
     // ── text (single-line, multiline, paste, Ctrl+E) ────────────────────────
 
     [Fact]
@@ -372,13 +480,16 @@ public class TerminalQuestionPrompterTests
             .AskAsync(singleReq!, TestContext.Current.CancellationToken);
         Assert.Equal("b", sRes.SelectedValue);
 
-        // Multi-select via comma-separated ReadLine fallback
+        // Multi-select via comma-separated ReadLine fallback (also displays option descriptions)
         var lines2 = new Queue<string?>(["1, 2"]);
         var (multiReq, _) = QuestionRequestValidator.TryValidate(
-            "multi_select", "Pick many", options: [new("Alpha", Id: "a"), new("Beta", Id: "b")], allowOther: false);
+            "multi_select", "Pick many",
+            options: [new("Alpha", Id: "a", Description: "First detailed choice"), new("Beta", Id: "b")],
+            allowOther: false);
         var mRes = await rig.Prompter(dummyKeys, readFallbackLine: () => lines2.Dequeue())
             .AskAsync(multiReq!, TestContext.Current.CancellationToken);
         Assert.Equal(["a", "b"], mRes.SelectedValues);
+        Assert.Contains("First detailed choice", rig.Console.Output);
 
         // Text via ReadLine fallback
         var lines3 = new Queue<string?>(["hello from plain tty"]);

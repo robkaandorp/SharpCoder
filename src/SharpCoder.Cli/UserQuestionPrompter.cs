@@ -187,15 +187,21 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
     private UserQuestionResult RunSingleSelectRich(UserQuestionRequest request, CancellationToken ct)
     {
         var model = new SingleSelectPromptModel(request);
-        var window = ComputeSelectWindowRows(model.RowCount);
-        var regionRows = QuestionPromptView.SelectRegionRows(window);
+        var width = Width;
+        var (window, detailRows) = ComputeSelectLayout(
+            model.RowCount,
+            Height,
+            QuestionPromptView.SingleSelectFixedChromeRows,
+            minDetailRows: 1,
+            w => QuestionPromptView.ComputeSingleSelectDetailRows(model, width, w));
+        var regionRows = QuestionPromptView.SingleSelectRegionRows(window, detailRows);
         var pasteEnabled = false;
 
         _setTreatControlCAsInput?.Invoke(true);
         var began = false;
         try
         {
-            _ui.BeginPickerRegion(QuestionPromptView.RenderSingleSelect(model, Width, window, Colors));
+            _ui.BeginPickerRegion(QuestionPromptView.RenderSingleSelect(model, Width, window, Colors, detailRows));
             began = true;
 
             while (true)
@@ -231,7 +237,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
                     }
                 }
 
-                _ui.RepaintPickerRegion(QuestionPromptView.RenderSingleSelect(model, Width, window, Colors));
+                _ui.RepaintPickerRegion(QuestionPromptView.RenderSingleSelect(model, Width, window, Colors, detailRows));
             }
         }
         finally
@@ -325,15 +331,21 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
     private UserQuestionResult RunMultiSelectRich(UserQuestionRequest request, CancellationToken ct)
     {
         var model = new MultiSelectPromptModel(request);
-        var window = ComputeSelectWindowRows(model.RowCount);
-        var regionRows = QuestionPromptView.SelectRegionRows(window);
+        var width = Width;
+        var (window, detailRows) = ComputeSelectLayout(
+            model.RowCount,
+            Height,
+            QuestionPromptView.MultiSelectFixedChromeRows,
+            minDetailRows: 0,
+            _ => QuestionPromptView.ComputeMultiSelectDetailRows(model, width));
+        var regionRows = QuestionPromptView.MultiSelectRegionRows(window, detailRows);
         var pasteEnabled = false;
 
         _setTreatControlCAsInput?.Invoke(true);
         var began = false;
         try
         {
-            _ui.BeginPickerRegion(QuestionPromptView.RenderMultiSelect(model, Width, window, Colors));
+            _ui.BeginPickerRegion(QuestionPromptView.RenderMultiSelect(model, Width, window, Colors, detailRows));
             began = true;
 
             while (true)
@@ -367,7 +379,7 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
                     }
                 }
 
-                _ui.RepaintPickerRegion(QuestionPromptView.RenderMultiSelect(model, Width, window, Colors));
+                _ui.RepaintPickerRegion(QuestionPromptView.RenderMultiSelect(model, Width, window, Colors, detailRows));
             }
         }
         finally
@@ -626,11 +638,46 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         }
     }
 
-    private int ComputeSelectWindowRows(int rowCount)
+    internal static (int WindowRows, int DetailRows) ComputeSelectLayout(
+        int rowCount,
+        int height,
+        int fixedChromeRows,
+        int minDetailRows,
+        Func<int, int> computeIdealDetailRows)
     {
-        var maxFit = Math.Max(4, Height - QuestionPromptView.SelectChromeRows - 4);
-        var cap = Math.Min(MaxSelectWindowRows, maxFit);
-        return Math.Clamp(rowCount, Math.Min(4, Math.Max(2, rowCount)), cap);
+        var maxRegion = Math.Clamp(
+            height - 4,
+            Math.Min(Math.Max(1, height - 1), fixedChromeRows + minDetailRows + 1),
+            Math.Max(1, height - 1));
+        var available = Math.Max(1, maxRegion - fixedChromeRows);
+        var desiredWindow = Math.Min(Math.Max(1, rowCount), MaxSelectWindowRows);
+        var desiredDetail = Math.Clamp(computeIdealDetailRows(desiredWindow), minDetailRows, QuestionPromptView.MaxSelectDetailRows);
+
+        int window;
+        int detail;
+        if (desiredWindow + desiredDetail <= available)
+        {
+            window = desiredWindow;
+            detail = desiredDetail;
+        }
+        else
+        {
+            var minWindow = Math.Min(desiredWindow, Math.Max(1, Math.Min(3, available - minDetailRows)));
+            detail = Math.Clamp(desiredDetail, minDetailRows, Math.Max(minDetailRows, available - minWindow));
+            window = Math.Clamp(available - detail, 1, desiredWindow);
+
+            // If shrinking the window made the list scrollable, re-measure detail rows once
+            // (single_select prepends [cur/total] when scrollable) within the same budget.
+            var remeasured = Math.Clamp(computeIdealDetailRows(window), minDetailRows, QuestionPromptView.MaxSelectDetailRows);
+            if (remeasured > detail && window > minWindow)
+            {
+                var extra = Math.Min(remeasured - detail, window - minWindow);
+                detail += extra;
+                window -= extra;
+            }
+        }
+
+        return (window, detail);
     }
 
     // ── shared ReplInputBuffer key dispatch ─────────────────────────────────
@@ -802,6 +849,8 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
             var mark = opt.Selected ? "[x]" : "[ ]";
             var tag = opt.Recommended ? " (recommended)" : string.Empty;
             SpectreWidgets.WriteTextLine(_ui.RenderConsole, $"  {mark} {i + 1}. {opt.Label}{tag}");
+            if (!string.IsNullOrEmpty(opt.Description))
+                SpectreWidgets.WriteTextLine(_ui.RenderConsole, $"         {opt.Description}");
         }
         var total = request.Options.Count + (request.AllowOther ? 1 : 0);
         if (request.AllowOther)

@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **CLI startup recent-history replay** — when resuming an interactive `chat` session (or switching via `/session open <name>`) that already has conversation history, the CLI now replays the trailing viewport (~1.5 terminal screens, always at least the most recent full turn) before the REPL prompt so the screen looks like where you left off at `/exit`. Reconstructed directly from `AgentSession.MessageHistory` using the live REPL look: dark-navy `❯ ` user prompt bars (plain `❯ ` on non-ANSI terminals, control-character sanitized, long prompts capped with `+N more lines`), compact `🔧` tool-call rows (including Bash commands/exit statuses and `ask_user` answers, collapsing huge tool bursts > 15 calls to the tail), full rendered Markdown assistant replies, and cyan `↻ context compacted` dividers. Also seeds REPL `↑` prompt history from the active session's user turns (and refreshes it on session switches). Suppressed automatically in one-shot `run`, `--raw`, redirected stdout, and empty sessions. CLI-only (`SessionHistoryReplay`, `ConsoleUi.ShowRecentHistory`, `ReplHistory.SeedFromSession`); no core or provider library change.
 
+### Fixed
+
+- **CLI `ask_user` option explanations wrap across multiple lines instead of truncating at one line** — in `single_select` and `multi_select` prompts, the highlighted option's `description` is now word-wrapped (cell-width and grapheme-safe, with a `│ ` callout prefix) across as many fixed region rows as needed for the prompt's longest description (up to the available terminal height, with an ellipsis only if the terminal viewport is too small or narrowed mid-prompt). `multi_select` also gives the `Selected:` counter and validation notices their own dedicated row below the description, and the plain-TTY `multi_select` fallback now displays option descriptions as well. CLI-only (`QuestionPromptView`, `TerminalQuestionPrompter`).
+
 ## [0.27.0] — 2026-12-04
 
 ### Added

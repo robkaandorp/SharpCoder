@@ -18,10 +18,17 @@ namespace SharpCoder.Cli;
 internal static class QuestionPromptView
 {
     public const int ConfirmRegionRows = 2;
-    public const int SelectChromeRows = 2;
+    public const int SingleSelectFixedChromeRows = 1; // hint row
+    public const int MultiSelectFixedChromeRows = 2;  // status/notice row + hint row
+    public const int MaxSelectDetailRows = 8;
     public const int SingleLineTextRegionRows = 3;
     public const int MultilineTextViewportRows = 4;
     public const int MultilineTextRegionRows = MultilineTextViewportRows + 2;
+
+    private const string DetailPrefix = "  │ ";
+    private const int DetailPrefixCells = 4;
+    private const string SingleSelectOtherDetail = "Select to enter your own custom response.";
+    private const string MultiSelectOtherDetail = "Press Space to enter or clear custom text.";
 
     private const string Reset = "\u001b[0m";
     private const string Reverse = "\u001b[7m";
@@ -113,10 +120,94 @@ internal static class QuestionPromptView
         }
     }
 
-    public static int SelectRegionRows(int windowRows) => windowRows + SelectChromeRows;
+    public static int SingleSelectRegionRows(int windowRows, int detailRows) =>
+        windowRows + Math.Max(1, detailRows) + SingleSelectFixedChromeRows;
+
+    public static int MultiSelectRegionRows(int windowRows, int detailRows) =>
+        windowRows + Math.Max(0, detailRows) + MultiSelectFixedChromeRows;
 
     public static int TextRegionRows(bool multiline) =>
         multiline ? MultilineTextRegionRows : SingleLineTextRegionRows;
+
+    /// <summary>
+    /// Computes the number of wrapped detail lines needed to show the longest option description
+    /// in <paramref name="model"/> at <paramref name="width"/> without truncation (at least 1,
+    /// capped by <paramref name="maxDetailRows"/>).
+    /// </summary>
+    public static int ComputeSingleSelectDetailRows(
+        SingleSelectPromptModel model,
+        int width,
+        int windowRows,
+        int maxDetailRows = MaxSelectDetailRows)
+    {
+        var cap = Math.Max(1, maxDetailRows);
+        var contentCells = DetailContentCells(width);
+        var scrollCells = model.RowCount > windowRows
+            ? ToolDisplayFormatters.CellWidth($"[{model.RowCount}/{model.RowCount}] ")
+            : 0;
+        var firstLineCells = Math.Max(1, contentCells - scrollCells);
+
+        var maxLines = 1;
+        foreach (var opt in model.Options)
+        {
+            if (string.IsNullOrWhiteSpace(opt.Description))
+                continue;
+            var count = WrapCells(Clean(opt.Description), firstLineCells, contentCells, cap).Count;
+            if (count > maxLines)
+                maxLines = count;
+            if (maxLines >= cap)
+                return cap;
+        }
+
+        if (model.AllowOther)
+        {
+            var count = WrapCells(SingleSelectOtherDetail, firstLineCells, contentCells, cap).Count;
+            if (count > maxLines)
+                maxLines = count;
+        }
+
+        return Math.Min(maxLines, cap);
+    }
+
+    /// <summary>
+    /// Computes the number of wrapped detail lines needed to show the longest option description
+    /// in <paramref name="model"/> at <paramref name="width"/> without truncation (0 when no
+    /// option has a description and <c>Other…</c> is disabled, capped by <paramref name="maxDetailRows"/>).
+    /// </summary>
+    public static int ComputeMultiSelectDetailRows(
+        MultiSelectPromptModel model,
+        int width,
+        int maxDetailRows = MaxSelectDetailRows)
+    {
+        var cap = Math.Max(0, maxDetailRows);
+        if (cap == 0)
+            return 0;
+
+        var contentCells = DetailContentCells(width);
+        var maxLines = 0;
+        foreach (var opt in model.Options)
+        {
+            if (string.IsNullOrWhiteSpace(opt.Description))
+                continue;
+            var count = WrapCells(Clean(opt.Description), contentCells, contentCells, cap).Count;
+            if (count > maxLines)
+                maxLines = count;
+            if (maxLines >= cap)
+                return cap;
+        }
+
+        if (model.AllowOther)
+        {
+            var count = WrapCells(MultiSelectOtherDetail, contentCells, contentCells, cap).Count;
+            if (count > maxLines)
+                maxLines = count;
+        }
+
+        return Math.Min(maxLines, cap);
+    }
+
+    private static int DetailContentCells(int width) =>
+        Math.Max(1, Math.Max(1, width - 1) - DetailPrefixCells);
 
     /// <summary>Builds the prominent double-bordered amber Spectre <see cref="Panel"/> for a question.</summary>
     public static Panel BuildQuestionPanel(UserQuestionRequest request)
@@ -192,10 +283,12 @@ internal static class QuestionPromptView
         SingleSelectPromptModel model,
         int width,
         int windowRows,
-        ColorSystem colorSystem = ColorSystem.Standard)
+        ColorSystem colorSystem = ColorSystem.Standard,
+        int? detailRows = null)
     {
         var p = Palette.For(colorSystem);
-        var totalRows = SelectRegionRows(windowRows);
+        var resolvedDetailRows = Math.Max(1, detailRows ?? ComputeSingleSelectDetailRows(model, width, windowRows));
+        var totalRows = SingleSelectRegionRows(windowRows, resolvedDetailRows);
         if (model.IsOtherMode)
             return RenderOtherSubView(model.OtherBuffer, model.Notice, width, totalRows, p);
 
@@ -238,8 +331,8 @@ internal static class QuestionPromptView
             lines.Add(Fit(spans, width, highlight: focused, barBg: focused ? p.SelectBg : null));
         }
 
-        // Detail / scroll / notice row
-        lines.Add(RenderSingleSelectFooter(model, width, windowRows, p));
+        // Wrapped detail / scroll / notice rows
+        AppendSingleSelectDetailRows(lines, model, width, windowRows, resolvedDetailRows, p);
 
         // Hint row
         var numHint = showNumbers ? $" · 1-{model.RowCount} jump" : string.Empty;
@@ -248,34 +341,69 @@ internal static class QuestionPromptView
         return lines;
     }
 
-    private static string RenderSingleSelectFooter(
+    private static void AppendSingleSelectDetailRows(
+        List<string> lines,
         SingleSelectPromptModel model,
         int width,
         int windowRows,
+        int detailRows,
         Palette p)
     {
         if (!string.IsNullOrEmpty(model.Notice))
-            return Fit([new("  " + Clean(model.Notice), p.BoldWarn)], width);
+        {
+            lines.Add(Fit([new("  " + Clean(model.Notice), p.BoldWarn)], width));
+            for (var i = 1; i < detailRows; i++)
+                lines.Add(string.Empty);
+            return;
+        }
 
         var detail = model.IsOnOtherRow
-            ? "Select to enter your own custom response."
+            ? SingleSelectOtherDetail
             : model.HighlightedOption?.Description;
         var scrollInfo = model.RowCount > windowRows
             ? $"[{model.Cursor + 1}/{model.RowCount}] "
             : string.Empty;
 
-        if (string.IsNullOrEmpty(detail))
+        if (string.IsNullOrWhiteSpace(detail))
         {
-            return scrollInfo.Length > 0
+            lines.Add(scrollInfo.Length > 0
                 ? Fit([new("  " + scrollInfo.TrimEnd(), p.DimText)], width)
-                : string.Empty;
+                : string.Empty);
+            for (var i = 1; i < detailRows; i++)
+                lines.Add(string.Empty);
+            return;
         }
 
-        return Fit(
-        [
-            new("  " + scrollInfo, p.DimText),
-            new(Clean(detail), p.DimText),
-        ], width);
+        var contentCells = DetailContentCells(width);
+        var firstLineCells = Math.Max(1, contentCells - ToolDisplayFormatters.CellWidth(scrollInfo));
+        var wrapped = WrapCells(Clean(detail), firstLineCells, contentCells, detailRows);
+
+        for (var i = 0; i < detailRows; i++)
+        {
+            if (i >= wrapped.Count)
+            {
+                lines.Add(string.Empty);
+                continue;
+            }
+
+            if (i == 0 && scrollInfo.Length > 0)
+            {
+                lines.Add(Fit(
+                [
+                    new(DetailPrefix, p.Accent),
+                    new(scrollInfo, p.DimText),
+                    new(wrapped[i], p.DimText),
+                ], width));
+            }
+            else
+            {
+                lines.Add(Fit(
+                [
+                    new(DetailPrefix, p.Accent),
+                    new(wrapped[i], p.DimText),
+                ], width));
+            }
+        }
     }
 
     // ── multi_select ────────────────────────────────────────────────────────
@@ -284,10 +412,12 @@ internal static class QuestionPromptView
         MultiSelectPromptModel model,
         int width,
         int windowRows,
-        ColorSystem colorSystem = ColorSystem.Standard)
+        ColorSystem colorSystem = ColorSystem.Standard,
+        int? detailRows = null)
     {
         var p = Palette.For(colorSystem);
-        var totalRows = SelectRegionRows(windowRows);
+        var resolvedDetailRows = Math.Max(0, detailRows ?? ComputeMultiSelectDetailRows(model, width));
+        var totalRows = MultiSelectRegionRows(windowRows, resolvedDetailRows);
         if (model.IsOtherMode)
             return RenderOtherSubView(model.OtherBuffer, model.Notice, width, totalRows, p);
 
@@ -342,8 +472,11 @@ internal static class QuestionPromptView
             lines.Add(Fit(spans, width, highlight: focused, barBg: focused ? p.SelectBg : null));
         }
 
-        // Status / description / validation notice row
-        lines.Add(RenderMultiSelectFooter(model, width, windowRows, p));
+        // Wrapped option description rows (when reserved)
+        AppendMultiSelectDetailRows(lines, model, width, resolvedDetailRows, p);
+
+        // Status / validation notice row
+        lines.Add(RenderMultiSelectStatusRow(model, width, windowRows, p));
 
         // Hint row
         var cancelHint = model.AllowCancel ? " · Esc cancel" : string.Empty;
@@ -351,7 +484,46 @@ internal static class QuestionPromptView
         return lines;
     }
 
-    private static string RenderMultiSelectFooter(
+    private static void AppendMultiSelectDetailRows(
+        List<string> lines,
+        MultiSelectPromptModel model,
+        int width,
+        int detailRows,
+        Palette p)
+    {
+        if (detailRows <= 0)
+            return;
+
+        var detail = model.IsOnOtherRow
+            ? MultiSelectOtherDetail
+            : model.HighlightedOption?.Description;
+
+        if (string.IsNullOrWhiteSpace(detail))
+        {
+            for (var i = 0; i < detailRows; i++)
+                lines.Add(string.Empty);
+            return;
+        }
+
+        var contentCells = DetailContentCells(width);
+        var wrapped = WrapCells(Clean(detail), contentCells, contentCells, detailRows);
+        for (var i = 0; i < detailRows; i++)
+        {
+            if (i >= wrapped.Count)
+            {
+                lines.Add(string.Empty);
+                continue;
+            }
+
+            lines.Add(Fit(
+            [
+                new(DetailPrefix, p.Accent),
+                new(wrapped[i], p.DimText),
+            ], width));
+        }
+    }
+
+    private static string RenderMultiSelectStatusRow(
         MultiSelectPromptModel model,
         int width,
         int windowRows,
@@ -369,20 +541,7 @@ internal static class QuestionPromptView
             _ => string.Empty,
         };
         var scrollInfo = model.RowCount > windowRows ? $" [{model.Cursor + 1}/{model.RowCount}]" : string.Empty;
-        var summary = $"Selected: {model.SelectedCount}{constraint}{scrollInfo}";
-
-        var detail = model.IsOnOtherRow
-            ? "Press Space to enter or clear custom text."
-            : model.HighlightedOption?.Description;
-
-        if (string.IsNullOrEmpty(detail))
-            return Fit([new("  " + summary, p.DimText)], width);
-
-        return Fit(
-        [
-            new("  " + summary + " · ", p.DimText),
-            new(Clean(detail), p.DimText),
-        ], width);
+        return Fit([new($"  Selected: {model.SelectedCount}{constraint}{scrollInfo}", p.DimText)], width);
     }
 
     // ── Other… inline sub-view (shared by single_select & multi_select) ─────
@@ -654,6 +813,113 @@ internal static class QuestionPromptView
 
         sb.Append(EraseToEndOfLine);
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Wraps sanitized single-line text onto lines bounded by terminal cell width.
+    /// Splits at word boundaries where possible, falls back to grapheme-safe breaks for
+    /// oversized tokens, and truncates the final line with an ellipsis only when
+    /// <paramref name="maxLines"/> is reached with text still remaining.
+    /// </summary>
+    internal static IReadOnlyList<string> WrapCells(
+        string text,
+        int firstLineMaxCells,
+        int continuationMaxCells,
+        int maxLines = int.MaxValue)
+    {
+        if (maxLines <= 0 || string.IsNullOrWhiteSpace(text))
+            return Array.Empty<string>();
+
+        var firstCap = Math.Max(1, firstLineMaxCells);
+        var nextCap = Math.Max(1, continuationMaxCells);
+        var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0)
+            return Array.Empty<string>();
+
+        var lines = new List<string>();
+        var index = 0;
+        string? pending = null;
+
+        while ((pending is not null || index < words.Length) && lines.Count < maxLines)
+        {
+            var cap = lines.Count == 0 ? firstCap : nextCap;
+
+            if (lines.Count == maxLines - 1)
+            {
+                var sbRem = new StringBuilder();
+                if (pending is not null)
+                    sbRem.Append(pending);
+                for (var i = index; i < words.Length; i++)
+                {
+                    if (sbRem.Length > 0)
+                        sbRem.Append(' ');
+                    sbRem.Append(words[i]);
+                }
+                lines.Add(ClipCells(sbRem.ToString(), cap, out _));
+                break;
+            }
+
+            var sb = new StringBuilder();
+            var used = 0;
+
+            while (pending is not null || index < words.Length)
+            {
+                var word = pending ?? words[index];
+                var wordWidth = ToolDisplayFormatters.CellWidth(word);
+                var sepWidth = used > 0 ? 1 : 0;
+
+                if (used + sepWidth + wordWidth <= cap)
+                {
+                    if (sepWidth > 0)
+                    {
+                        sb.Append(' ');
+                        used += 1;
+                    }
+                    sb.Append(word);
+                    used += wordWidth;
+                    if (pending is not null)
+                        pending = null;
+                    else
+                        index++;
+                    continue;
+                }
+
+                if (used > 0)
+                    break;
+
+                var (head, tail) = SplitWordByCells(word, cap);
+                sb.Append(head);
+                if (pending is null)
+                    index++;
+                pending = tail.Length > 0 ? tail : null;
+                break;
+            }
+
+            lines.Add(sb.ToString());
+        }
+
+        return lines;
+    }
+
+    private static (string Head, string Tail) SplitWordByCells(string word, int maxCells)
+    {
+        var sb = new StringBuilder(word.Length);
+        var enumerator = StringInfo.GetTextElementEnumerator(word);
+        var used = 0;
+        var endOffset = 0;
+        while (enumerator.MoveNext())
+        {
+            var el = enumerator.GetTextElement();
+            var w = ToolDisplayFormatters.CellWidth(el);
+            if (endOffset > 0 && used + w > maxCells)
+                break;
+            sb.Append(el);
+            used += w;
+            endOffset += el.Length;
+            if (used >= maxCells)
+                break;
+        }
+        return (sb.ToString(), endOffset < word.Length ? word[endOffset..] : string.Empty);
     }
 
     private static string ClipCells(string text, int maxCells, out int usedCells)

@@ -345,9 +345,10 @@ public class QuestionModelsAndModelTests
 
         const int width = 42;
         var model = new MultiSelectPromptModel(req!);
-        var lines = QuestionPromptView.RenderMultiSelect(model, width, windowRows: 3, colorSystem: colors);
+        var detailRows = QuestionPromptView.ComputeMultiSelectDetailRows(model, width);
+        var lines = QuestionPromptView.RenderMultiSelect(model, width, windowRows: 3, colorSystem: colors, detailRows: detailRows);
 
-        Assert.Equal(QuestionPromptView.SelectRegionRows(3), lines.Count);
+        Assert.Equal(QuestionPromptView.MultiSelectRegionRows(3, detailRows), lines.Count);
         foreach (var line in lines)
         {
             var plain = StripAnsi(line);
@@ -355,6 +356,145 @@ public class QuestionModelsAndModelTests
                 $"Line exceeded width-1 ({width - 1}): '{plain}' (cells={ToolDisplayFormatters.CellWidth(plain)})");
             Assert.DoesNotContain("\u001b[31m", line, StringComparison.Ordinal); // injected red ANSI stripped
         }
+    }
+
+    [Fact]
+    public void View_WrapCells_WrapsWordsSplitsOversizedTokensAndClipsOnlyOnMaxLines()
+    {
+        // Normal word wrapping with smaller first-line budget.
+        var wrapped = QuestionPromptView.WrapCells(
+            "Alpha beta gamma delta epsilon",
+            firstLineMaxCells: 12,
+            continuationMaxCells: 18);
+        Assert.Equal(["Alpha beta", "gamma delta", "epsilon"], wrapped);
+
+        // Max lines reached with overflow adds ellipsis on the final line only.
+        var capped = QuestionPromptView.WrapCells(
+            "Alpha beta gamma delta epsilon",
+            firstLineMaxCells: 12,
+            continuationMaxCells: 12,
+            maxLines: 2);
+        Assert.Equal(2, capped.Count);
+        Assert.Equal("Alpha beta", capped[0]);
+        Assert.EndsWith("…", capped[1]);
+        Assert.True(ToolDisplayFormatters.CellWidth(capped[1]) <= 12);
+
+        // Exact fit within maxLines does NOT add an ellipsis.
+        var exact = QuestionPromptView.WrapCells("Alpha beta gamma", 10, 10, maxLines: 2);
+        Assert.Equal(["Alpha beta", "gamma"], exact);
+
+        // Wide CJK + emoji token longer than line width splits cleanly on grapheme boundaries.
+        var wide = QuestionPromptView.WrapCells("日本語テスト🚀🔥", 6, 6);
+        Assert.Equal(["日本語", "テスト", "🚀🔥"], wide);
+        foreach (var line in wide)
+            Assert.True(ToolDisplayFormatters.CellWidth(line) <= 6);
+    }
+
+    [Fact]
+    public void View_SingleSelect_WrapsLongDescriptionAcrossMultipleLinesWithFixedHeight()
+    {
+        const string longDesc =
+            "Stores all state inside a single embedded SQLite database file on disk with zero external " +
+            "services to manage, transactional crash safety, and automatic migrations across upgrades.";
+        var (req, err) = QuestionRequestValidator.TryValidate(
+            "single_select",
+            "Choose backend",
+            options:
+            [
+                new("SQLite", Id: "sqlite", Description: longDesc),
+                new("Memory", Id: "mem"),
+            ],
+            allowOther: true);
+        Assert.Null(err);
+
+        const int width = 60;
+        var model = new SingleSelectPromptModel(req!);
+        var detailRows = QuestionPromptView.ComputeSingleSelectDetailRows(model, width, windowRows: 3);
+        Assert.True(detailRows >= 3, $"Expected >= 3 wrapped detail lines at width {width}, got {detailRows}");
+
+        // Option 0: full description visible across wrapped detail lines (no truncation ellipsis).
+        var lines0 = QuestionPromptView.RenderSingleSelect(model, width, windowRows: 3, ColorSystem.TrueColor, detailRows);
+        Assert.Equal(QuestionPromptView.SingleSelectRegionRows(3, detailRows), lines0.Count);
+        var joinedDetail0 = string.Join(' ', lines0.Skip(3).Take(detailRows).Select(l => StripAnsi(l).Replace("│", string.Empty).Trim()));
+        Assert.Equal(longDesc, joinedDetail0);
+
+        // Option 1 (no description): exact same total line count so repaint never drifts.
+        model.Move(1);
+        var lines1 = QuestionPromptView.RenderSingleSelect(model, width, windowRows: 3, ColorSystem.TrueColor, detailRows);
+        Assert.Equal(lines0.Count, lines1.Count);
+
+        // Other… sub-mode: also preserves exact same total line count.
+        model.Move(1);
+        model.EnterOtherMode();
+        var linesOther = QuestionPromptView.RenderSingleSelect(model, width, windowRows: 3, ColorSystem.TrueColor, detailRows);
+        Assert.Equal(lines0.Count, linesOther.Count);
+    }
+
+    [Fact]
+    public void View_MultiSelect_WrapsLongDescriptionAndKeepsDedicatedStatusRow()
+    {
+        const string longDesc =
+            "Runs the full end-to-end integration test suite against realistic provider wire fixtures " +
+            "and local sandboxed processes, catching serialization and tool-loop regressions.";
+        var (req, err) = QuestionRequestValidator.TryValidate(
+            "multi_select",
+            "Choose suites",
+            options:
+            [
+                new("Integration", Id: "int", Description: longDesc),
+                new("Unit", Id: "unit"),
+            ],
+            allowOther: false,
+            minSelections: 1);
+        Assert.Null(err);
+
+        const int width = 60;
+        var model = new MultiSelectPromptModel(req!);
+        var detailRows = QuestionPromptView.ComputeMultiSelectDetailRows(model, width);
+        Assert.True(detailRows >= 3);
+
+        // Trigger validation notice: notice appears on status row while description remains intact.
+        Assert.False(model.TrySubmit(out _));
+        var lines = QuestionPromptView.RenderMultiSelect(model, width, windowRows: 2, ColorSystem.TrueColor, detailRows);
+        Assert.Equal(QuestionPromptView.MultiSelectRegionRows(2, detailRows), lines.Count);
+
+        var joinedDetail = string.Join(' ', lines.Skip(2).Take(detailRows).Select(l => StripAnsi(l).Replace("│", string.Empty).Trim()));
+        Assert.Equal(longDesc, joinedDetail);
+        Assert.Contains("Select at least 1 option", StripAnsi(lines[2 + detailRows]));
+
+        // Without any descriptions and without Other…, zero detail rows are reserved.
+        var (plainReq, _) = QuestionRequestValidator.TryValidate(
+            "multi_select", "Pick", options: [new("A"), new("B")], allowOther: false);
+        var plainModel = new MultiSelectPromptModel(plainReq!);
+        Assert.Equal(0, QuestionPromptView.ComputeMultiSelectDetailRows(plainModel, width));
+        var plainLines = QuestionPromptView.RenderMultiSelect(plainModel, width, windowRows: 2);
+        Assert.Equal(4, plainLines.Count); // 2 options + 1 status + 1 hint
+    }
+
+    [Fact]
+    public void ComputeSelectLayout_StaysWithinViewportBudgetOnTightTerminals()
+    {
+        // Tightest rich terminal: 40x10 with 8 options and a 7-line description.
+        var (windowTight, detailTight) = TerminalQuestionPrompter.ComputeSelectLayout(
+            rowCount: 8,
+            height: 10,
+            fixedChromeRows: QuestionPromptView.SingleSelectFixedChromeRows,
+            minDetailRows: 1,
+            _ => 7);
+        var totalTight = QuestionPromptView.SingleSelectRegionRows(windowTight, detailTight);
+        Assert.True(totalTight < 10, $"Expected region ({totalTight}) < terminal height (10)");
+        Assert.True(windowTight >= 2);
+        Assert.True(detailTight >= 2);
+
+        // Standard 80x24 terminal with 4 options and a 4-line description fits both without shrinking.
+        var (windowStd, detailStd) = TerminalQuestionPrompter.ComputeSelectLayout(
+            rowCount: 4,
+            height: 24,
+            fixedChromeRows: QuestionPromptView.MultiSelectFixedChromeRows,
+            minDetailRows: 0,
+            _ => 4);
+        Assert.Equal(4, windowStd);
+        Assert.Equal(4, detailStd);
     }
 
     private static string StripAnsi(string text) =>
