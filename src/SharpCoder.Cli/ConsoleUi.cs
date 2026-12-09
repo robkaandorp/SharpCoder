@@ -884,7 +884,7 @@ public sealed class ConsoleUi
         table.AddRow("/session checkpoints", "Show numbered checkpoints and compaction metadata");
         table.AddRow("/session prune", "Apply configured session retention after confirmation");
         table.AddRow("/subagents", "Show configured sub-agent models and this session's sub-agent runs");
-        table.AddRow("/subagents cancel [[id|all]]", "Cancel one running sub-agent or all of them");
+        table.AddRow("/subagents cancel [[handle|all]]", "Cancel one running sub-agent by run handle or all of them");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");

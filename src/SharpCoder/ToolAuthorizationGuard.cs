@@ -236,10 +236,20 @@ internal static class ToolAuthorizationGuard
 
                 decision = await _authorize(context, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // Cancellation keeps its identity: it is never converted into a refusal.
+                // Genuine invocation cancellation keeps its identity: it is never converted into
+                // a refusal and aborts the turn cleanly.
                 throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // A callback-local cancellation while the invocation token is still live must
+                // fail CLOSED at the guard with the fixed refusal. Propagating it to
+                // FunctionInvokingChatClient (which runs with IncludeDetailedErrors = true)
+                // would disclose the callback's private cancellation message to the model.
+                LogFault(ex);
+                return string.Format(FaultedRefusalFormat, Name);
             }
             catch (Exception ex)
             {

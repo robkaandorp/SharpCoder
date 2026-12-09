@@ -285,7 +285,7 @@ public class SpectreToolConfirmationPrompterTests
     public async Task SubAgentPrompt_ForegroundOwnsInput_FailsClosedWithoutReadingOrDrawing()
     {
         var gate = new InputOwnershipGate();
-        using var foreground = gate.EnterForeground();
+        using var foreground = gate.EnterForeground(TestContext.Current.CancellationToken);
         var console = TestConsoleFactory.Create();
         var keyReads = 0;
         var prompter = new SpectreToolConfirmationPrompter(
@@ -327,7 +327,7 @@ public class SpectreToolConfirmationPrompterTests
             console,
             _ => Key('y'),
             inputOwnership: gate);
-        using var foreground = gate.EnterForeground();
+        using var foreground = gate.EnterForeground(TestContext.Current.CancellationToken);
 
         var answer = await prompter.AskAsync(Context(), TestContext.Current.CancellationToken);
 

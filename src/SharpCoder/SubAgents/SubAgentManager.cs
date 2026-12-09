@@ -191,7 +191,9 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly AgentOptions _parentOptions;
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _slots;
+    private readonly object _lifecycleSync = new();
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Task, Entry> _runnerTasks = new();
     private int _counter;
     private int _disposed;
 
@@ -673,23 +675,56 @@ public sealed class SubAgentManager : IAsyncDisposable
                     };
                     entry.TimeoutCts = timeoutCts;
                     entry.CancelCts = cancelCts;
-                    _entries[id] = entry;
 
                     // Capture the Running snapshot BEFORE the background task can transition it.
                     var initial = entry.Snapshot();
 
-                    // Fire the start event BEFORE launching the runner. A handler synchronously
-                    // blocking on manager lifecycle methods (AwaitAsync, CancelAllAsync, DisposeAsync)
-                    // from this notification will deadlock — the runner has not started yet.
-                    RaiseSubAgentChanged(initial);
-
+                    // Publish entry and runner atomically under _lifecycleSync while gating the
+                    // runner body until RaiseSubAgentChanged(initial) completes. CancelAllCoreAsync
+                    // reads _entries and _runnerTasks under the same lock, eliminating any window
+                    // where a newly started runner could escape cancellation or draining.
                     var capturedEntry = entry;
-                    entry.Runner = Task.Run(() => RunAsync(capturedEntry, spec));
+                    var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Task runner;
+                    lock (_lifecycleSync)
+                    {
+                        _entries[id] = entry;
+                        runner = Task.Run(async () =>
+                        {
+                            await startGate.Task.ConfigureAwait(false);
+                            await RunAsync(capturedEntry, spec).ConfigureAwait(false);
+                        });
+                        entry.Runner = runner;
+                        _runnerTasks[runner] = capturedEntry;
+                    }
+                    _ = runner.ContinueWith(
+                        static (completed, state) =>
+                        {
+                            var tasks = (ConcurrentDictionary<Task, Entry>)state!;
+                            tasks.TryRemove(completed, out _);
+                        },
+                        _runnerTasks,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
 
-                    // Ownership handed to the runner.
+                    // Ownership handed to the runner before raising the start notification.
                     timeoutCts = null;
                     cancelCts = null;
                     ownedClient = null;
+
+                    // Fire the start event BEFORE releasing startGate so RunAsync cannot race
+                    // ahead of the start notification; always release startGate in finally so a
+                    // runner can never stall waiting for it.
+                    try
+                    {
+                        RaiseSubAgentChanged(initial);
+                    }
+                    finally
+                    {
+                        startGate.TrySetResult();
+                    }
+
                     return initial;
                 }
                 catch
@@ -745,9 +780,12 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex) when (!streamingStarted && ex is NotImplementedException or NotSupportedException)
         {
-            // Legacy clients may never have implemented GetStreamingResponseAsync. Keep the
-            // pre-streaming child contract for them instead of failing every sub-agent run.
-            return await agent.ExecuteAsync(spec.Task, spec.Images, ct).ConfigureAwait(false);
+            // Legacy clients may never have implemented GetStreamingResponseAsync. Route them
+            // through the same session-backed manual tool loop (exact per-call MaxSteps budget,
+            // tool authorization, mid-loop compaction and terminal-answer extraction) rather than
+            // FunctionInvokingChatClient.
+            return await agent.ExecuteManualToolLoopNonStreamingAsync(childSession, spec.Task, spec.Images, ct)
+                .ConfigureAwait(false);
         }
 
         Volatile.Write(ref _lastChildUsedStreaming, 1);
@@ -775,7 +813,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to dispose sub-agent client");
+            SafeLogWarning(ex, "Failed to dispose sub-agent client");
         }
     }
 
@@ -935,10 +973,12 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 status = SubAgentStatus.Completed;
 
-                // Preserve the successful sub-agent's final message verbatim: no
+                // Preserve the successful sub-agent's terminal tool-free answer verbatim: no
                 // truncation, trimming or normalization. The parent receives the
-                // complete text via AwaitAsync / await_sub_agents.
-                summary = result.Message ?? string.Empty;
+                // complete text via AwaitAsync / await_sub_agents. Fall back to the
+                // aggregate only for compatibility clients that do not populate the
+                // internal terminal-text companion.
+                summary = result.SubAgentTerminalText ?? result.Message ?? string.Empty;
                 error = null;
                 usage = result.Usage;
             }
@@ -963,7 +1003,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Sub-agent {Id} failed", entry.Id);
+            SafeLogWarning(ex, "Sub-agent {Id} failed", entry.Id);
             status = SubAgentStatus.Failed;
             summary = null;
             error = ex.Message;
@@ -972,14 +1012,36 @@ public sealed class SubAgentManager : IAsyncDisposable
         finally
         {
             // Dispose the owned client BEFORE signalling completion so awaiters can rely on
-            // "await returned ⇒ owned client already disposed".
-            await DisposeOwnedClientAsync(spec.OwnedClientForDisposal).ConfigureAwait(false);
-            Complete(entry, status, summary, error, usage);
-
-            try { linked?.Dispose(); } catch (ObjectDisposedException) { }
-            try { timeoutCts.Dispose(); } catch (ObjectDisposedException) { }
-            try { cancelCts.Dispose(); } catch (ObjectDisposedException) { }
-            try { _slots.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+            // "await returned ⇒ owned client already disposed". Nested try/finally blocks guarantee
+            // that no observer, logger or client-disposal fault can ever strand Completion or leak
+            // a concurrency slot.
+            try
+            {
+                await DisposeOwnedClientAsync(spec.OwnedClientForDisposal).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                SafeLogWarning(ex, "Failed to dispose sub-agent client for {Id}", entry.Id);
+            }
+            finally
+            {
+                try
+                {
+                    Complete(entry, status, summary, error, usage);
+                }
+                catch (Exception ex)
+                {
+                    SafeLogWarning(ex, "Sub-agent {Id} completion bookkeeping failed", entry.Id);
+                }
+                finally
+                {
+                    entry.Completion.TrySetResult(true);
+                    try { linked?.Dispose(); } catch (ObjectDisposedException) { }
+                    try { timeoutCts.Dispose(); } catch (ObjectDisposedException) { }
+                    try { cancelCts.Dispose(); } catch (ObjectDisposedException) { }
+                    try { _slots.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+                }
+            }
         }
     }
 
@@ -1053,34 +1115,52 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// </summary>
     private void Complete(Entry entry, SubAgentStatus status, string? summary, string? error, UsageDetails? usage)
     {
+        var transitioned = false;
         lock (entry)
         {
-            if (entry.Terminal != 0)
-                return;
+            if (entry.Terminal == 0)
+            {
+                // 1. Terminal fields first.
+                entry.Summary = summary;
+                entry.Error = error;
+                entry.InputTokens = usage?.InputTokenCount;
+                entry.OutputTokens = usage?.OutputTokenCount;
+                entry.CompletedAt = DateTimeOffset.UtcNow;
+                entry.Status = (int)status;
 
-            // 1. Terminal fields first.
-            entry.Summary = summary;
-            entry.Error = error;
-            entry.InputTokens = usage?.InputTokenCount;
-            entry.OutputTokens = usage?.OutputTokenCount;
-            entry.CompletedAt = DateTimeOffset.UtcNow;
-            entry.Status = (int)status;
-
-            // 2. Terminal flag (guarded transition).
-            Interlocked.Exchange(ref entry.Terminal, 1);
+                // 2. Terminal flag (guarded transition).
+                Interlocked.Exchange(ref entry.Terminal, 1);
+                transitioned = true;
+            }
         }
 
-        // 3. Enforce the history cap before waking waiters.
-        EvictHistory();
+        if (!transitioned)
+        {
+            // Guarantee waiters wake even if a prior completion attempt somehow faulted after
+            // setting the terminal bit.
+            entry.Completion.TrySetResult(true);
+            return;
+        }
 
-        // 4. Signal AwaitAsync waiters.
-        entry.Completion.TrySetResult(true);
-
-        // 5. Fire the terminal event outside the lock, after waiters are signalled.
-        // Only reaches here when the transition actually happened (early-return above
-        // guards against double-Complete).
-        var terminalSnapshot = entry.Snapshot();
-        RaiseSubAgentChanged(terminalSnapshot);
+        try
+        {
+            // 3. Fire the terminal notification BEFORE waking waiters. A host may persist
+            // usage/events in this callback; AwaitAsync/CancelAllAsync returning must mean that
+            // notification has finished, not merely that the runner reached a terminal status.
+            var terminalSnapshot = entry.Snapshot();
+            RaiseSubAgentChanged(terminalSnapshot);
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "Sub-agent {Id} terminal notification failed", entry.Id);
+        }
+        finally
+        {
+            // 4. Always enforce the history cap and wake AwaitAsync/CancelAllAsync waiters, even
+            // when a handler or logger threw.
+            try { EvictHistory(); } catch { }
+            entry.Completion.TrySetResult(true);
+        }
     }
 
     private void EvictHistory()
@@ -1182,7 +1262,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         {
             try { entry.CancelCts?.Cancel(); }
             catch (ObjectDisposedException) { }
-            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
         }
 
         await WaitForAsync(entry, ct).ConfigureAwait(false);
@@ -1202,12 +1282,24 @@ public sealed class SubAgentManager : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(runKey)) return null;
 
         Entry? match = null;
+        var matchedPrefix = false;
         foreach (var entry in _entries.Values)
         {
             if (string.Equals(entry.RunKey, runKey, StringComparison.Ordinal))
             {
                 match = entry;
+                matchedPrefix = false;
                 break;
+            }
+
+            if (entry.RunKey.StartsWith(runKey, StringComparison.Ordinal))
+            {
+                // A prefix is convenient because the CLI shows a short run handle, but it is
+                // only safe when exactly one live run matches it.
+                if (matchedPrefix)
+                    return null;
+                match = entry;
+                matchedPrefix = true;
             }
         }
 
@@ -1218,7 +1310,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         {
             try { match.CancelCts?.Cancel(); }
             catch (ObjectDisposedException) { }
-            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", match.Id); }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", match.Id); }
         }
 
         await WaitForAsync(match, ct).ConfigureAwait(false);
@@ -1237,7 +1329,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (Volatile.Read(ref entry.Terminal) == 1) continue;
             try { entry.CancelCts?.Cancel(); }
             catch (ObjectDisposedException) { }
-            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
         }
 
         foreach (var entry in snapshot)
@@ -1248,7 +1340,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 try { await runner.ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    _logger.LogDebug(ex, "Sub-agent {Id} ended with an exception", entry.Id);
+                    SafeLogDebug(ex, "Sub-agent {Id} ended with an exception", entry.Id);
 
                     // The runner Task itself faulted, so its own completion handler never
                     // ran and the entry would otherwise never reach a terminal status —
@@ -1258,40 +1350,96 @@ public sealed class SubAgentManager : IAsyncDisposable
             }
 
             try { await entry.Completion.Task.ConfigureAwait(false); }
-            catch (Exception ex) { _logger.LogDebug(ex, "Sub-agent {Id} completion faulted", entry.Id); }
+            catch (Exception ex) { SafeLogDebug(ex, "Sub-agent {Id} completion faulted", entry.Id); }
+        }
+
+        // Synchronize reading _entries and _runnerTasks with StartAsync publication so no
+        // newly launched runner can slip past the empty check without being cancelled and joined.
+        while (true)
+        {
+            Entry[] entriesNow;
+            KeyValuePair<Task, Entry>[] activeRunners;
+            lock (_lifecycleSync)
+            {
+                entriesNow = _entries.Values.ToArray();
+                activeRunners = _runnerTasks.ToArray();
+            }
+
+            foreach (var entry in entriesNow)
+            {
+                if (Volatile.Read(ref entry.Terminal) == 1) continue;
+                try { entry.CancelCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            }
+
+            if (activeRunners.Length == 0)
+                break;
+
+            foreach (var (_, entry) in activeRunners)
+            {
+                if (Volatile.Read(ref entry.Terminal) == 1) continue;
+                try { entry.CancelCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            }
+
+            try { await Task.WhenAll(activeRunners.Select(kv => kv.Key)).ConfigureAwait(false); }
+            catch (Exception ex) { SafeLogDebug(ex, "A sub-agent runner faulted during cancellation"); }
         }
     }
 
     private void RaiseSubAgentChanged(SubAgentInfo info)
     {
-        var handlers = SubAgentChanged?.GetInvocationList();
+        Delegate[]? handlers;
+        try
+        {
+            handlers = SubAgentChanged?.GetInvocationList();
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "Failed to enumerate SubAgentChanged handlers.");
+            return;
+        }
         if (handlers is null || handlers.Length == 0) return;
         foreach (var handler in handlers)
         {
-            var fresh = new SubAgentInfo
-            {
-                Id = info.Id,
-                RunKey = info.RunKey,
-                Task = info.Task,
-                Status = info.Status,
-                StartedAt = info.StartedAt,
-                CompletedAt = info.CompletedAt,
-                Model = info.Model,
-                Summary = info.Summary,
-                Error = info.Error,
-                InputTokens = info.InputTokens,
-                OutputTokens = info.OutputTokens,
-                Usage = info.Usage?.Clone()
-            };
             try
             {
+                var fresh = new SubAgentInfo
+                {
+                    Id = info.Id,
+                    RunKey = info.RunKey,
+                    Task = info.Task,
+                    Status = info.Status,
+                    StartedAt = info.StartedAt,
+                    CompletedAt = info.CompletedAt,
+                    Model = info.Model,
+                    Summary = info.Summary,
+                    Error = info.Error,
+                    InputTokens = info.InputTokens,
+                    OutputTokens = info.OutputTokens,
+                    Usage = info.Usage?.Clone()
+                };
                 ((Action<SubAgentInfo>)handler)(fresh);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "SubAgentChanged handler threw an exception.");
+                SafeLogWarning(ex, "SubAgentChanged handler threw an exception.");
             }
         }
+    }
+
+    private void SafeLogWarning(Exception ex, string message, params object?[] args)
+    {
+        try { _logger.LogWarning(ex, message, args); }
+        catch { /* Diagnostics must never break lifecycle bookkeeping or slot release. */ }
+    }
+
+    private void SafeLogDebug(Exception ex, string message, params object?[] args)
+    {
+        try { _logger.LogDebug(ex, message, args); }
+        catch { /* Diagnostics must never break lifecycle bookkeeping or slot release. */ }
     }
 
     /// <summary>Cancels running sub-agents and releases resources.</summary>
@@ -1316,7 +1464,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Error while cancelling sub-agents during dispose");
+            SafeLogDebug(ex, "Error while cancelling sub-agents during dispose");
         }
 
         _slots.Dispose();

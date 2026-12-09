@@ -42,6 +42,9 @@ internal sealed class SessionArtifactTools
     public const int MaxSnippetChars = 240;
     public const int MaxHistoryLines = 5_000;
     public const int MaxHistoryLineChars = 4_096;
+    public const int MaxHistoryReadChars = 256 * 1024;
+    public const int MaxHistoryReadBytes = 256 * 1024;
+    public const int MaxContextScanEntries = 2_000;
     public const int MaxSearchOutputChars = 12 * 1024;
 
     private const string UntrustedLabel =
@@ -55,10 +58,9 @@ internal sealed class SessionArtifactTools
 
     // Serializes each artifact's complete read/modify/write transaction. Per-tool checks alone
     // are not enough: two concurrent edits can both read the same old content and the last
-    // atomic replace would silently discard the other edit.
+    // atomic replace would silently discard the other edit. Keyed by (SessionId, relativePath)
+    // so a folder rename cannot split the gate identity.
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathGates = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, int> OriginActiveWrites = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, TaskCompletionSource> OriginIdleSignals = new(StringComparer.OrdinalIgnoreCase);
 
     public SessionArtifactTools(SessionManager sessions, CliOptions options)
         : this(sessions, options, origin: null)
@@ -131,78 +133,6 @@ internal sealed class SessionArtifactTools
     public bool Enabled => _sessions.HistoryEnabled && TargetSession?.Info.Directory is not null;
 
     private ManagedSession? TargetSession => _origin ?? _sessions.Active;
-
-    private string OriginKey
-    {
-        get
-        {
-            var target = TargetSession;
-            return target?.Info.Directory ?? target?.Session.SessionId ?? string.Empty;
-        }
-    }
-
-    /// <summary>
-    /// Waits for every artifact mutation currently admitted for <paramref name="origin"/> to finish.
-    /// New mutations fail closed while <see cref="ManagedSession.IsTransitioning"/> is set.
-    /// </summary>
-    internal static async Task WaitForOriginWritesAsync(ManagedSession origin, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(origin);
-        var key = origin.Info.Directory ?? origin.Session.SessionId;
-        while (true)
-        {
-            TaskCompletionSource? signal;
-            lock (OriginIdleSignals)
-            {
-                if (OriginActiveWrites.GetValueOrDefault(key, 0) == 0)
-                    return;
-                if (!OriginIdleSignals.TryGetValue(key, out signal))
-                {
-                    signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    OriginIdleSignals[key] = signal;
-                }
-            }
-            await signal.Task.WaitAsync(ct).ConfigureAwait(false);
-        }
-    }
-
-    private static void BeginOriginWrite(ManagedSession? origin)
-    {
-        if (origin is null)
-            return;
-        if (origin.IsTransitioning)
-            throw new InvalidOperationException("the session folder is changing; retry the artifact operation after it completes.");
-
-        var key = origin.Info.Directory ?? origin.Session.SessionId;
-        lock (OriginIdleSignals)
-        {
-            if (origin.IsTransitioning)
-                throw new InvalidOperationException("the session folder is changing; retry the artifact operation after it completes.");
-            OriginActiveWrites[key] = OriginActiveWrites.GetValueOrDefault(key, 0) + 1;
-            OriginIdleSignals.TryAdd(key, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-        }
-    }
-
-    private static void EndOriginWrite(ManagedSession? origin)
-    {
-        if (origin is null)
-            return;
-        var key = origin.Info.Directory ?? origin.Session.SessionId;
-        lock (OriginIdleSignals)
-        {
-            var remaining = OriginActiveWrites.GetValueOrDefault(key, 0) - 1;
-            if (remaining <= 0)
-            {
-                OriginActiveWrites.TryRemove(key, out _);
-                if (OriginIdleSignals.TryRemove(key, out var signal))
-                    signal.TrySetResult();
-            }
-            else
-            {
-                OriginActiveWrites[key] = remaining;
-            }
-        }
-    }
 
     /// <summary>Tools to register through <c>AgentOptions.CustomTools</c>.</summary>
     public IReadOnlyList<AITool> Tools => Enabled ? _tools : Array.Empty<AITool>();
@@ -333,8 +263,6 @@ internal sealed class SessionArtifactTools
         if (_options.ReadOnly)
             return Prefix("write_session_artifact is disabled in --read-only mode.");
 
-        var origin = default(ManagedSession);
-        var originWriteStarted = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -346,24 +274,26 @@ internal sealed class SessionArtifactTools
             if (bytes > MaxArtifactBytes)
                 return Prefix($"artifact content is too large ({bytes:n0} bytes); the limit is {MaxArtifactBytes:n0} bytes.");
 
-            origin = RequireActiveSession();
-            BeginOriginWrite(origin);
-            originWriteStarted = true;
-            var root = RequireArtifactsRoot();
-            var fullPath = ResolveTargetPath(path);
+            var origin = RequireActiveSession();
+            // Acquire the stable per-session admission lease BEFORE resolving any folder path.
+            // A concurrent rename waits for this lease before moving the directory, so all paths
+            // resolved inside the lease stay valid until the write and event append complete.
+            using var folderWriteLease = SessionManager.EnterOriginArtifactWrite(origin);
+            var root = RequireArtifactsRoot(origin);
+            var fullPath = _sessions.ResolveArtifactPath(origin, path);
             var relative = SessionArtifactPaths.GetDisplayRelative(root, fullPath);
-            var gate = GateFor(fullPath);
+            var gate = GateFor(origin, relative);
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 // The path and its ancestors are revalidated while holding the same gate used by
                 // edit/delete, so a concurrent write cannot slip between an edit's read and replace.
-                EnsureTargetParentDirectory(fullPath);
+                _sessions.EnsureArtifactParentDirectory(origin, fullPath);
                 if (!SessionArtifactPaths.HasNoReparsePoints(root, fullPath))
                     return Prefix("the artifact path contains a symlink or reparse point.");
 
                 await AtomicFile.WriteTextAsync(fullPath, content, cancellationToken).ConfigureAwait(false);
-                await RecordArtifactWriteAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+                await _sessions.RecordArtifactWriteAsync(origin, relative, bytes, cancellationToken).ConfigureAwait(false);
                 SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(
                     CharactersWritten: content.Length,
                     CharactersAdded: content.Length));
@@ -378,11 +308,6 @@ internal sealed class SessionArtifactTools
         catch (Exception ex) when (IsRecoverable(ex))
         {
             return Failure("artifact write failed", ex);
-        }
-        finally
-        {
-            if (originWriteStarted)
-                EndOriginWrite(origin);
         }
     }
 
@@ -402,8 +327,6 @@ internal sealed class SessionArtifactTools
         if (_options.ReadOnly)
             return Prefix("edit_session_artifact is disabled in --read-only mode.");
 
-        var origin = default(ManagedSession);
-        var originWriteStarted = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -414,16 +337,15 @@ internal sealed class SessionArtifactTools
             if (newString.Any(ch => char.IsControl(ch) && ch is not ('\t' or '\r' or '\n')))
                 return Prefix("artifact content contains terminal-control characters.");
 
-            origin = RequireActiveSession();
-            BeginOriginWrite(origin);
-            originWriteStarted = true;
-            var root = RequireArtifactsRoot();
-            var fullPath = ResolveTargetPath(path);
+            var origin = RequireActiveSession();
+            using var folderWriteLease = SessionManager.EnterOriginArtifactWrite(origin);
+            var root = RequireArtifactsRoot(origin);
+            var fullPath = _sessions.ResolveArtifactPath(origin, path);
             if (!SessionArtifactPaths.HasNoReparsePoints(root, fullPath))
                 return Prefix("the artifact path contains a symlink or reparse point.");
 
             var relative = SessionArtifactPaths.GetDisplayRelative(root, fullPath);
-            var gate = GateFor(fullPath);
+            var gate = GateFor(origin, relative);
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -479,7 +401,7 @@ internal sealed class SessionArtifactTools
                 }
 
                 await AtomicFile.WriteTextAsync(fullPath, updated, cancellationToken).ConfigureAwait(false);
-                await RecordArtifactWriteAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+                await _sessions.RecordArtifactWriteAsync(origin, relative, bytes, cancellationToken).ConfigureAwait(false);
                 SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(
                     OccurrencesReplaced: 1,
                     CharactersRemoved: needle.Length,
@@ -497,11 +419,6 @@ internal sealed class SessionArtifactTools
         {
             return Failure("artifact edit failed", ex);
         }
-        finally
-        {
-            if (originWriteStarted)
-                EndOriginWrite(origin);
-        }
     }
 
     /// <summary>
@@ -517,21 +434,18 @@ internal sealed class SessionArtifactTools
         if (_options.ReadOnly)
             return Prefix("artifact deletion is disabled in --read-only mode.");
 
-        var origin = default(ManagedSession);
-        var originWriteStarted = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            origin = RequireActiveSession();
-            BeginOriginWrite(origin);
-            originWriteStarted = true;
-            var root = RequireArtifactsRoot();
-            var fullPath = ResolveTargetPath(path);
+            var origin = RequireActiveSession();
+            using var folderWriteLease = SessionManager.EnterOriginArtifactWrite(origin);
+            var root = RequireArtifactsRoot(origin);
+            var fullPath = _sessions.ResolveArtifactPath(origin, path);
             if (!SessionArtifactPaths.HasNoReparsePoints(root, fullPath))
                 return Prefix("the artifact path contains a symlink or reparse point.");
 
             var relative = SessionArtifactPaths.GetDisplayRelative(root, fullPath);
-            var gate = GateFor(fullPath);
+            var gate = GateFor(origin, relative);
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -547,7 +461,7 @@ internal sealed class SessionArtifactTools
                 var bytes = new FileInfo(fullPath).Length;
 
                 File.Delete(fullPath);
-                await RecordArtifactDeletedAsync(relative, bytes, cancellationToken).ConfigureAwait(false);
+                await _sessions.RecordArtifactDeletedAsync(origin, relative, bytes, cancellationToken).ConfigureAwait(false);
                 SessionArtifactFactsContext.Publish(new SessionArtifactRenderFacts(ItemCount: 1));
                 return Prefix($"Deleted artifact '{Safe(relative)}' ({bytes:n0} bytes). " +
                               "Only this regular file was removed; directories were left untouched.");
@@ -560,11 +474,6 @@ internal sealed class SessionArtifactTools
         catch (Exception ex) when (IsRecoverable(ex))
         {
             return Failure("artifact delete failed", ex);
-        }
-        finally
-        {
-            if (originWriteStarted)
-                EndOriginWrite(origin);
         }
     }
 
@@ -587,10 +496,10 @@ internal sealed class SessionArtifactTools
 
             var target = RequireActiveSession();
             var checkpoints = await SearchJsonlAsync(
-                target.CheckpointsPath, "checkpoint", safeQuery, take, cancellationToken)
+                target, target.CheckpointsPath, "checkpoint", safeQuery, take, cancellationToken)
                 .ConfigureAwait(false);
             var events = await SearchJsonlAsync(
-                target.EventsPath, "event", safeQuery, take - checkpoints.Count, cancellationToken)
+                target, target.EventsPath, "event", safeQuery, take - checkpoints.Count, cancellationToken)
                 .ConfigureAwait(false);
             var context = SearchContextFilenames(target, safeQuery, take - checkpoints.Count - events.Count);
             var hits = checkpoints.Concat(events).Concat(context).Take(take).ToArray();
@@ -684,16 +593,28 @@ internal sealed class SessionArtifactTools
     }
 
     private async Task<IReadOnlyList<string>> SearchJsonlAsync(
+        ManagedSession target,
         string? path,
         string source,
         string query,
         int remaining,
         CancellationToken cancellationToken)
     {
-        if (remaining <= 0 || string.IsNullOrEmpty(path) || !File.Exists(path))
+        var sessionRoot = target.Info.Directory;
+        if (remaining <= 0 || string.IsNullOrEmpty(path) || string.IsNullOrEmpty(sessionRoot))
             return Array.Empty<string>();
 
-        var lines = await ReadBoundedLinesAsync(path, cancellationToken).ConfigureAwait(false);
+        // Open through the shared no-follow regular-file boundary so symlinks (live or dangling),
+        // FIFOs, sockets, device nodes and directory-symlink escapes are rejected without blocking.
+        if (!SessionFileBoundary.TryOpenRegularFileForRead(sessionRoot, path, out var stream, out _))
+            return Array.Empty<string>();
+
+        IReadOnlyList<string> lines;
+        await using (stream!)
+        {
+            lines = await ReadBoundedLinesAsync(stream!, cancellationToken).ConfigureAwait(false);
+        }
+
         var hits = new List<string>();
         for (var i = 0; i < lines.Count && hits.Count < remaining; i++)
         {
@@ -705,27 +626,110 @@ internal sealed class SessionArtifactTools
         return hits;
     }
 
-    private static async Task<IReadOnlyList<string>> ReadBoundedLinesAsync(string path, CancellationToken cancellationToken)
+    private static async Task<IReadOnlyList<string>> ReadBoundedLinesAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
     {
         var lines = new List<string>();
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var reader = new StreamReader(stream);
-        for (var i = 0; i < MaxHistoryLines; i++)
+        long totalChars = 0;
+        // Wrap in a byte-capped stream so neither carriage-return floods nor multi-byte sequences
+        // can ever read beyond MaxHistoryReadBytes from disk.
+        using var bounded = new BoundedReadStream(stream, MaxHistoryReadBytes);
+        using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+        var buffer = new char[4096];
+
+        // Do not use StreamReader.ReadLineAsync here: it allocates an entire line before the
+        // caller can cap it, so a crafted file with a gigantic single line could exhaust memory.
+        // Every decoded character — including '\r' and '\n' — counts against MaxHistoryReadChars.
+        var line = new StringBuilder();
+        var lineTruncated = false;
+        while (lines.Count < MaxHistoryLines && totalChars < MaxHistoryReadChars)
         {
-            var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (line is null)
+            var read = await reader.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0)
                 break;
-            lines.Add(line.Length > MaxHistoryLineChars
-                ? line[..MaxHistoryLineChars] + "…"
-                : line);
+            for (var i = 0; i < read; i++)
+            {
+                if (totalChars >= MaxHistoryReadChars || lines.Count >= MaxHistoryLines)
+                    break;
+
+                var ch = buffer[i];
+                totalChars++;
+                if (ch == '\n')
+                {
+                    AddLine();
+                    if (lines.Count >= MaxHistoryLines || totalChars >= MaxHistoryReadChars)
+                        break;
+                    continue;
+                }
+                if (ch == '\r')
+                    continue;
+
+                if (line.Length < MaxHistoryLineChars)
+                    line.Append(ch);
+                else
+                    lineTruncated = true;
+            }
         }
+
+        if ((line.Length > 0 || lineTruncated) && lines.Count < MaxHistoryLines)
+            AddLine();
         return lines;
+
+        void AddLine()
+        {
+            if (lineTruncated)
+            {
+                if (line.Length > MaxHistoryLineChars)
+                    line.Length = MaxHistoryLineChars;
+                line.Append('…');
+            }
+            lines.Add(line.ToString());
+            line.Clear();
+            lineTruncated = false;
+        }
+    }
+
+    /// <summary>Read-only stream wrapper that hard-caps raw bytes read from an underlying stream.</summary>
+    private sealed class BoundedReadStream(Stream inner, long maxBytes) : Stream
+    {
+        private long _remaining = maxBytes;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_remaining <= 0 || count <= 0)
+                return 0;
+            var toRead = (int)Math.Min(count, _remaining);
+            var read = inner.Read(buffer, offset, toRead);
+            _remaining -= read;
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_remaining <= 0 || buffer.Length == 0)
+                return 0;
+            var toRead = (int)Math.Min(buffer.Length, _remaining);
+            var read = await inner.ReadAsync(buffer[..toRead], cancellationToken).ConfigureAwait(false);
+            _remaining -= read;
+            return read;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static string BuildJsonlId(string source, int lineNumber, string line)
@@ -770,24 +774,38 @@ internal sealed class SessionArtifactTools
 
     private IReadOnlyList<string> SearchContextFilenames(ManagedSession target, string query, int remaining)
     {
-        var directory = target.ContextDirectory;
-        if (remaining <= 0 || string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+        var sessionRoot = target.Info.Directory;
+        if (remaining <= 0 || string.IsNullOrEmpty(sessionRoot))
             return Array.Empty<string>();
 
-        var hits = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly))
+        // Pin the context directory inode and validate each entry through the shared no-follow
+        // regular-file boundary. Count EVERY directory entry BEFORE extension filtering so an
+        // attacker cannot force an unbounded traversal with non-.json entries.
+        if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(sessionRoot, "context", out var contextDir))
+            return Array.Empty<string>();
+
+        using (contextDir!)
         {
-            if (SessionArtifactPaths.IsReparsePoint(file))
-                continue;
-            var name = Path.GetFileName(file);
-            if (name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
-                continue;
-            var safeName = Safe(name, 160);
-            hits.Add($"[context:{safeName}] context/{safeName}");
-            if (hits.Count >= remaining)
-                break;
+            var hits = new List<string>();
+            var scanned = 0;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(contextDir!.FullPath))
+            {
+                if (++scanned > MaxContextScanEntries)
+                    break;
+                var name = Path.GetFileName(entry);
+                if (!name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!contextDir.IsRegularFile(name))
+                    continue;
+                if (name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                var safeName = Safe(name, 160);
+                hits.Add($"[context:{safeName}] context/{safeName}");
+                if (hits.Count >= remaining)
+                    break;
+            }
+            return hits;
         }
-        return hits;
     }
 
     private ManagedSession RequireActiveSession()
@@ -797,38 +815,21 @@ internal sealed class SessionArtifactTools
         return active;
     }
 
-    private string RequireArtifactsRoot()
+    private string RequireArtifactsRoot() => RequireArtifactsRoot(RequireActiveSession());
+
+    private static string RequireArtifactsRoot(ManagedSession session)
     {
-        var active = RequireActiveSession();
-        return active.ArtifactsDirectory ??
+        return session.ArtifactsDirectory ??
                throw new InvalidOperationException("The session has no artifacts folder.");
     }
 
-    private static SemaphoreSlim GateFor(string fullPath)
-        => PathGates.GetOrAdd(fullPath, static _ => new SemaphoreSlim(1, 1));
+    private static SemaphoreSlim GateFor(ManagedSession origin, string relativePath)
+        => PathGates.GetOrAdd($"{origin.Session.SessionId}:{relativePath}", static _ => new SemaphoreSlim(1, 1));
 
     private string ResolveTargetPath(string? relativePath) =>
         _origin is null
             ? _sessions.ResolveArtifactPath(relativePath)
             : _sessions.ResolveArtifactPath(_origin, relativePath);
-
-    private void EnsureTargetParentDirectory(string fullPath)
-    {
-        if (_origin is null)
-            _sessions.EnsureArtifactParentDirectory(fullPath);
-        else
-            _sessions.EnsureArtifactParentDirectory(_origin, fullPath);
-    }
-
-    private Task RecordArtifactWriteAsync(string relative, long bytes, CancellationToken ct) =>
-        _origin is null
-            ? _sessions.RecordArtifactWriteAsync(relative, bytes, ct)
-            : _sessions.RecordArtifactWriteAsync(_origin, relative, bytes, ct);
-
-    private Task RecordArtifactDeletedAsync(string relative, long bytes, CancellationToken ct) =>
-        _origin is null
-            ? _sessions.RecordArtifactDeletedAsync(relative, bytes, ct)
-            : _sessions.RecordArtifactDeletedAsync(_origin, relative, bytes, ct);
 
     /// <summary>
     /// A new child-safe instance bound to <paramref name="origin"/>. The tools keep targeting that

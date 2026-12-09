@@ -348,19 +348,173 @@ internal sealed class SessionManager : IDisposable
     /// in-flight event writes and waits for artifact mutations already admitted by the origin to
     /// finish. New operations fail closed while the transition flag is set.
     /// </summary>
-    public async Task BeginSessionFolderTransitionAsync(ManagedSession origin, CancellationToken ct = default)
+    public async Task<IDisposable> BeginSessionFolderTransitionAsync(
+        ManagedSession origin, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(origin);
-        origin.IsTransitioning = true;
+
+        lock (origin.TransitionSync)
+        {
+            if (origin.IsTransitioning)
+                throw new InvalidOperationException("The session folder is already changing.");
+        }
+
+        // Let writes that began under the old folder state finish before blocking new ones.
+        // This is done BEFORE setting IsTransitioning: a lifecycle write that arrives later
+        // would wait for the transition and must not be part of this drain set.
         await DrainPendingEventWritesAsync(ct).ConfigureAwait(false);
-        await SessionArtifactTools.WaitForOriginWritesAsync(origin, ct).ConfigureAwait(false);
+
+        lock (origin.TransitionSync)
+        {
+            if (origin.IsTransitioning)
+                throw new InvalidOperationException("The session folder is already changing.");
+            origin.IsTransitioning = true;
+            origin.TransitionReleasedSignal = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        var entered = false;
+        try
+        {
+            // The transition flag is observed under the same lock used by both artifact and
+            // lifecycle write admission, so no new write can slip in after this point. Writes
+            // that were already admitted are counted by ActiveFolderWrites and must finish before
+            // the move; lifecycle writes that arrive later wait for the transition to end, then
+            // resolve their path against the committed folder.
+            await WaitForOriginFolderWritesAsync(origin, ct).ConfigureAwait(false);
+            entered = true;
+            return new TransitionScope(origin);
+        }
+        finally
+        {
+            if (!entered)
+                EndSessionFolderTransition(origin);
+        }
     }
 
     /// <summary>Releases the transition gate after a successful folder operation.</summary>
     public static void EndSessionFolderTransition(ManagedSession origin)
     {
         ArgumentNullException.ThrowIfNull(origin);
-        origin.IsTransitioning = false;
+        TaskCompletionSource? released;
+        lock (origin.TransitionSync)
+        {
+            if (!origin.IsTransitioning)
+                return;
+            origin.IsTransitioning = false;
+            released = origin.TransitionReleasedSignal;
+            origin.TransitionReleasedSignal = null;
+        }
+        released?.TrySetResult();
+    }
+
+    /// <summary>
+    /// Admits an artifact mutation against <paramref name="origin"/> under the same per-session
+    /// transition lock used by lifecycle writes. Fails closed when the session is retired, no
+    /// longer owns its lock, or is transitioning its folder; callers must resolve artifact paths
+    /// only AFTER acquiring this lease.
+    /// </summary>
+    internal static IDisposable EnterOriginArtifactWrite(ManagedSession origin)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        lock (origin.TransitionSync)
+        {
+            if (origin.IsRetired || origin.Lock is null)
+            {
+                throw new InvalidOperationException(
+                    "the session is no longer active or owned by this CLI.");
+            }
+            if (origin.IsTransitioning)
+            {
+                throw new InvalidOperationException(
+                    "the session folder is changing; retry the artifact operation after it completes.");
+            }
+
+            origin.ActiveFolderWrites++;
+            return new FolderWriteScope(origin);
+        }
+    }
+
+    private static async Task WaitForOriginFolderWritesAsync(ManagedSession origin, CancellationToken ct)
+    {
+        while (true)
+        {
+            TaskCompletionSource? idle;
+            lock (origin.TransitionSync)
+            {
+                if (origin.ActiveFolderWrites == 0)
+                    return;
+                idle = origin.FolderWritesIdleSignal;
+                if (idle is null)
+                {
+                    idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    origin.FolderWritesIdleSignal = idle;
+                }
+            }
+            await idle.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<IDisposable?> EnterOriginLifecycleWriteAsync(
+        ManagedSession origin, CancellationToken ct)
+    {
+        while (true)
+        {
+            TaskCompletionSource? released;
+            lock (origin.TransitionSync)
+            {
+                if (origin.IsRetired || origin.Lock is null)
+                    return null;
+                if (!origin.IsTransitioning)
+                {
+                    origin.ActiveFolderWrites++;
+                    return new FolderWriteScope(origin);
+                }
+                released = origin.TransitionReleasedSignal;
+                if (released is null)
+                {
+                    released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    origin.TransitionReleasedSignal = released;
+                }
+            }
+            await released.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class FolderWriteScope(ManagedSession origin) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            TaskCompletionSource? idle = null;
+            lock (origin.TransitionSync)
+            {
+                origin.ActiveFolderWrites--;
+                if (origin.ActiveFolderWrites == 0)
+                {
+                    idle = origin.FolderWritesIdleSignal;
+                    origin.FolderWritesIdleSignal = null;
+                }
+            }
+            idle?.TrySetResult();
+        }
+    }
+
+    private sealed class TransitionScope(ManagedSession origin) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            EndSessionFolderTransition(origin);
+        }
     }
 
     /// <summary>Appends a bounded, non-fatal user-question record to the active session's event log.</summary>
@@ -404,14 +558,23 @@ internal sealed class SessionManager : IDisposable
     /// Returns the actual append task so callers can observe/drain it before releasing the
     /// origin session's lock.
     /// </summary>
-    public Task RecordSubAgentEventAsync(
+    public async Task RecordSubAgentEventAsync(
         ManagedSession origin, SubAgentInfo info, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(origin);
-        _ = ct;
         if (!CanWriteOriginMetadata(origin) || info is null || string.IsNullOrEmpty(info.Id))
-            return Task.CompletedTask;
-        return TryAppendEventAsync(BuildSubAgentEvent(origin, info, _utcNow()), origin.EventsPath);
+            return;
+
+        // Wait out a rename/switch instead of capturing a path that is about to move. Once the
+        // transition ends, origin.Info points at the committed folder, so a queued completion
+        // lands in the renamed/new session rather than recreating the old directory. If the origin
+        // was retired and its lock released, skip writing so we never touch an unowned session.
+        using var writeLease = await EnterOriginLifecycleWriteAsync(origin, ct).ConfigureAwait(false);
+        if (writeLease is null || !CanWriteOriginMetadata(origin))
+            return;
+        var path = origin.EventsPath;
+        var record = BuildSubAgentEvent(origin, info, _utcNow());
+        await TryAppendEventAsync(record, path).ConfigureAwait(false);
     }
 
     private SessionEventRecord BuildSubAgentEvent(ManagedSession session, SubAgentInfo info, DateTimeOffset now)
@@ -429,6 +592,7 @@ internal sealed class SessionManager : IDisposable
             TimestampUtc = now,
             SessionId = session.Session.SessionId,
             Name = SessionEventLog.Sanitize(info.Id, 60),
+            RunKey = string.IsNullOrWhiteSpace(info.RunKey) ? null : SessionEventLog.Sanitize(info.RunKey, 64),
             Detail = SessionEventLog.Sanitize(detail, SessionEventLog.MaxDetailChars),
             UserInput = string.IsNullOrWhiteSpace(userInput)
                 ? null
@@ -437,7 +601,11 @@ internal sealed class SessionManager : IDisposable
     }
 
     private bool CanWriteOriginMetadata(ManagedSession session) =>
-        HistoryEnabled && session.Manifest is not null && session.Info.Directory is not null;
+        HistoryEnabled &&
+        !session.IsRetired &&
+        session.Lock is not null &&
+        session.Manifest is not null &&
+        session.Info.Directory is not null;
 
     /// <summary>
     /// Tracks an event-write task started by a lifecycle observer. Session switches call
@@ -516,21 +684,71 @@ internal sealed class SessionManager : IDisposable
     }
 
     /// <summary>
+    /// Prepared destination for a two-phase session open. Owns both the registry lock and the
+    /// destination session lock until the caller commits it or disposes the preparation, so a
+    /// concurrent rename or registry writer cannot race between preparation and commit.
+    /// </summary>
+    internal sealed class PreparedSessionSwitch(
+        SessionManager owner,
+        ManagedSession session,
+        SessionLock? registryLock = null) : IDisposable
+    {
+        private SessionLock? _registryLock = registryLock;
+        private int _disposed;
+
+        internal SessionManager Owner { get; } = owner;
+        internal ManagedSession Session { get; } = session;
+        internal SessionLock? RegistryLock => _registryLock;
+        internal bool Committed { get; set; }
+
+        internal void ReleaseRegistryLock()
+        {
+            Interlocked.Exchange(ref _registryLock, null)?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            ReleaseRegistryLock();
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            if (!Committed)
+                Session.Dispose();
+        }
+    }
+
+    /// <summary>
     /// Creates a fresh managed session and points this workdir at it. A live session is finalized
     /// by the caller first; its owner lock is released only after the new folder is complete.
     /// </summary>
-    public async Task<ManagedSession> NewAsync(string? explicitName, CancellationToken ct = default)
+    public async Task<ManagedSession> NewAsync(
+        string? explicitName,
+        CancellationToken ct = default,
+        Action<ManagedSession>? onCommitted = null)
     {
         RequireHistory();
         EnsureDirectories();
 
-        using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
-        var (registry, warning) = await LoadRegistryAsync(ct).ConfigureAwait(false);
-        var created = await CreateSessionAsync(registry, explicitName, warning, ct).ConfigureAwait(false);
-        ReplaceActive(created);
-        _lastRecordedMessageCount = 0;
-        await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
-        await MaybePruneAsync(ct).ConfigureAwait(false);
+        ManagedSession created;
+        using (var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock"))
+        {
+            var (registry, warning) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+            created = await CreateSessionAsync(registry, explicitName, warning, ct).ConfigureAwait(false);
+            ReplaceActive(created, () => onCommitted?.Invoke(created));
+            _lastRecordedMessageCount = 0;
+        }
+
+        // Post-commit bookkeeping must never honour the command's cancellation token or invalidate
+        // the already-committed session/agent swap.
+        try
+        {
+            await RecordLifecycleEventAsync("session_created", created, null, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            TryWarn($"failed to record session-created event: {ex.Message}");
+        }
+        await MaybePruneAsync(CancellationToken.None).ConfigureAwait(false);
         return created;
     }
 
@@ -544,7 +762,8 @@ internal sealed class SessionManager : IDisposable
     public async Task<ManagedSession> ForkAsync(
         string? explicitName,
         string? sourceName = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<ManagedSession>? onCommitted = null)
     {
         RequireHistory();
         EnsureDirectories();
@@ -554,6 +773,7 @@ internal sealed class SessionManager : IDisposable
         ManagedSession? source = null;
         ManagedSession? created = null;
         var sourceIsExternal = false;
+        var committed = false;
         try
         {
             source = await ResolveForkSourceAsync(sourceName, registry, ct).ConfigureAwait(false);
@@ -567,16 +787,22 @@ internal sealed class SessionManager : IDisposable
             };
             await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
 
-            // Replacing the active session releases the source lock and transfers ownership to
-            // the fork's lock. An external source lock is released in the finally block.
-            ReplaceActive(created);
+            // Commit point: publish Active + agent swap atomically before releasing the source lock.
+            ReplaceActive(created, () =>
+            {
+                committed = true;
+                onCommitted?.Invoke(created);
+            });
             return created;
         }
         catch
         {
-            created?.Dispose();
-            if (created?.Info.Directory is { } directory && Directory.Exists(directory))
-                TryDeleteTempDirectory(directory);
+            if (!committed)
+            {
+                created?.Dispose();
+                if (created?.Info.Directory is { } directory && Directory.Exists(directory))
+                    TryDeleteTempDirectory(directory);
+            }
             throw;
         }
         finally
@@ -913,18 +1139,190 @@ internal sealed class SessionManager : IDisposable
             await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
             if (!alreadyActive)
             {
-                ReplaceActive(opened);
-                _lastRecordedMessageCount = opened.Session.MessageHistory.Count;
+                ReplaceActive(opened, () =>
+                {
+                    _lastRecordedMessageCount = opened.Session.MessageHistory.Count;
+                });
             }
-            await RecordLifecycleEventAsync("session_opened", opened, null, ct).ConfigureAwait(false);
-            await MaybePruneAsync(ct).ConfigureAwait(false);
+
+            try
+            {
+                await RecordLifecycleEventAsync("session_opened", opened, null, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                TryWarn($"failed to record session-open event: {ex.Message}");
+            }
+            await MaybePruneAsync(CancellationToken.None).ConfigureAwait(false);
             return opened;
         }
         catch
         {
-            if (!alreadyActive)
+            if (!alreadyActive && !ReferenceEquals(_active, opened))
                 opened.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Prepares a managed session switch by serializing named lookup and destination lock
+    /// acquisition under <c>workspaces.lock</c> before the caller retires sub-agents or finalizes
+    /// the current transcript. The returned prepared switch owns both <c>workspaces.lock</c> and
+    /// the destination session lock until it is committed or disposed.
+    /// </summary>
+    internal async Task<PreparedSessionSwitch> PrepareOpenAsync(string name, CancellationToken ct = default)
+    {
+        RequireHistory();
+        EnsureDirectories();
+        var requested = SessionNaming.ValidateExplicit(name);
+        var active = _active;
+        if (active?.Manifest is { } manifest &&
+            string.Equals(manifest.Name, requested.Canonical, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Session '{requested.DisplayName}' is already active.");
+        }
+
+        SessionLock? registryLock = null;
+        try
+        {
+            registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+            var directory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, requested.Canonical);
+            if (!Directory.Exists(directory))
+            {
+                throw new ArgumentException(
+                    $"Managed session '{requested.DisplayName}' was not found. " +
+                    "Use /session list to see available sessions, or --new to start one.");
+            }
+
+            var (loaded, _) = await TryLoadExistingAsync(requested.Canonical, null, ct).ConfigureAwait(false);
+            if (loaded is null)
+            {
+                throw new ArgumentException(
+                    $"Managed session '{requested.DisplayName}' is missing or unreadable; its files were preserved. " +
+                    "Use /session list to see available sessions, or --new to start one.");
+            }
+
+            var prepared = new PreparedSessionSwitch(this, loaded, registryLock);
+            registryLock = null; // owned by prepared
+            return prepared;
+        }
+        finally
+        {
+            registryLock?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Commits a destination prepared by <see cref="PrepareOpenAsync"/>. Both the registry lock and
+    /// destination lock were acquired during preparation; ownership and on-disk identity are
+    /// revalidated before writing the registry and atomically swapping the active session (and
+    /// invoking <paramref name="onCommitted"/>). Post-commit bookkeeping is nonessential and never
+    /// invalidates the open session.
+    /// </summary>
+    internal async Task<ManagedSession> CommitPreparedOpenAsync(
+        PreparedSessionSwitch prepared,
+        CancellationToken ct = default,
+        Action? onCommitted = null)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!ReferenceEquals(prepared.Owner, this))
+            throw new InvalidOperationException("The prepared session belongs to another manager.");
+        if (prepared.Committed)
+            throw new InvalidOperationException("The prepared session was already committed.");
+
+        var opened = prepared.Session;
+        var name = opened.Manifest?.Name
+                   ?? throw new InvalidOperationException("The prepared session has no manifest.");
+        SessionLock? fallbackRegistryLock = null;
+        try
+        {
+            if (prepared.RegistryLock is { } heldRegistryLock)
+            {
+                if (!heldRegistryLock.VerifyOwnership())
+                {
+                    throw new SessionLockConflictException(
+                        "The workspace registry lock is no longer owned by this CLI process.");
+                }
+            }
+            else
+            {
+                fallbackRegistryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+            }
+
+            // Revalidate destination ownership and folder identity at commit time.
+            if (opened.Lock is null || !opened.Lock.VerifyOwnership())
+            {
+                throw new SessionLockConflictException(
+                    $"Session lock for '{name}' is no longer owned by this CLI process.");
+            }
+            var expectedDirectory = WorkspacePaths.GetSessionDirectory(_home.SessionsPath, name);
+            if (!Directory.Exists(expectedDirectory) ||
+                !WorkspacePaths.Comparer.Equals(Path.GetFullPath(opened.Info.Directory ?? string.Empty), expectedDirectory))
+            {
+                throw new InvalidOperationException(
+                    $"Managed session '{name}' moved or disappeared before commit.");
+            }
+            var manifestPath = Path.Combine(expectedDirectory, "session.json");
+            if (!SessionFileBoundary.IsOwnedRegularFile(expectedDirectory, manifestPath))
+            {
+                throw new InvalidOperationException(
+                    $"Managed session '{name}' manifest is missing or invalid before commit.");
+            }
+            var manifestJson = await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false);
+            var diskManifest = JsonSerializer.Deserialize<SessionManifest>(manifestJson, SessionJson.Options);
+            if (diskManifest is null ||
+                !string.Equals(diskManifest.Name, name, StringComparison.Ordinal) ||
+                !string.Equals(diskManifest.SessionId, opened.Session.SessionId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Managed session '{name}' changed on disk before commit.");
+            }
+
+            var (registry, _) = await LoadRegistryAsync(ct).ConfigureAwait(false);
+            registry.Entries[_workDirectoryKey] = new WorkspaceRegistryEntry
+            {
+                SessionName = name,
+                UpdatedAt = _utcNow(),
+            };
+            await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
+
+            // Commit point: publish Active, mark prepared.Committed and commit the prebuilt
+            // replacement agent atomically BEFORE disposing the previous session's lock, so a
+            // disposal failure can never trigger rollback of the committed destination.
+            ReplaceActive(opened, () =>
+            {
+                _lastRecordedMessageCount = opened.Session.MessageHistory.Count;
+                prepared.Committed = true;
+                onCommitted?.Invoke();
+            });
+            return opened;
+        }
+        catch
+        {
+            if (!prepared.Committed)
+                prepared.Dispose();
+            throw;
+        }
+        finally
+        {
+            fallbackRegistryLock?.Dispose();
+            prepared.ReleaseRegistryLock();
+            if (prepared.Committed)
+            {
+                // The session is already open. Post-commit bookkeeping must never throw into
+                // the caller and skip the agent rebind that completes the switch.
+                try
+                {
+                    await RecordLifecycleEventAsync("session_opened", opened, null, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    TryWarn($"failed to record session-open event: {ex.Message}");
+                }
+                await MaybePruneAsync(CancellationToken.None).ConfigureAwait(false);
+            }
         }
     }
 
@@ -956,6 +1354,11 @@ internal sealed class SessionManager : IDisposable
         }
 
         using var registryLock = SessionLock.Acquire(_home.Path, "workspaces.lock");
+        if (Directory.Exists(newDirectory))
+        {
+            throw new ArgumentException(
+                $"Session '{requested.DisplayName}' already exists. Use /session list to choose another name.");
+        }
         var (registry, _) = await LoadRegistryAsync(ct).ConfigureAwait(false);
         var originalEntries = registry.Entries.ToDictionary(
             kvp => kvp.Key,
@@ -981,11 +1384,14 @@ internal sealed class SessionManager : IDisposable
 
         // Windows will not move a directory while its .lock file is open, so release the owner
         // lock first and re-acquire it at the new path once the move and metadata writes succeed.
+        // We hold workspaces.lock across the entire move, so no other process can concurrently
+        // look up and lock either folder.
         var oldLock = current.Lock;
         oldLock?.Dispose();
         current.Lock = null;
 
         var moved = false;
+        SessionLock? newLock = null;
         try
         {
             Directory.Move(oldDirectory, newDirectory);
@@ -1000,25 +1406,25 @@ internal sealed class SessionManager : IDisposable
                 ct).ConfigureAwait(false);
             await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
 
+            newLock = SessionLock.Acquire(newDirectory);
             var info = current.Info with { Name = requested.DisplayName, Directory = newDirectory };
             current.Info = info;
-            current.Lock = SessionLock.Acquire(newDirectory);
-            await RecordLifecycleEventAsync("session_renamed", current, requested.DisplayName, ct)
+            current.Lock = newLock;
+            newLock = null; // owned by current
+            await RecordLifecycleEventAsync("session_renamed", current, requested.DisplayName, CancellationToken.None)
                 .ConfigureAwait(false);
             return info;
         }
         catch
         {
-            // Best-effort rollback: the live CLI keeps writing to a consistent old session.
+            // Best-effort rollback: release only our own newly acquired lock (with its exact
+            // acquisition token via Dispose), never delete another owner's lock, and restore the
+            // old session folder and registry.
             try
             {
+                newLock?.Dispose();
                 if (moved && Directory.Exists(newDirectory) && !Directory.Exists(oldDirectory))
                     Directory.Move(newDirectory, oldDirectory);
-                // A partially acquired lock at the target would otherwise move back with the
-                // folder and make the rollback re-acquire conflict with our own process token.
-                var staleLock = Path.Combine(oldDirectory, ".lock");
-                if (File.Exists(staleLock))
-                    File.Delete(staleLock);
                 current.Manifest.Name = oldName;
                 current.Manifest.DisplayName = oldDisplayName;
                 current.Manifest.UpdatedAt = oldUpdatedAt;
@@ -1124,66 +1530,86 @@ internal sealed class SessionManager : IDisposable
         if (active.Info.Directory is null || active.CheckpointsPath is null)
             return new SessionCheckpointListResult(Array.Empty<SessionCheckpointEntry>(), false, null);
 
-        var contextDirectory = Path.Combine(active.Info.Directory, "context");
-        if (!Directory.Exists(contextDirectory))
+        if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(active.Info.Directory, "context", out var contextDir))
             return new SessionCheckpointListResult(Array.Empty<SessionCheckpointEntry>(), false, null);
 
-        var lines = await SessionEventLog.ReadAllLinesAsync(active.CheckpointsPath, ct).ConfigureAwait(false);
-        var latestByNumber = new Dictionary<int, CheckpointRecord>();
-        var malformed = 0;
-        foreach (var line in lines.Take(SessionArtifactTools.MaxHistoryLines))
+        using (contextDir!)
         {
-            if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+            var (lines, metadataTruncated) = await SessionEventLog.ReadBoundedLinesAsync(
+                active.CheckpointsPath,
+                SessionArtifactTools.MaxHistoryLines,
+                SessionEventLog.MaxMetadataReadBytes,
+                ct).ConfigureAwait(false);
+            var latestByNumber = new Dictionary<int, CheckpointRecord>();
+            var malformed = 0;
+            foreach (var line in lines)
             {
-                if (!string.IsNullOrWhiteSpace(line))
-                    malformed++;
-                continue;
+                if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                        malformed++;
+                    continue;
+                }
+                latestByNumber[record.Number] = record;
             }
-            latestByNumber[record.Number] = record;
+
+            var warning = malformed > 0
+                ? $"{malformed} checkpoint metadata row(s) were unreadable and omitted."
+                : null;
+            if (metadataTruncated)
+                warning = AppendWarning(warning,
+                    $"checkpoint metadata was bounded to {SessionArtifactTools.MaxHistoryLines} rows.");
+
+            var entries = new List<SessionCheckpointEntry>();
+            var scanned = 0;
+            var scanTruncated = false;
+            foreach (var path in Directory.EnumerateFileSystemEntries(contextDir!.FullPath))
+            {
+                if (++scanned > SessionArtifactTools.MaxContextScanEntries)
+                {
+                    scanTruncated = true;
+                    break;
+                }
+                var fileName = Path.GetFileName(path);
+                if (!fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind))
+                    continue;
+                if (kind is not ("initial" or "fork-source" or "pre-compaction" or "pre-clear"))
+                    continue;
+                if (!contextDir.TryOpenRegularFileForRead(fileName, out var snapshotStream, out _))
+                    continue;
+                long snapshotBytes;
+                using (snapshotStream!)
+                    snapshotBytes = snapshotStream!.Length;
+
+                latestByNumber.TryGetValue(number, out var record);
+                var timestamp = record is { TimestampUtc: var recorded } && recorded != default
+                    ? recorded
+                    : new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
+                entries.Add(new SessionCheckpointEntry(
+                    number,
+                    kind,
+                    record?.Kind ?? "unknown",
+                    timestamp,
+                    fileName,
+                    snapshotBytes,
+                    record?.Reason,
+                    record?.MessagesBefore,
+                    record?.MessagesAfter,
+                    record?.ReductionPercent,
+                    record?.Error));
+            }
+
+            var ordered = entries.OrderByDescending(entry => entry.Number).ToArray();
+            var truncated = scanTruncated || ordered.Length > SessionArtifactTools.MaxListEntries;
+            if (ordered.Length > SessionArtifactTools.MaxListEntries)
+                ordered = ordered.Take(SessionArtifactTools.MaxListEntries).ToArray();
+            if (truncated)
+                warning = AppendWarning(warning,
+                    $"checkpoint listing was truncated at {SessionArtifactTools.MaxListEntries} entries.");
+            return new SessionCheckpointListResult(ordered, truncated, warning);
         }
-
-        var warning = malformed > 0
-            ? $"{malformed} checkpoint metadata row(s) were unreadable and omitted."
-            : null;
-        if (lines.Count > SessionArtifactTools.MaxHistoryLines)
-            warning = AppendWarning(warning,
-                $"checkpoint metadata was bounded to {SessionArtifactTools.MaxHistoryLines} rows.");
-
-        var entries = new List<SessionCheckpointEntry>();
-        foreach (var path in Directory.EnumerateFiles(contextDirectory, "*.json"))
-        {
-            var fileName = Path.GetFileName(path);
-            if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind))
-                continue;
-            if (kind is not ("initial" or "fork-source" or "pre-compaction" or "pre-clear"))
-                continue;
-            latestByNumber.TryGetValue(number, out var record);
-            var info = new FileInfo(path);
-            var timestamp = record is { TimestampUtc: var recorded } && recorded != default
-                ? recorded
-                : new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-            entries.Add(new SessionCheckpointEntry(
-                number,
-                kind,
-                record?.Kind ?? "unknown",
-                timestamp,
-                fileName,
-                info.Length,
-                record?.Reason,
-                record?.MessagesBefore,
-                record?.MessagesAfter,
-                record?.ReductionPercent,
-                record?.Error));
-        }
-
-        var ordered = entries.OrderByDescending(entry => entry.Number).ToArray();
-        var truncated = ordered.Length > SessionArtifactTools.MaxListEntries;
-        if (truncated)
-            ordered = ordered.Take(SessionArtifactTools.MaxListEntries).ToArray();
-        if (truncated)
-            warning = AppendWarning(warning,
-                $"checkpoint listing was truncated at {SessionArtifactTools.MaxListEntries} entries.");
-        return new SessionCheckpointListResult(ordered, truncated, warning);
     }
 
     /// <summary>
@@ -1208,160 +1634,218 @@ internal sealed class SessionManager : IDisposable
         await _checkpointGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var contextDirectory = Path.Combine(active.Info.Directory, "context");
-            if (!Directory.Exists(contextDirectory))
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(active.Info.Directory, "context", out var contextDir))
                 return new SessionPruneResult(0, 0, 0, 0, null);
 
-            var checkpointLines = await SessionEventLog
-                .ReadAllLinesAsync(active.CheckpointsPath, ct).ConfigureAwait(false);
-            var rows = new List<CheckpointRecord>();
-            var malformed = 0;
-            foreach (var line in checkpointLines.Take(SessionArtifactTools.MaxHistoryLines))
+            using (contextDir!)
             {
-                if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                var (checkpointLines, metadataTruncated) = await SessionEventLog
+                    .ReadBoundedLinesAsync(
+                        active.CheckpointsPath,
+                        SessionArtifactTools.MaxHistoryLines,
+                        SessionEventLog.MaxMetadataReadBytes,
+                        ct).ConfigureAwait(false);
+                if (metadataTruncated)
                 {
-                    if (!string.IsNullOrWhiteSpace(line))
-                        malformed++;
-                    continue;
+                    return new SessionPruneResult(
+                        0, 0, 0, 0,
+                        "Retention pruning skipped because checkpoint metadata exceeded safety bounds; no snapshots were deleted.");
                 }
-                rows.Add(record);
-            }
 
-            var recordsByFile = rows
-                .Where(record => !string.IsNullOrWhiteSpace(record.File))
-                .GroupBy(record => Path.GetFileName(record.File!), StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(
-                    group => group.Key,
-                    group => group.ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
-
-            var candidates = new List<RetentionCandidate>();
-            foreach (var path in Directory.EnumerateFiles(contextDirectory, "*.json"))
-            {
-                var fileName = Path.GetFileName(path);
-                if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind) ||
-                    kind is not ("pre-compaction" or "pre-clear"))
-                    continue;
-                if (!recordsByFile.TryGetValue(fileName, out var fileRows))
-                    continue; // Orphan snapshots are preserved rather than guessed at.
-                var latest = fileRows[^1];
-                if (string.Equals(latest.Kind, "pending", StringComparison.Ordinal) ||
-                    latest.Kind is not ("compacted" or "aborted" or "cleared"))
-                    continue; // In-flight and unknown states are never pruned.
-
-                var info = new FileInfo(path);
-                var timestamp = latest.TimestampUtc != default
-                    ? latest.TimestampUtc
-                    : new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-                candidates.Add(new RetentionCandidate(path, fileName, number, info.Length, timestamp));
-            }
-
-            var deletedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var cutoff = retentionDays > 0
-                ? _utcNow().AddDays(-retentionDays)
-                : (DateTimeOffset?)null;
-            if (cutoff is { } ageCutoff)
-            {
-                foreach (var candidate in candidates.Where(c => c.TimestampUtc < ageCutoff))
-                    deletedNames.Add(candidate.Name);
-            }
-            if (maxCheckpoints > 0 && candidates.Count > maxCheckpoints)
-            {
-                foreach (var candidate in candidates
-                             .OrderBy(c => c.Number)
-                             .Take(candidates.Count - maxCheckpoints))
-                    deletedNames.Add(candidate.Name);
-            }
-
-            long freedBytes = 0;
-            foreach (var name in deletedNames)
-            {
-                var path = Path.Combine(contextDirectory, name);
-                if (!File.Exists(path))
-                    continue;
-                freedBytes += new FileInfo(path).Length;
-                File.Delete(path);
-            }
-
-            var deletedRows = await SessionEventLog.TransformAsync(
-                active.CheckpointsPath,
-                lines =>
+                // Pre-check events.jsonl BEFORE deleting any snapshots so an oversized or poisoned
+                // events log can never abort retention after snapshots have already been deleted.
+                if (SessionFileBoundary.TryOpenRegularFileForRead(
+                        active.Info.Directory, active.EventsPath, out var eventsStream, out var eventsMissing))
                 {
-                    var kept = new List<string>(lines.Count);
-                    foreach (var line in lines)
+                    using (eventsStream!)
                     {
-                        if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                        if (eventsStream!.Length > SessionEventLog.MaxLogBytes)
                         {
-                            kept.Add(line);
-                            continue;
+                            return new SessionPruneResult(
+                                0, 0, 0, 0,
+                                "Retention pruning skipped because events.jsonl exceeded safety bounds; no snapshots were deleted.");
                         }
-                        if (record.File is { } file && deletedNames.Contains(Path.GetFileName(file)))
-                            continue;
-                        if (cutoff is { } rowCutoff &&
-                            record.TimestampUtc != default &&
-                            record.TimestampUtc < rowCutoff &&
-                            string.IsNullOrWhiteSpace(record.File) &&
-                            !string.Equals(record.Kind, "pending", StringComparison.Ordinal))
-                            continue;
-                        kept.Add(line);
                     }
-                    return kept;
-                },
-                ct).ConfigureAwait(false);
-
-            var maxEventLines = maxCheckpoints > 0
-                ? Math.Max(SessionArtifactTools.MaxHistoryLines, maxCheckpoints * 50)
-                : SessionArtifactTools.MaxHistoryLines;
-            var deletedEventLines = await SessionEventLog.TransformAsync(
-                active.EventsPath,
-                lines =>
+                }
+                else if (!eventsMissing)
                 {
-                    var kept = new List<string>(lines.Count);
-                    foreach (var line in lines)
+                    return new SessionPruneResult(
+                        0, 0, 0, 0,
+                        "Retention pruning skipped because events.jsonl is not a regular session file; no snapshots were deleted.");
+                }
+
+                var rows = new List<CheckpointRecord>();
+                var malformed = 0;
+                foreach (var line in checkpointLines)
+                {
+                    if (!TryDeserializeCheckpoint(line, out var record) || record is null)
                     {
-                        if (cutoff is { } eventCutoff &&
-                            TryGetEventTimestamp(line, out var timestamp) &&
-                            timestamp < eventCutoff)
-                            continue;
-                        kept.Add(line);
+                        if (!string.IsNullOrWhiteSpace(line))
+                            malformed++;
+                        continue;
                     }
-                    if (kept.Count > maxEventLines)
-                        kept = kept.Skip(kept.Count - maxEventLines).ToList();
-                    return kept;
-                },
-                ct).ConfigureAwait(false);
+                    rows.Add(record);
+                }
 
-            if (active.Manifest is not null)
-            {
-                active.Manifest.Retention = new SessionRetentionSnapshot
+                var recordsByFile = rows
+                    .Where(record => !string.IsNullOrWhiteSpace(record.File))
+                    .GroupBy(record => Path.GetFileName(record.File!), StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => group.ToArray(),
+                        StringComparer.OrdinalIgnoreCase);
+
+                var candidates = new List<RetentionCandidate>();
+                var scanned = 0;
+                foreach (var path in Directory.EnumerateFileSystemEntries(contextDir!.FullPath))
                 {
-                    RetentionDays = _options.SessionRetentionDays,
-                    MaxCheckpoints = _options.SessionMaxCheckpoints,
-                };
-                active.Manifest.UpdatedAt = _utcNow();
-                await AtomicFile.WriteJsonAsync(
-                    active.ManifestPath!, active.Manifest, SessionJson.Options, ct).ConfigureAwait(false);
-            }
+                    if (++scanned > SessionArtifactTools.MaxContextScanEntries)
+                    {
+                        return new SessionPruneResult(
+                            0, 0, 0, 0,
+                            "Retention pruning skipped because the context directory exceeded the scan cap; no snapshots were deleted.");
+                    }
 
-            if (deletedNames.Count > 0 || deletedRows > 0 || deletedEventLines > 0)
-            {
-                await TryAppendEventAsync(new SessionEventRecord
+                    var fileName = Path.GetFileName(path);
+                    if (!fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!SessionNaming.TryParseCheckpoint(fileName, out var number, out var kind) ||
+                        kind is not ("pre-compaction" or "pre-clear"))
+                        continue;
+                    if (!recordsByFile.TryGetValue(fileName, out var fileRows))
+                        continue; // Orphan snapshots are preserved rather than guessed at.
+                    var latest = fileRows[^1];
+                    if (string.Equals(latest.Kind, "pending", StringComparison.Ordinal) ||
+                        latest.Kind is not ("compacted" or "aborted" or "cleared"))
+                        continue; // In-flight and unknown states are never pruned.
+
+                    if (!contextDir.TryOpenRegularFileForRead(fileName, out var candidateStream, out _))
+                        continue;
+                    long length;
+                    using (candidateStream!)
+                        length = candidateStream!.Length;
+
+                    var timestamp = latest.TimestampUtc != default
+                        ? latest.TimestampUtc
+                        : new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
+                    candidates.Add(new RetentionCandidate(path, fileName, number, length, timestamp));
+                }
+
+                var deletedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var cutoff = retentionDays > 0
+                    ? _utcNow().AddDays(-retentionDays)
+                    : (DateTimeOffset?)null;
+                if (cutoff is { } ageCutoff)
                 {
-                    Kind = "retention_pruned",
-                    TimestampUtc = _utcNow(),
-                    SessionId = active.Session.SessionId,
-                    Name = active.Manifest?.DisplayName,
-                    Detail = SessionEventLog.Sanitize(
-                        $"files={deletedNames.Count} rows={deletedRows} events={deletedEventLines} bytes={freedBytes}",
-                        SessionEventLog.MaxDetailChars),
-                }, active.EventsPath).ConfigureAwait(false);
-            }
+                    foreach (var candidate in candidates.Where(c => c.TimestampUtc < ageCutoff))
+                        deletedNames.Add(candidate.Name);
+                }
+                if (maxCheckpoints > 0 && candidates.Count > maxCheckpoints)
+                {
+                    foreach (var candidate in candidates
+                                 .OrderBy(c => c.Number)
+                                 .Take(candidates.Count - maxCheckpoints))
+                        deletedNames.Add(candidate.Name);
+                }
 
-            var warning = malformed > 0
-                ? $"{malformed} checkpoint metadata row(s) were unreadable and left untouched."
-                : null;
-            return new SessionPruneResult(
-                deletedNames.Count, deletedRows, deletedEventLines, freedBytes, warning);
+                ct.ThrowIfCancellationRequested();
+
+                // Mutation commit point: delete snapshots through the pinned directory handle, and
+                // once any deletion occurs ignore command cancellation for the matching metadata
+                // rewrites so Ctrl+C cannot leave stale checkpoint rows on disk.
+                long freedBytes = 0;
+                var actuallyDeleted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var name in deletedNames)
+                {
+                    if (contextDir.TryDeleteRegularFile(name, out var bytesFreed))
+                    {
+                        freedBytes += bytesFreed;
+                        actuallyDeleted.Add(name);
+                    }
+                }
+
+                var persistenceCt = actuallyDeleted.Count > 0 ? CancellationToken.None : ct;
+
+                var deletedRows = await SessionEventLog.TransformAsync(
+                    active.CheckpointsPath,
+                    lines =>
+                    {
+                        var kept = new List<string>(lines.Count);
+                        foreach (var line in lines)
+                        {
+                            if (!TryDeserializeCheckpoint(line, out var record) || record is null)
+                            {
+                                kept.Add(line);
+                                continue;
+                            }
+                            if (record.File is { } file && actuallyDeleted.Contains(Path.GetFileName(file)))
+                                continue;
+                            if (cutoff is { } rowCutoff &&
+                                record.TimestampUtc != default &&
+                                record.TimestampUtc < rowCutoff &&
+                                string.IsNullOrWhiteSpace(record.File) &&
+                                !string.Equals(record.Kind, "pending", StringComparison.Ordinal))
+                                continue;
+                            kept.Add(line);
+                        }
+                        return kept;
+                    },
+                    persistenceCt).ConfigureAwait(false);
+
+                var maxEventLines = maxCheckpoints > 0
+                    ? Math.Max(SessionArtifactTools.MaxHistoryLines, maxCheckpoints * 50)
+                    : SessionArtifactTools.MaxHistoryLines;
+                var deletedEventLines = await SessionEventLog.TransformAsync(
+                    active.EventsPath,
+                    lines =>
+                    {
+                        var kept = new List<string>(lines.Count);
+                        foreach (var line in lines)
+                        {
+                            if (cutoff is { } eventCutoff &&
+                                TryGetEventTimestamp(line, out var timestamp) &&
+                                timestamp < eventCutoff)
+                                continue;
+                            kept.Add(line);
+                        }
+                        if (kept.Count > maxEventLines)
+                            kept = kept.Skip(kept.Count - maxEventLines).ToList();
+                        return kept;
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+
+                if (active.Manifest is not null)
+                {
+                    active.Manifest.Retention = new SessionRetentionSnapshot
+                    {
+                        RetentionDays = _options.SessionRetentionDays,
+                        MaxCheckpoints = _options.SessionMaxCheckpoints,
+                    };
+                    active.Manifest.UpdatedAt = _utcNow();
+                    await AtomicFile.WriteJsonAsync(
+                        active.ManifestPath!, active.Manifest, SessionJson.Options, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (actuallyDeleted.Count > 0 || deletedRows > 0 || deletedEventLines > 0)
+                {
+                    await TryAppendEventAsync(new SessionEventRecord
+                    {
+                        Kind = "retention_pruned",
+                        TimestampUtc = _utcNow(),
+                        SessionId = active.Session.SessionId,
+                        Name = active.Manifest?.DisplayName,
+                        Detail = SessionEventLog.Sanitize(
+                            $"files={actuallyDeleted.Count} rows={deletedRows} events={deletedEventLines} bytes={freedBytes}",
+                            SessionEventLog.MaxDetailChars),
+                    }, active.EventsPath).ConfigureAwait(false);
+                }
+
+                var warning = malformed > 0
+                    ? $"{malformed} checkpoint metadata row(s) were unreadable and left untouched."
+                    : null;
+                return new SessionPruneResult(
+                    actuallyDeleted.Count, deletedRows, deletedEventLines, freedBytes, warning);
+            }
         }
         finally
         {
@@ -1830,6 +2314,9 @@ internal sealed class SessionManager : IDisposable
             return;
         try
         {
+            var directory = Path.GetDirectoryName(target);
+            if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+                return;
             await SessionEventLog.AppendAsync(target, record, CancellationToken.None)
                 .ConfigureAwait(false);
         }
@@ -1895,14 +2382,23 @@ internal sealed class SessionManager : IDisposable
         SessionPermissions.CreateDirectory(_home.SessionsPath, _home.Path);
     }
 
-    private void ReplaceActive(ManagedSession replacement)
+    private void ReplaceActive(ManagedSession replacement, Action? onPublished = null)
     {
         var previous = _active;
         _active = replacement;
         _pendingCheckpointNumber = null;
         _pendingCheckpointFile = null;
         _lastRecordedMessageCount = replacement.Session.MessageHistory.Count;
-        previous?.Dispose();
+        onPublished?.Invoke();
+        try
+        {
+            previous?.Dispose();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Disposal of the retired session must never throw after the new session is published.
+            TryWarn($"failed to release previous session lock: {ex.Message}");
+        }
     }
 
     private static bool IsMetadataError(Exception ex) =>

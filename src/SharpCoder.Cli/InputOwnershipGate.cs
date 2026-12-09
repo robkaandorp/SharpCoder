@@ -25,13 +25,17 @@ internal sealed class InputOwnershipGate
     /// <summary>True while any reader owns the terminal input stream.</summary>
     public bool IsOwned => Volatile.Read(ref _ownerCount) > 0;
 
-    /// <summary>Acquires input for a foreground reader, waiting for any current owner.</summary>
-    public IDisposable EnterForeground()
+    /// <summary>
+    /// Acquires input for a foreground reader, waiting for any current owner unless
+    /// <paramref name="cancellationToken"/> cancels the wait.
+    /// </summary>
+    public IDisposable EnterForeground(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (TryEnterReentrant(out var reentrant))
             return reentrant;
 
-        _gate.Wait();
+        _gate.Wait(cancellationToken);
         var scope = new OwnerScope();
         _foregroundScope.Value = scope;
         Volatile.Write(ref _ownerCount, 1);

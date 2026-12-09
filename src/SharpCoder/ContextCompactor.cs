@@ -579,6 +579,17 @@ public sealed class ContextCompactor
                 return false;
             }
 
+            var compactableTokensBefore = EstimateTokens(messages.Skip(startIndex).ToList());
+            var compactableTokensAfter = EstimateTokens(compactedMessages);
+            if (reason == CompactionCheckpointReason.Overflow && compactableTokensAfter >= compactableTokensBefore)
+            {
+                _logger.LogWarning(
+                    "Overflow compaction candidate did not reduce context size ({Before} -> {After} estimated tokens); leaving history unchanged.",
+                    compactableTokensBefore, compactableTokensAfter);
+                await checkpoint.AbortAsync("Overflow compaction did not reduce context size.").ConfigureAwait(false);
+                return false;
+            }
+
             session.MessageHistory = new List<ChatMessage>(messages.Take(startIndex).Concat(compactedMessages));
 
             _logger.LogInformation(
@@ -650,6 +661,16 @@ public sealed class ContextCompactor
                 return false;
             }
 
+            var tokensAfter = EstimateTokens(compactedMessages);
+            if (reason == CompactionCheckpointReason.Overflow && tokensAfter >= tokensBefore)
+            {
+                _logger.LogWarning(
+                    "Overflow live compaction candidate did not reduce context size ({Before} -> {After} estimated tokens); leaving history unchanged.",
+                    tokensBefore, tokensAfter);
+                await checkpoint.AbortAsync("Overflow compaction did not reduce context size.").ConfigureAwait(false);
+                return false;
+            }
+
             while (messages.Count > startIndex)
                 messages.RemoveAt(messages.Count - 1);
             foreach (var message in compactedMessages)
@@ -662,7 +683,7 @@ public sealed class ContextCompactor
             }
 
             var result = new CompactionResult(
-                tokensBefore, session?.EstimatedContextTokens ?? 0,
+                tokensBefore, tokensAfter,
                 messagesBefore, compactedMessages.Count)
                 { TokensElided = tokensElided };
 

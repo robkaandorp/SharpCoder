@@ -295,8 +295,11 @@ public sealed class AgentOptions
     /// does not run and the model receives a fixed refusal that never contains the exception's type,
     /// message, or stack trace — on both the manual streaming tool loop and the
     /// <c>FunctionInvokingChatClient</c> path (which is configured with
-    /// <c>IncludeDetailedErrors = true</c>). An <see cref="OperationCanceledException"/> is
-    /// cancellation, not a fault, and propagates as cancellation. The caller's
+    /// <c>IncludeDetailedErrors = true</c>). Genuine invocation cancellation (an
+    /// <see cref="OperationCanceledException"/> when the caller's token is cancelled) propagates
+    /// as cancellation; a callback-local <see cref="OperationCanceledException"/> thrown while the
+    /// caller's token is still live fails closed with the same fixed refusal so no private
+    /// cancellation message is disclosed to the model. The caller's
     /// <see cref="System.Threading.CancellationToken"/> is passed to the callback and, on allow, to
     /// the tool unchanged.
     /// </para>

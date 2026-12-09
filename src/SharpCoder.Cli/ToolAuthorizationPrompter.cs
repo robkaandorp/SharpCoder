@@ -276,7 +276,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         }
         else
         {
-            inputLease = ownership?.EnterForeground();
+            inputLease = ownership?.EnterForeground(ct);
         }
 
         // Clear the transient in-flight tool line before drawing the confirmation prompt.

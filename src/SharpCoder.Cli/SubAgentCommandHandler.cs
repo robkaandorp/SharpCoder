@@ -34,7 +34,7 @@ internal sealed class SubAgentCommandHandler
         _manager = manager;
     }
 
-    /// <summary>Handles <c>/subagents</c> and <c>/subagents cancel &lt;id|all&gt;</c>.</summary>
+    /// <summary>Handles <c>/subagents</c> and <c>/subagents cancel &lt;handle|all&gt;</c>.</summary>
     public async Task HandleAsync(string? arg, CancellationToken ct = default)
     {
         var trimmed = arg?.Trim();
@@ -47,14 +47,14 @@ internal sealed class SubAgentCommandHandler
         var parts = trimmed.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         if (!string.Equals(parts[0], "cancel", StringComparison.OrdinalIgnoreCase))
         {
-            _ui.Error("usage: /subagents [cancel <id|all>]");
+            _ui.Error("usage: /subagents [cancel <handle|all>]");
             return;
         }
 
-        var id = parts.Length > 1 ? parts[1].Trim() : string.Empty;
-        if (string.IsNullOrEmpty(id))
+        var handle = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+        if (string.IsNullOrEmpty(handle))
         {
-            _ui.Error("usage: /subagents cancel <id|all>");
+            _ui.Error("usage: /subagents cancel <handle|all>");
             return;
         }
 
@@ -65,25 +65,53 @@ internal sealed class SubAgentCommandHandler
             return;
         }
 
-        if (string.Equals(id, "all", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(handle, "all", StringComparison.OrdinalIgnoreCase))
         {
             await manager.CancelAllAsync().ConfigureAwait(false);
             _ui.Info("cancelled all running sub-agents.");
             return;
         }
 
-        // The run key is the process-unique handle shown in the table. Accept it first so a
-        // cancellation cannot hit a different run that reused the same short id after /model;
-        // fall back to the raw manager id for hosts that still use it.
-        var info = await manager.CancelByRunKeyAsync(id, ct).ConfigureAwait(false)
-                   ?? await manager.CancelAsync(id, ct).ConfigureAwait(false);
-        if (info is null)
+        // Require the opaque process-unique run handle at the CLI boundary — either a displayed
+        // 8-character handle (when unambiguous across ALL tracked runs) or a full 32-character
+        // RunKey. Never fall back to bare manager-scoped ids ("sub-1") or arbitrary short prefixes.
+        var targetKey = handle;
+        var tracked = _tracker().GetAll();
+        var exactTracked = tracked.FirstOrDefault(
+            s => !string.IsNullOrEmpty(s.RunKey) && string.Equals(s.RunKey, handle, StringComparison.Ordinal));
+        if (exactTracked is not null)
         {
-            _ui.Error($"unknown sub-agent id '{id}'.");
+            targetKey = exactTracked.RunKey;
+        }
+        else if (handle.Length == ShortRunKeyLength)
+        {
+            var prefixMatches = tracked
+                .Where(s => !string.IsNullOrEmpty(s.RunKey) && s.RunKey.StartsWith(handle, StringComparison.Ordinal))
+                .ToList();
+            if (prefixMatches.Count > 1)
+            {
+                _ui.Error($"ambiguous run handle '{handle}'. Use the full run handle shown by /subagents.");
+                return;
+            }
+            if (prefixMatches.Count == 1)
+            {
+                targetKey = prefixMatches[0].RunKey;
+            }
+        }
+        else if (handle.Length < 32)
+        {
+            _ui.Error($"unknown or invalid sub-agent run handle '{handle}'. Use the 8-character or full run handle shown by /subagents.");
             return;
         }
 
-        var run = string.IsNullOrEmpty(info.RunKey) ? string.Empty : $" ({ShortRunKey(info.RunKey)})";
+        var info = await manager.CancelByRunKeyAsync(targetKey, ct).ConfigureAwait(false);
+        if (info is null)
+        {
+            _ui.Error($"unknown or inactive sub-agent run handle '{handle}'. Use the run handle shown by /subagents.");
+            return;
+        }
+
+        var run = string.IsNullOrEmpty(info.RunKey) ? string.Empty : $" ({DisplayRunHandle(info.RunKey, tracked)})";
         _ui.Info($"{info.Id} {info.Status.ToString().ToLowerInvariant()}{run}");
     }
 
@@ -138,7 +166,7 @@ internal sealed class SubAgentCommandHandler
             runTable.AddRow(
                 Markup.Escape(string.IsNullOrEmpty(info.RunKey)
                     ? info.Id
-                    : $"{info.Id} ({ShortRunKey(info.RunKey)})"),
+                    : $"{info.Id} ({DisplayRunHandle(info.RunKey, runs)})"),
                 StatusMarkup(info.Status),
                 Markup.Escape(info.Model ?? "-"),
                 ToolDisplayFormatters.Elapsed(elapsed),
@@ -169,8 +197,30 @@ internal sealed class SubAgentCommandHandler
         _ => "[red]failed[/]",
     };
 
+    private const int ShortRunKeyLength = 8;
+
     private static string ShortRunKey(string? runKey)
-        => string.IsNullOrEmpty(runKey) ? "-" : runKey.Length <= 8 ? runKey : runKey[..8];
+        => string.IsNullOrEmpty(runKey) ? "-" : runKey.Length <= ShortRunKeyLength ? runKey : runKey[..ShortRunKeyLength];
+
+    /// <summary>
+    /// Shows the compact 8-character run handle when unique among tracked runs, and falls back to
+    /// the full run key whenever two tracked runs share that 8-character prefix.
+    /// </summary>
+    private static string DisplayRunHandle(string runKey, IReadOnlyList<SubAgentInfo> allRuns)
+    {
+        var shortKey = ShortRunKey(runKey);
+        var collisions = 0;
+        foreach (var run in allRuns)
+        {
+            if (!string.IsNullOrEmpty(run.RunKey) &&
+                string.Equals(ShortRunKey(run.RunKey), shortKey, StringComparison.Ordinal))
+            {
+                if (++collisions > 1)
+                    return runKey;
+            }
+        }
+        return shortKey;
+    }
 
     private static string? Shorten(string? text, int max)
     {

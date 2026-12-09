@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,13 +18,57 @@ namespace SharpCoder.Cli;
 /// </summary>
 internal static class Program
 {
-    // CTS of the turn currently in flight, or null when idle. Ctrl+C cancels the active turn,
-    // or exits the process when at the prompt.
+    // CTS of the turn or cancellable slash command currently in flight, or null when idle.
+    // Synchronized with _activeTurnLock so CancelKeyPress can never race CTS disposal.
+    private static readonly object ActiveTurnLock = new();
     private static CancellationTokenSource? _activeTurn;
+    private static CancellationTokenSource? _shutdownCts;
     private static volatile bool _externalEditorRunning;
+
+    private static bool TryCancelActiveTurn()
+    {
+        lock (ActiveTurnLock)
+        {
+            var turn = _activeTurn;
+            if (turn is null || turn.IsCancellationRequested)
+                return false;
+            try
+            {
+                turn.Cancel();
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+    }
+
+    private static void SetActiveTurn(CancellationTokenSource? cts)
+    {
+        lock (ActiveTurnLock)
+            _activeTurn = cts;
+    }
+
+    private static void RequestShutdown()
+    {
+        try
+        {
+            // Cancelling the shutdown CTS immediately wakes plain-input ReadReplLineAsync and
+            // cancellable InputOwnershipGate waits without blocking on Console.In's lock or
+            // running persistence/quiescence inside the signal handler.
+            _shutdownCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Shutdown already completed.
+        }
+    }
 
     private static async Task<int> Main(string[] args)
     {
+        using var shutdownCts = new CancellationTokenSource();
+        _shutdownCts = shutdownCts;
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         var console = AnsiConsole.Console;
 
@@ -170,9 +215,10 @@ internal static class Program
             artifactTools,
             compactSession: (activeSession, ct) => factory.CompactAsync(activeSession, ct),
             settings: modelSettings,
-            retireSubAgents: factory.RetireSubAgentsForSessionSwitchAsync,
+            retireSubAgents: factory.QuiesceSubAgentsAsync,
             rebindAgent: factory.RebindAgentToActiveSessionAsync,
-            inputOwnership: inputOwnership);
+            inputOwnership: inputOwnership,
+            prepareRebind: factory.PrepareRebindForSession);
         var subAgentCommands = new SubAgentCommandHandler(
             ui,
             () => options.SubAgents,
@@ -182,10 +228,9 @@ internal static class Program
         // transition does not need to mark the baseline dirty.
         statusBarCache.RunningSubAgentsProvider = () => factory.SubAgentTracker.RunningCount;
         // Completion notices and event logging are non-blocking observers of core transitions.
-        factory.OnSubAgentChanged = info =>
+        factory.OnSubAgentChanged = (info, origin) =>
         {
             ui.ShowSubAgentNotice(info);
-            var origin = factory.SubAgentOriginSession;
             var write = origin is null
                 ? sessions.RecordSubAgentEventAsync(info)
                 : sessions.RecordSubAgentEventAsync(origin, info);
@@ -235,28 +280,30 @@ internal static class Program
         ui.SessionActive(active.Info, session);
         SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
-        // Ctrl+C cancels the in-flight turn; at an idle prompt it finalizes latest.json and exits.
+        // Ctrl+C requests cancellation. The normal run/REPL path performs the single orderly
+        // shutdown: cancel the current operation, join sub-agents, then save and release the
+        // session lock. The signal handler never performs I/O or calls Environment.Exit directly —
+        // doing so would bypass child quiescence and could release a lock while a child is still
+        // finishing into that session.
+        var shutdownSignalled = 0;
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true; // never let the runtime kill us mid-write
             if (_externalEditorRunning)
                 return; // let the foreground external editor handle Ctrl+C
-            var turn = _activeTurn;
-            if (turn is { IsCancellationRequested: false })
+            if (TryCancelActiveTurn())
             {
-                // Show the cursor while cancellation is reported; the turn's finally and the
-                // normal process-exit hook restore it again if control returns to the REPL.
                 ui.RestoreCursor();
                 ui.Info("cancelling…");
-                turn.Cancel();
             }
-            else
+            else if (Interlocked.Exchange(ref shutdownSignalled, 1) == 0)
             {
-                SaveLatestToDisk(ui, sessions);
                 ui.RestoreCursor();
-                factory.DisposeSandboxSyncBestEffort();
-                sessions.Dispose();
-                Environment.Exit(0);
+                ui.Info("shutting down…");
+                // Wake any blocked plain-input read or foreground input-ownership wait.
+                // Environment.Exit is intentionally avoided; the outer finally below quiesces,
+                // saves latest.json and releases the session lock cleanly.
+                RequestShutdown();
             }
         };
 
@@ -265,11 +312,14 @@ internal static class Program
         {
             exitCode = options.Command == Command.Run
                 ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
-                : await ChatAsync(factory, options, ui, configManager, sessions, sessionCommands, modelCommands, statusBarCache, keySource, subAgentCommands)
+                : await ChatAsync(
+                        factory, options, ui, configManager, sessions, sessionCommands,
+                        modelCommands, statusBarCache, keySource, subAgentCommands, shutdownCts.Token)
                     .ConfigureAwait(false);
         }
         finally
         {
+            _shutdownCts = null;
             // Stop and join sub-agents before the final save: their last usage events are
             // forwarded into the active in-memory session and must be persisted too.
             await QuiesceForShutdownAsync(factory, sessions).ConfigureAwait(false);
@@ -340,7 +390,8 @@ internal static class Program
         ModelCommandHandler modelCommands,
         StatusBarSnapshotCache statusBarCache,
         ConsoleReplKeySource keySource,
-        SubAgentCommandHandler subAgentCommands)
+        SubAgentCommandHandler subAgentCommands,
+        CancellationToken shutdownToken)
     {
         // Show the trailing viewport of an existing conversation so resuming looks like where
         // the user left off (suppressed automatically in --raw / redirected output and empty sessions).
@@ -391,7 +442,7 @@ internal static class Program
             });
         string? pendingDraft = null;
 
-        while (true)
+        while (!shutdownToken.IsCancellationRequested)
         {
             statusBarCache.RefreshIfEligible(
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
@@ -414,9 +465,19 @@ internal static class Program
             var endedWithNewline = false;
             int? renderedRows = null;
             var readSucceeded = false;
-            var promptInputLease = inputOwnership?.EnterForeground();
+            IDisposable? promptInputLease;
             try
             {
+                promptInputLease = inputOwnership?.EnterForeground(shutdownToken);
+            }
+            catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+            {
+                break;
+            }
+            try
+            {
+                if (shutdownToken.IsCancellationRequested)
+                    break;
                 ui.WriteReplPrompt();
                 ui.BeginReplInput();
                 try
@@ -425,7 +486,7 @@ internal static class Program
                     {
                         var draft = pendingDraft;
                         pendingDraft = null;
-                        var result = await interactiveReader.ReadAsync(draft).ConfigureAwait(false);
+                        var result = await interactiveReader.ReadAsync(draft, shutdownToken).ConfigureAwait(false);
                         line = result.Line;
                         displayLine = result.DisplayText;
                         endedWithNewline = result.EndedWithNewline;
@@ -436,10 +497,17 @@ internal static class Program
                         // High-level Spectre prompts repaint their own prompt line and reprompt on
                         // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
                         // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
-                        (line, endedWithNewline) = ReadReplLine(Console.In);
+                        // ReadReplLineAsync keeps the read wakeable on Linux TERM=dumb PTY Ctrl+C.
+                        (line, endedWithNewline) = await ReadReplLineAsync(Console.In, shutdownToken)
+                            .ConfigureAwait(false);
                         displayLine = line;
                     }
                     readSucceeded = true;
+                }
+                catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+                {
+                    line = null;
+                    readSucceeded = false;
                 }
                 finally
                 {
@@ -457,6 +525,8 @@ internal static class Program
                 promptInputLease?.Dispose();
             }
             ui.FlushPendingSubAgentNotices();
+            if (shutdownToken.IsCancellationRequested)
+                break;
             if (line is null) // Ctrl+D / empty-prompt Ctrl+C / end of redirected input
             {
                 SpectreWidgets.WriteBlankLine(ui.RenderConsole);
@@ -464,6 +534,8 @@ internal static class Program
             }
 
             var input = line.Trim();
+            if (shutdownToken.IsCancellationRequested)
+                break;
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
             {
@@ -483,8 +555,28 @@ internal static class Program
                         }
 
                         ui.BeginReplInput();
-                        var editResult = await OpenExternalEditorAsync(editArg ?? string.Empty, CancellationToken.None)
-                            .ConfigureAwait(false);
+                        // The editor inherits the terminal. Hold foreground ownership across
+                        // terminal setup and restoration so a background child authorization
+                        // prompt cannot draw over it or consume a key intended for the editor.
+                        IDisposable? editorInputLease;
+                        try
+                        {
+                            editorInputLease = inputOwnership?.EnterForeground(shutdownToken);
+                        }
+                        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        ExternalEditorLauncher.EditResult editResult;
+                        try
+                        {
+                            editResult = await OpenExternalEditorAsync(
+                                editArg ?? string.Empty, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            editorInputLease?.Dispose();
+                        }
                         if (!editResult.Succeeded)
                             ui.Warning(editResult.ErrorMessage ?? "External editor failed.");
                         else if (!string.IsNullOrWhiteSpace(editResult.Content))
@@ -546,7 +638,7 @@ internal static class Program
     private static async Task<int> ExecuteTurnAsync(CodingAgent agent, AgentSession session, string input, ConsoleUi ui)
     {
         using var turnCts = new CancellationTokenSource();
-        _activeTurn = turnCts;
+        SetActiveTurn(turnCts);
         try
         {
             var stream = SessionArtifactFactsStream.Wrap(
@@ -580,7 +672,7 @@ internal static class Program
         }
         finally
         {
-            _activeTurn = null;
+            SetActiveTurn(null);
         }
     }
 
@@ -647,30 +739,23 @@ internal static class Program
                 return false;
 
             case "/new":
-                await sessionCommands.HandleNewAsync(arg).ConfigureAwait(false);
+                await DispatchCancellableCommandAsync(
+                    ui, token => sessionCommands.HandleNewAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/fork":
-                await sessionCommands.HandleForkAsync(arg).ConfigureAwait(false);
+                await DispatchCancellableCommandAsync(
+                    ui, token => sessionCommands.HandleForkAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/compact":
-            {
-                using var compactCts = new CancellationTokenSource();
-                _activeTurn = compactCts;
-                try
-                {
-                    await sessionCommands.HandleCompactAsync(arg, compactCts.Token).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _activeTurn = null;
-                }
+                await DispatchCancellableCommandAsync(
+                    ui, token => sessionCommands.HandleCompactAsync(arg, token)).ConfigureAwait(false);
                 return false;
-            }
 
             case "/session":
-                await sessionCommands.HandleSessionAsync(arg).ConfigureAwait(false);
+                await DispatchCancellableCommandAsync(
+                    ui, token => sessionCommands.HandleSessionAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/subagents":
@@ -679,7 +764,8 @@ internal static class Program
                     ui.Error("/subagents is not available in this session.");
                     return false;
                 }
-                await subAgentCommands.HandleAsync(arg).ConfigureAwait(false);
+                await DispatchCancellableCommandAsync(
+                    ui, token => subAgentCommands.HandleAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/model":
@@ -725,6 +811,31 @@ internal static class Program
     }
 
     /// <summary>
+    /// Runs an async slash command under the REPL's active-turn cancellation slot so Ctrl+C can
+    /// cancel pre-commit work without requesting process shutdown.
+    /// </summary>
+    private static async Task DispatchCancellableCommandAsync(
+        ConsoleUi ui,
+        Func<CancellationToken, Task> invoke)
+    {
+        using var cts = new CancellationTokenSource();
+        SetActiveTurn(cts);
+        try
+        {
+            await invoke(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+            ui.Info("cancelled.");
+        }
+        finally
+        {
+            SetActiveTurn(null);
+        }
+    }
+
+    /// <summary>
     /// Runs one model-settings command under the REPL's active-turn slot so Ctrl+C can
     /// cancel it like a turn. Without a handler (not a REPL run) the command is reported
     /// as unavailable.
@@ -741,21 +852,7 @@ internal static class Program
             return;
         }
 
-        using var cts = new CancellationTokenSource();
-        _activeTurn = cts;
-        try
-        {
-            await invoke(handler, cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
-            ui.Info("cancelled.");
-        }
-        finally
-        {
-            _activeTurn = null;
-        }
+        await DispatchCancellableCommandAsync(ui, token => invoke(handler, token)).ConfigureAwait(false);
     }
 
     /// <summary>Handles /config and /config save [file].</summary>
@@ -867,6 +964,30 @@ internal static class Program
         config?.MarkLive("status-bar");
         ui.Info($"status bar: {(ui.StatusBarEnabled ? "on" : "off")} (interactive ANSI terminals only)");
         return false;
+    }
+
+    /// <summary>
+    /// Wakeable wrapper around <see cref="ReadReplLine"/> so Ctrl+C on a plain/dumb PTY immediately
+    /// unblocks the REPL loop and lets <see cref="Main"/> run orderly shutdown (child quiescence,
+    /// final save, lock release) without hanging on a kernel <c>read(0)</c> syscall.
+    /// </summary>
+    internal static async Task<(string? Line, bool EndedWithNewline)> ReadReplLineAsync(
+        TextReader reader,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        if (cancellationToken.IsCancellationRequested)
+            return (null, false);
+
+        var readTask = Task.Run(() => ReadReplLine(reader));
+        try
+        {
+            return await readTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return (null, false);
+        }
     }
 
     /// <summary>

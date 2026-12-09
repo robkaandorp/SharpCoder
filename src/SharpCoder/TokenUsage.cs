@@ -690,6 +690,7 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
         _subAgentId = subAgentId;
         _metadataModelId = recorder.ResolveClientModel(inner);
         _ignoreUnsupportedStreaming = ignoreUnsupportedStreaming;
+        ResetRoundInputTokens();
     }
 
     /// <summary>
@@ -700,6 +701,25 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
     /// <see cref="TokenUsage.InputTokens"/> accounting instead.
     /// </summary>
     internal long? LastRoundInputTokens { get; private set; }
+
+    /// <summary>
+    /// True when the inner client produced at least one raw streaming update, including a
+    /// usage-only update that is not exposed as public <see cref="StreamingUpdate"/>. The
+    /// sub-agent compatibility fallback uses this to avoid replaying a request after the
+    /// provider has already accepted it and started producing a response.
+    /// </summary>
+    internal bool ReceivedAnyUpdate { get; private set; }
+
+    /// <summary>
+    /// Clears the previous request's input-token value before a new streaming round starts.
+    /// Without this, a round that reports no usage would copy the old prompt size into the
+    /// session, potentially after compaction just reset that exact value.
+    /// </summary>
+    internal void ResetRoundInputTokens()
+    {
+        LastRoundInputTokens = null;
+        ReceivedAnyUpdate = false;
+    }
 
     /// <inheritdoc />
     public override async Task<ChatResponse> GetResponseAsync(
@@ -797,6 +817,7 @@ internal sealed class UsageRecordingChatClient : DelegatingChatClient
                 if (!hasNext) break;
 
                 sawAnyUpdate = true;
+                ReceivedAnyUpdate = true;
                 var update = enumerator.Current;
                 if (!string.IsNullOrWhiteSpace(update.ModelId)) responseModelId = update.ModelId;
                 usage.Add(update);

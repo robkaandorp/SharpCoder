@@ -277,12 +277,12 @@ public class CodingAgentImageTests
         var session = AgentSession.Create("img-overflow");
         var ct = TestContext.Current.CancellationToken;
 
-        // Seed enough history so ForceCompactAsync can compact (needs more messages than
-        // the retained floor of 1).
-        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "previous question"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "previous answer"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "another question"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "another answer"));
+        // Seed enough history so overflow compaction reduces the prompt size (older messages
+        // must outweigh the compacted summary banner).
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "previous question " + new string('q', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "previous answer " + new string('a', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "another question " + new string('q', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "another answer " + new string('a', 200)));
 
         await foreach (var _ in agent.ExecuteStreamingAsync(session, "analyze this image", OneImage(), ct)) { }
 

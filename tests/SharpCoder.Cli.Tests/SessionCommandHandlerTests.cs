@@ -1,5 +1,7 @@
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
+using SharpCoder.SubAgents;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests;
@@ -389,6 +391,264 @@ public class SessionCommandHandlerTests
         await harness.Handler.HandleSessionAsync("prune", TestContext.Current.CancellationToken);
 
         Assert.Contains("requires an interactive terminal", harness.Console.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PrepareOpenAsync_LockedTarget_FailsWithoutChangingActiveSession()
+    {
+        using var harness = new Harness();
+        var active = await harness.Manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
+        var originalName = active.Info.Name;
+        var branch = await harness.Manager.NewAsync("branch", TestContext.Current.CancellationToken);
+        var branchDirectory = branch.Info.Directory!;
+        await harness.Manager.OpenAsync(originalName!, TestContext.Current.CancellationToken);
+
+        using var other = new SessionManager(
+            harness.Root.Home(),
+            harness.Root.Options(noSessionHistory: false, noEnvContext: true, noWebTools: true),
+            "test-version");
+        await other.OpenAsync("branch", TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAsync<SessionLockConflictException>(
+            () => harness.Manager.PrepareOpenAsync("branch", TestContext.Current.CancellationToken));
+        Assert.Equal(originalName, harness.Manager.Active!.Info.Name);
+        Assert.True(File.Exists(Path.Combine(harness.Manager.Active.Info.Directory!, ".lock")));
+        Assert.True(Directory.Exists(branchDirectory));
+    }
+
+    [Fact]
+    public async Task PrepareOpenVsRename_SerializesUnderRegistryLock_RevalidatesOwnership_AndPreservesForeignLock()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new Harness();
+        var original = await harness.Manager.LoadOrCreateAsync(ct);
+        var originalName = original.Info.Name!;
+        await harness.Manager.NewAsync("target", ct);
+        await harness.Manager.OpenAsync(originalName, ct);
+
+        using var other = new SessionManager(
+            harness.Root.Home(),
+            harness.Root.Options(noSessionHistory: false, noEnvContext: true, noWebTools: true),
+            "test-version");
+        await other.NewAsync("other-session", ct);
+
+        // Process A prepares to open "target" (acquiring workspaces.lock + target/.lock).
+        using var prepared = await harness.Manager.PrepareOpenAsync("target", ct);
+
+        // While prepared holds workspaces.lock, Process B's concurrent rename into or around the
+        // registry MUST fail closed rather than racing the destination lock.
+        await Assert.ThrowsAsync<SessionLockConflictException>(
+            () => other.RenameAsync("other-renamed", ct));
+
+        // Process A commits cleanly; ownership is revalidated and Active switches to "target".
+        var committed = await harness.Manager.CommitPreparedOpenAsync(prepared, ct);
+        Assert.Equal("target", committed.Info.Name);
+
+        // Once Process A released workspaces.lock at commit, Process B can rename cleanly.
+        var renamed = await other.RenameAsync("other-renamed", ct);
+        Assert.Equal("other-renamed", renamed.Name);
+
+        // Foreign lock files must NEVER be deleted by TryDeleteIfOwned (for example during rollback).
+        var foreignDir = Path.Combine(harness.Root.Root, "foreign-lock-dir");
+        Directory.CreateDirectory(foreignDir);
+        var foreignLockPath = Path.Combine(foreignDir, ".lock");
+        var foreignInfo = new SessionLockInfo
+        {
+            ProcessId = 999_999,
+            ProcessStartToken = "999999:foreign",
+            LockToken = "foreign-token",
+            ProcessStartedAt = DateTimeOffset.UtcNow,
+            AcquiredAt = DateTimeOffset.UtcNow,
+            MachineName = Environment.MachineName,
+        };
+        await File.WriteAllTextAsync(foreignLockPath, JsonSerializer.Serialize(foreignInfo, SessionJson.Options), ct);
+        SessionLock.TryDeleteIfOwned(foreignLockPath, "different-token");
+        Assert.True(File.Exists(foreignLockPath));
+
+        // A freshly created empty lock file must NEVER be treated as stale and unlinked!
+        var initDir = Path.Combine(harness.Root.Root, "initializing-lock-dir");
+        Directory.CreateDirectory(initDir);
+        await File.WriteAllBytesAsync(Path.Combine(initDir, ".lock"), [], ct);
+        Assert.Throws<SessionLockConflictException>(() => SessionLock.Acquire(initDir));
+        Assert.True(File.Exists(Path.Combine(initDir, ".lock")));
+    }
+
+    [Fact]
+    public async Task ArtifactAndLifecycleAdmission_AcrossMultipleRenames_UsesStablePerSessionLease()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new Harness();
+        var origin = await harness.Manager.LoadOrCreateAsync(ct);
+        var firstDir = origin.Info.Directory!;
+
+        // Hold an artifact write lease before starting rename transition: transition MUST wait.
+        var artifactLease = SessionManager.EnterOriginArtifactWrite(origin);
+        var transitionTask = harness.Manager.BeginSessionFolderTransitionAsync(origin, ct);
+        await Task.Delay(50, ct);
+        Assert.False(transitionTask.IsCompleted);
+
+        // Release artifact lease -> transition enters immediately.
+        artifactLease.Dispose();
+        using var transition1 = await transitionTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // While transitioning, a new artifact mutation fails closed, and a lifecycle write waits out
+        // the rename and lands in the renamed folder (never recreating the old directory).
+        var childTools = harness.ArtifactTools.ForOrigin(origin);
+        var failMsg = await childTools.WriteSessionArtifactAsync("blocked.txt", "x", ct);
+        Assert.Contains("folder is changing", failMsg, StringComparison.OrdinalIgnoreCase);
+
+        var lifecycleWriteTask = harness.Manager.RecordSubAgentEventAsync(origin, new SubAgentInfo
+        {
+            Id = "sub-1",
+            RunKey = "rk-rename-1",
+            Status = SubAgentStatus.Completed,
+            StartedAt = DateTimeOffset.UtcNow.AddSeconds(-1),
+            CompletedAt = DateTimeOffset.UtcNow,
+        }, ct);
+
+        await harness.Manager.RenameAsync("renamed-once", ct);
+        var secondDir = origin.Info.Directory!;
+        Assert.NotEqual(firstDir, secondDir);
+        Assert.False(Directory.Exists(firstDir));
+
+        transition1.Dispose();
+        await lifecycleWriteTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.False(Directory.Exists(firstDir));
+        var secondEvents = await File.ReadAllTextAsync(Path.Combine(secondDir, "events.jsonl"), ct);
+        Assert.Contains("rk-rename-1", secondEvents, StringComparison.Ordinal);
+
+        // A second rename after origin.Info.Directory changed MUST STILL observe an active artifact
+        // lease on the same ManagedSession instance (no path-key drift!).
+        var secondArtifactLease = SessionManager.EnterOriginArtifactWrite(origin);
+        var secondTransitionTask = harness.Manager.BeginSessionFolderTransitionAsync(origin, ct);
+        await Task.Delay(50, ct);
+        Assert.False(secondTransitionTask.IsCompleted);
+
+        secondArtifactLease.Dispose();
+        using var transition2 = await secondTransitionTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await harness.Manager.RenameAsync("renamed-twice", ct);
+        Assert.Equal("renamed-twice", origin.Info.Name);
+
+        // A retired/disposed origin must reject subsequent artifact mutations and skip lifecycle writes.
+        origin.Dispose();
+        Assert.Throws<InvalidOperationException>(() => SessionManager.EnterOriginArtifactWrite(origin));
+        var retiredEventsPath = Path.Combine(origin.Info.Directory!, "events.jsonl");
+        var beforeRetiredEvents = await File.ReadAllTextAsync(retiredEventsPath, ct);
+        await harness.Manager.RecordSubAgentEventAsync(origin, new SubAgentInfo
+        {
+            Id = "sub-retired",
+            RunKey = "rk-after-retire",
+            Status = SubAgentStatus.Completed,
+            StartedAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow,
+        }, ct);
+        var afterRetiredEvents = await File.ReadAllTextAsync(retiredEventsPath, ct);
+        Assert.Equal(beforeRetiredEvents, afterRetiredEvents);
+    }
+
+    [Fact]
+    public async Task SessionOpen_FailedPrebuildRebind_OrRegistryLockConflict_LeavesCurrentSessionAndTrackerIntact()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new Harness();
+        var original = await harness.Manager.LoadOrCreateAsync(ct);
+        var originalName = original.Info.Name!;
+        await harness.Manager.NewAsync("dest", ct);
+        await harness.Manager.OpenAsync(originalName, ct);
+
+        var retireCalls = 0;
+        var handlerWithFailingPrebuild = new SessionCommandHandler(
+            harness.Manager,
+            harness.Ui,
+            contextTokens: null,
+            artifactTools: harness.ArtifactTools,
+            retireSubAgents: _ => { retireCalls++; return Task.CompletedTask; },
+            prepareRebind: _ => throw new InvalidOperationException("replacement agent build failed"));
+
+        // Case A: Prebuild rebind throws BEFORE retiring children or swapping Active.
+        await handlerWithFailingPrebuild.HandleSessionAsync("open dest", ct);
+        Assert.Equal(0, retireCalls);
+        Assert.Equal(originalName, harness.Manager.Active!.Info.Name);
+        Assert.Contains("replacement agent build failed", harness.Console.Output, StringComparison.Ordinal);
+        // Destination lock was released cleanly on rollback.
+        Assert.False(File.Exists(Path.Combine(harness.Root.Home().SessionsPath, "dest", ".lock")));
+
+        // Case B: Registry lock held by another process -> fails at PrepareOpenAsync BEFORE retiring children!
+        var handlerNormal = new SessionCommandHandler(
+            harness.Manager,
+            harness.Ui,
+            contextTokens: null,
+            artifactTools: harness.ArtifactTools,
+            retireSubAgents: _ => { retireCalls++; return Task.CompletedTask; });
+
+        using (SessionLock.Acquire(harness.Root.Home().Path, "workspaces.lock"))
+        {
+            await handlerNormal.HandleSessionAsync("open dest", ct);
+        }
+        Assert.Equal(0, retireCalls);
+        Assert.Equal(originalName, harness.Manager.Active!.Info.Name);
+
+        // Case C: CommitPreparedOpenAsync fails when destination lock was lost before commit.
+        // Rollback must NOT mark prepared.Committed=true and must NOT write a false session_opened event!
+        var destEventsPath = Path.Combine(harness.Root.Home().SessionsPath, "dest", "events.jsonl");
+        var destEventsBefore = await File.ReadAllTextAsync(destEventsPath, ct);
+        using var prepared = await harness.Manager.PrepareOpenAsync("dest", ct);
+        prepared.Session.Lock!.Dispose(); // simulate lost ownership before commit
+        var committedCallbackInvoked = false;
+        await Assert.ThrowsAsync<SessionLockConflictException>(
+            () => harness.Manager.CommitPreparedOpenAsync(
+                prepared,
+                ct,
+                onCommitted: () => committedCallbackInvoked = true));
+        Assert.False(committedCallbackInvoked);
+        Assert.False(prepared.Committed);
+        Assert.Equal(originalName, harness.Manager.Active!.Info.Name);
+        Assert.Equal(destEventsBefore, await File.ReadAllTextAsync(destEventsPath, ct));
+    }
+
+    [Fact]
+    public async Task ManagedSessionDispose_WaitsForActiveFolderWriteLeaseBeforeReleasingLock()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new Harness();
+        var origin = await harness.Manager.LoadOrCreateAsync(ct);
+        var lockPath = Path.Combine(origin.Info.Directory!, ".lock");
+        Assert.True(File.Exists(lockPath));
+
+        var lease = SessionManager.EnterOriginArtifactWrite(origin);
+        var disposeTask = Task.Run(() => origin.Dispose(), ct);
+        await Task.Delay(100, ct);
+
+        // Lock MUST remain owned while the admitted writer still holds its lease.
+        Assert.False(disposeTask.IsCompleted);
+        Assert.True(File.Exists(lockPath));
+
+        lease.Dispose();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(File.Exists(lockPath));
+    }
+
+    [Fact]
+    public async Task PruneAsync_OversizedEventsLog_SkipsBeforeDeletingAnySnapshot()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var harness = new Harness(sessionMaxCheckpoints: 1);
+        var active = await harness.Manager.LoadOrCreateAsync(ct);
+        await CreateCompletedCheckpointAsync(active, 1, ct);
+        await CreateCompletedCheckpointAsync(active, 2, ct);
+
+        // Exceed MaxLogBytes in events.jsonl -> prune MUST refuse destructive work before deleting snapshots.
+        using (var fs = new FileStream(active.EventsPath!, FileMode.Create, FileAccess.Write))
+        {
+            fs.SetLength(SessionEventLog.MaxLogBytes + 1024);
+        }
+
+        var result = await harness.Manager.PruneAsync(ct);
+        Assert.Equal(0, result.DeletedCheckpointFiles);
+        Assert.Contains("events.jsonl", result.Warning ?? string.Empty, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(active.ContextDirectory!, SessionNaming.FormatCheckpoint(1, "pre-compaction"))));
+        Assert.True(File.Exists(Path.Combine(active.ContextDirectory!, SessionNaming.FormatCheckpoint(2, "pre-compaction"))));
     }
 
     private static async Task CreateCompletedCheckpointAsync(

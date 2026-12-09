@@ -15,6 +15,18 @@ using SharpCoder.Tools;
 
 namespace SharpCoder;
 
+/// <summary>
+/// Internal marker used only to distinguish a legacy-streaming failure that happened after the
+/// provider emitted a raw update. The sub-agent manager must not replay such a request.
+/// </summary>
+internal sealed class StreamingCompatibilityException : Exception
+{
+    public StreamingCompatibilityException(Exception inner)
+        : base("Streaming failed after the provider accepted the request.", inner)
+    {
+    }
+}
+
 /// <summary>Runs model-backed coding tasks with configured tools, sessions, streaming, and context management.</summary>
 public sealed class CodingAgent : IAsyncDisposable
 {
@@ -263,32 +275,43 @@ public sealed class CodingAgent : IAsyncDisposable
 
     private void OnSubAgentChanged(SubAgentInfo info)
     {
-        var handlers = SubAgentChanged?.GetInvocationList();
+        Delegate[]? handlers;
+        try
+        {
+            handlers = SubAgentChanged?.GetInvocationList();
+        }
+        catch (Exception ex)
+        {
+            try { _logger.LogWarning(ex, "Failed to enumerate CodingAgent.SubAgentChanged handlers."); }
+            catch { }
+            return;
+        }
         if (handlers is null || handlers.Length == 0) return;
         foreach (var handler in handlers)
         {
-            var fresh = new SubAgentInfo
-            {
-                Id = info.Id,
-                RunKey = info.RunKey,
-                Task = info.Task,
-                Status = info.Status,
-                StartedAt = info.StartedAt,
-                CompletedAt = info.CompletedAt,
-                Model = info.Model,
-                Summary = info.Summary,
-                Error = info.Error,
-                InputTokens = info.InputTokens,
-                OutputTokens = info.OutputTokens,
-                Usage = info.Usage?.Clone()
-            };
             try
             {
+                var fresh = new SubAgentInfo
+                {
+                    Id = info.Id,
+                    RunKey = info.RunKey,
+                    Task = info.Task,
+                    Status = info.Status,
+                    StartedAt = info.StartedAt,
+                    CompletedAt = info.CompletedAt,
+                    Model = info.Model,
+                    Summary = info.Summary,
+                    Error = info.Error,
+                    InputTokens = info.InputTokens,
+                    OutputTokens = info.OutputTokens,
+                    Usage = info.Usage?.Clone()
+                };
                 ((Action<SubAgentInfo>)handler)(fresh);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "CodingAgent.SubAgentChanged handler threw an exception.");
+                try { _logger.LogWarning(ex, "CodingAgent.SubAgentChanged handler threw an exception."); }
+                catch { /* A faulting logger must never skip subsequent observers. */ }
             }
         }
     }
@@ -585,7 +608,7 @@ public sealed class CodingAgent : IAsyncDisposable
         if (_options.ShowToolCallsInStream)
         {
             await foreach (var update in StreamWithToolCallsAsync(
-                session, userMessage, images, recorder, chatOptions, ct))
+                session, userMessage, images, recorder, chatOptions, useStreaming: true, ct))
                 yield return update;
             yield break;
         }
@@ -698,7 +721,49 @@ public sealed class CodingAgent : IAsyncDisposable
     }
 
     /// <summary>
-    /// Streaming path that handles the tool invocation loop manually,
+    /// Internal compatibility entry point used by <see cref="SubAgents.SubAgentManager"/> for legacy
+    /// non-streaming clients that throw <see cref="NotImplementedException"/> or
+    /// <see cref="NotSupportedException"/> from <c>GetStreamingResponseAsync</c>. Feeds
+    /// <c>GetResponseAsync</c> responses through the same manual session-backed tool dispatcher,
+    /// per-call <c>MaxSteps</c> budget, overflow recovery, mid-loop compaction and terminal-answer
+    /// extraction as the streaming path (never <see cref="FunctionInvokingChatClient"/>).
+    /// </summary>
+    internal async Task<AgentResult> ExecuteManualToolLoopNonStreamingAsync(
+        AgentSession? session,
+        string userMessage,
+        IReadOnlyList<ImageAttachment>? images,
+        CancellationToken ct)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(CodingAgent));
+        _logger.LogInformation("Starting legacy non-streaming manual tool loop in {Dir}", _options.WorkDirectory);
+
+        var recorder = new UsageRecorder(_options, session, _logger);
+        var chatOptions = BuildChatOptions(recorder, ct);
+        if (session != null)
+        {
+            await _compactor.CompactIfNeededAsync(
+                session, _options, recorder, chatOptions, BuildSystemPrompt(), ct).ConfigureAwait(false);
+        }
+
+        AgentResult? completed = null;
+        await foreach (var update in StreamWithToolCallsAsync(
+            session, userMessage, images, recorder, chatOptions, useStreaming: false, ct).ConfigureAwait(false))
+        {
+            if (update.Kind == StreamingUpdateKind.Completed)
+                completed = update.Result;
+        }
+
+        return completed ?? new AgentResult
+        {
+            Status = "Error",
+            Message = "Agent produced no result.",
+            TokenUsage = recorder.Summary.Snapshot(),
+        };
+    }
+
+    /// <summary>
+    /// Streaming (or legacy non-streaming) path that handles the tool invocation loop manually,
     /// injecting markdown-formatted tool call info into the text stream.
     /// Every round (including one that fails with a context overflow and is retried) goes through a
     /// recording client, so this execution records each round's usage exactly once.
@@ -709,6 +774,7 @@ public sealed class CodingAgent : IAsyncDisposable
         IReadOnlyList<ImageAttachment>? images,
         UsageRecorder recorder,
         ChatOptions chatOptions,
+        bool useStreaming,
         [EnumeratorCancellation] CancellationToken ct)
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -723,72 +789,118 @@ public sealed class CodingAgent : IAsyncDisposable
         var recordingClient = new UsageRecordingChatClient(
             _sanitizingClient,
             recorder,
-            ignoreUnsupportedStreaming: _options.RethrowStreamingNotImplemented);
+            ignoreUnsupportedStreaming: useStreaming && _options.RethrowStreamingNotImplemented);
 
         var allResponseMessages = new List<ChatMessage>();
         int totalToolCalls = 0;
         int steps = 0;
         int round = 0;
         var budgetExhausted = false;
+        var overflowRetriedThisRound = false;
         string? lastModelId = null;
+        // Terminal tool-free round text is tracked separately from the aggregate narration.
+        // Sub-agents return this value so a progress sentence from an earlier tool round is
+        // never mistaken for their final answer.
+        string? terminalResponseText = null;
         UsageDetails? lastUsage = null;
         var structured = _options.EmitStructuredToolUpdates;
 
         while (steps <= _options.MaxSteps)
         {
-            // Stream one round from the raw client (no FunctionInvokingChatClient).
-            var streamUpdates = new List<ChatResponseUpdate>();
+            // Run one round from the raw client (no FunctionInvokingChatClient).
+            var streamUpdates = useStreaming ? new List<ChatResponseUpdate>() : null;
+            ChatResponse? nonStreamResponse = null;
             Exception? streamError = null;
 
-            var enumerator = recordingClient.GetStreamingResponseAsync(messages, chatOptions, ct)
-                .GetAsyncEnumerator(ct);
-            try
+            // This wrapper is reused across rounds. Do not let a round that reports no usage
+            // carry the previous round's exact prompt size forward.
+            recordingClient.ResetRoundInputTokens();
+            if (useStreaming)
             {
-                while (true)
+                var enumerator = recordingClient.GetStreamingResponseAsync(messages, chatOptions, ct)
+                    .GetAsyncEnumerator(ct);
+                try
                 {
-                    bool hasNext;
-                    try { hasNext = await enumerator.MoveNextAsync(); }
-                    catch (OperationCanceledException) { throw; }
-                    catch (HttpRequestException ex) when (!ContextCompactor.IsContextOverflowError(ex)) { throw; }
-                    catch (Exception ex) when (_options.RethrowStreamingNotImplemented &&
-                                               ex is NotImplementedException or NotSupportedException)
+                    while (true)
                     {
-                        // Host-managed sub-agent compatibility path: the manager retries legacy
-                        // non-streaming clients through ExecuteAsync instead of reporting an
-                        // Error produced by a client that never implemented streaming.
-                        throw;
+                        bool hasNext;
+                        try { hasNext = await enumerator.MoveNextAsync(); }
+                        catch (OperationCanceledException) { throw; }
+                        catch (HttpRequestException ex) when (!ContextCompactor.IsContextOverflowError(ex)) { throw; }
+                        catch (Exception ex) when (_options.RethrowStreamingNotImplemented &&
+                                                   ex is NotImplementedException or NotSupportedException)
+                        {
+                            // Host-managed sub-agent compatibility path: the manager may retry a
+                            // legacy non-streaming client only while the provider has not produced
+                            // any raw update. A usage-only update is invisible publicly but proves
+                            // the request was accepted; replaying it could duplicate work/billing.
+                            if (recordingClient.ReceivedAnyUpdate)
+                                throw new StreamingCompatibilityException(ex);
+                            throw;
+                        }
+                        catch (StreamingCompatibilityException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) { streamError = ex; break; }
+
+                        if (!hasNext) break;
+
+                        var update = enumerator.Current;
+                        streamUpdates!.Add(update);
+
+                        if (!string.IsNullOrEmpty(update.Text))
+                            yield return StreamingUpdate.TextDelta(update.Text);
                     }
-                    catch (Exception ex) { streamError = ex; break; }
-
-                    if (!hasNext) break;
-
-                    var update = enumerator.Current;
-                    streamUpdates.Add(update);
-
-                    if (!string.IsNullOrEmpty(update.Text))
-                        yield return StreamingUpdate.TextDelta(update.Text);
+                }
+                finally
+                {
+                    await enumerator.DisposeAsync();
                 }
             }
-            finally
+            else
             {
-                await enumerator.DisposeAsync();
+                try
+                {
+                    nonStreamResponse = await recordingClient.GetResponseAsync(messages, chatOptions, ct)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (HttpRequestException ex) when (!ContextCompactor.IsContextOverflowError(ex)) { throw; }
+                catch (Exception ex) { streamError = ex; }
             }
 
             if (streamError != null)
             {
-                if (ContextCompactor.IsContextOverflowError(streamError))
+                if (!overflowRetriedThisRound && ContextCompactor.IsContextOverflowError(streamError))
                 {
-                    _logger.LogWarning(streamError, "Context overflow — compacting and retrying");
+                    _logger.LogWarning(streamError, "Context overflow — compacting and retrying once");
+                    var beforeTokens = UsageEstimator.EstimateMessagesTokens(
+                        messages.Skip(messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0));
                     if (await _compactor.ForceCompactLiveAsync(
                             session, messages, _options, recorder, activeUserMessage,
                             CompactionCheckpointReason.Overflow, ct).ConfigureAwait(false))
                     {
-                        // The live list is authoritative after mid-loop compaction: it holds the
-                        // in-flight assistant/tool exchanges that are not in session.MessageHistory
-                        // yet. Retrying from a rebuilt session would drop those rounds.
-                        activeUserMessage = messages.LastOrDefault(m => ReferenceEquals(m, activeUserMessage))
-                            ?? messages[messages.Count - 1];
-                        continue; // retry the round once
+                        var afterTokens = UsageEstimator.EstimateMessagesTokens(
+                            messages.Skip(messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0));
+                        // Retry only when compaction actually reduced the prompt size. Replacing
+                        // several short messages with a longer summary reduces message count while
+                        // increasing prompt tokens, which must never be retried.
+                        if (afterTokens < beforeTokens)
+                        {
+                            overflowRetriedThisRound = true;
+                            // The live list is authoritative after mid-loop compaction: it holds
+                            // the in-flight assistant/tool exchanges that are not in
+                            // session.MessageHistory yet. Retrying from a rebuilt session would
+                            // drop those rounds.
+                            activeUserMessage = messages.LastOrDefault(m => ReferenceEquals(m, activeUserMessage))
+                                ?? messages[messages.Count - 1];
+                            continue;
+                        }
+
+                        _logger.LogWarning(
+                            "Context overflow compaction did not reduce the live prompt ({Before} -> {After} estimated tokens); not retrying the same request.",
+                            beforeTokens, afterTokens);
                     }
                 }
 
@@ -803,8 +915,12 @@ public sealed class CodingAgent : IAsyncDisposable
                 yield break;
             }
 
-            // Reconstruct the response from streaming updates
-            var response = streamUpdates.ToChatResponse();
+            // A successful model response starts a new logical round, so the next overflow may be
+            // retried once. The flag stays set across a retry of the SAME failing request.
+            overflowRetriedThisRound = false;
+
+            // Reconstruct the response from streaming updates or use the legacy non-streaming response.
+            var response = useStreaming ? streamUpdates!.ToChatResponse() : nonStreamResponse!;
             if (response.ModelId != null) lastModelId = response.ModelId;
             if (response.Usage != null) lastUsage = response.Usage;
 
@@ -813,6 +929,22 @@ public sealed class CodingAgent : IAsyncDisposable
                 var roundInputTokens = recordingClient.LastRoundInputTokens ?? response.Usage?.InputTokenCount;
                 if (roundInputTokens != null)
                     session.LastKnownContextTokens = roundInputTokens.Value;
+            }
+
+            // Reconstruct the response from streaming updates
+            if (response.Messages.Any(m => m.Contents.OfType<FunctionCallContent>().Any()))
+            {
+                // A tool-call round is followed by another model call. Any final answer
+                // belongs to that later tool-free round.
+                terminalResponseText = null;
+            }
+            else
+            {
+                terminalResponseText = string.Join("\n\n",
+                    response.Messages
+                        .Where(m => m.Role == ChatRole.Assistant)
+                        .Select(m => m.Text)
+                        .Where(t => !string.IsNullOrEmpty(t)));
             }
 
             // Track response messages for session
@@ -839,7 +971,11 @@ public sealed class CodingAgent : IAsyncDisposable
 
             // Process each tool call, but never exceed the step budget. A model can return a
             // batch containing more calls than the remaining budget allows; the calls beyond the
-            // budget are not executed and do not get to run side effects.
+            // budget are not executed and do not get to run side effects. Every skipped call still
+            // gets a durable error result so the persisted transcript remains a valid protocol
+            // exchange (each assistant tool call has one matching tool result) when the session is
+            // resumed on the next turn.
+            var processedInBatch = 0;
             foreach (var fc in functionCalls)
             {
                 if (steps >= _options.MaxSteps)
@@ -850,6 +986,7 @@ public sealed class CodingAgent : IAsyncDisposable
 
                 steps++;
                 totalToolCalls++;
+                processedInBatch++;
 
                 var arguments = fc.Arguments ?? new Dictionary<string, object?>();
                 // A defensive snapshot keeps the structured payload stable even if a tool mutates
@@ -892,12 +1029,19 @@ public sealed class CodingAgent : IAsyncDisposable
                     {
                         throw;
                     }
+                    catch (OperationCanceledException ex)
+                    {
+                        // Authorization callback-local cancellations are converted into the fixed
+                        // authorization refusal inside ToolAuthorizationGuard. An
+                        // OperationCanceledException reaching here while the turn token is live
+                        // came from the tool body itself (for example an internal timeout).
+                        _logger.LogWarning(ex, "Tool {ToolName} was cancelled before completing", fc.Name);
+                        result = $"Error: tool '{fc.Name}' was cancelled before completing.";
+                        isError = true;
+                    }
                     catch (Exception ex)
                     {
-                        // An OperationCanceledException raised by the tool or its authorization
-                        // callback for a reason OTHER than this execution being cancelled is just
-                        // a tool failure: keep the run alive and let the model see the error. The
-                        // guard itself preserves genuine cancellation identity.
+                        // A non-cancellation failure reported by the tool.
                         _logger.LogWarning(ex, "Tool {ToolName} failed", fc.Name);
                         result = $"Error: {ex.Message}";
                         isError = true;
@@ -938,6 +1082,22 @@ public sealed class CodingAgent : IAsyncDisposable
                 allResponseMessages.Add(resultMessage);
             }
 
+            if (budgetExhausted)
+            {
+                foreach (var skipped in functionCalls.Skip(processedInBatch))
+                {
+                    var skippedResult = new ChatMessage(ChatRole.Tool,
+                        new AIContent[]
+                        {
+                            new FunctionResultContent(
+                                skipped.CallId,
+                                "Error: this tool call was not executed because the agent reached its MaxSteps budget.")
+                        });
+                    messages.Add(skippedResult);
+                    allResponseMessages.Add(skippedResult);
+                }
+            }
+
             if (structured)
             {
                 yield return StreamingUpdate.RoundProgress(new RoundProgressUpdate
@@ -976,14 +1136,17 @@ public sealed class CodingAgent : IAsyncDisposable
             // each round ended; no usage is added here any more (that would double-count).
         }
 
-        // Build final text from all assistant text messages. Only an actually empty message is
-        // excluded: a whitespace-only final answer is still the model's answer and must be
-        // preserved verbatim for sub-agent summaries and session history.
+        // The aggregate text is preserved for hosts that render the whole execution. A sub-agent's
+        // own summary, however, must be the terminal tool-free answer: an intermediate "I will
+        // inspect..." from a tool round is not its final result. When no tool-free round ever
+        // arrived (for example MaxSteps), keep the historical aggregate fallback so the caller
+        // still gets useful partial output.
         var finalText = string.Join("\n\n",
             allResponseMessages
                 .Where(m => m.Role == ChatRole.Assistant && !string.IsNullOrEmpty(m.Text))
                 .Select(m => m.Text));
         if (finalText.Length == 0) finalText = "No text response.";
+        var terminalText = terminalResponseText ?? finalText;
 
         // MaxStepsReached only when the budget actually prevented a requested tool call. If the
         // final allowed action was followed by a normal tool-free answer, the turn succeeded.
@@ -998,18 +1161,22 @@ public sealed class CodingAgent : IAsyncDisposable
             _logger.LogInformation("Streaming task complete ({ToolCalls} tool calls).", totalToolCalls);
         }
 
-        yield return StreamingUpdate.Completed(new AgentResult
+        var completed = new AgentResult
         {
             Status = status,
             Message = finalText,
             Messages = allResponseMessages,
             ModelId = lastModelId,
-            FinishReason = steps >= _options.MaxSteps ? ChatFinishReason.ToolCalls : ChatFinishReason.Stop,
+            FinishReason = budgetExhausted ? ChatFinishReason.ToolCalls : ChatFinishReason.Stop,
             Usage = lastUsage,
             TokenUsage = recorder.Summary.Snapshot(),
             ToolCallCount = totalToolCalls,
             Diagnostics = diagnostics,
-        });
+            // Internal companion value consumed by SubAgentManager. Public AgentResult surface
+            // is unchanged; hosts continue to see the aggregate final response in Message.
+            SubAgentTerminalText = terminalText,
+        };
+        yield return StreamingUpdate.Completed(completed);
     }
 
     /// <summary>Formats tool call arguments as a truncated key=value string.</summary>

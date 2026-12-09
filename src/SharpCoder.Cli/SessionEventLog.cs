@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -76,6 +77,12 @@ internal sealed class SessionEventRecord
 
     public string? Detail { get; set; }
 
+    /// <summary>
+    /// Process-unique run identity for sub-agent lifecycle rows. Short manager-scoped ids can
+    /// restart after a model switch, so the run key is what makes event history unambiguous.
+    /// </summary>
+    public string? RunKey { get; set; }
+
     public string? UserInput { get; set; }
 
     public int? TotalMessages { get; set; }
@@ -95,8 +102,16 @@ internal static class SessionEventLog
     public const int MaxPreviewChars = 500;
     public const int MaxDetailChars = 200;
     public const int MaxMessagesPerTurn = 50;
+    public const long MaxLogBytes = 16 * 1024 * 1024;
+    public const long MaxMetadataReadBytes = 4 * 1024 * 1024;
 
-    private static readonly SemaphoreSlim Gate = new(1, 1);
+    // Per-file gate prevents concurrent in-process writers on the same log from dropping each
+    // other's logical append without letting a large file in one session stall unrelated logs.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathGates =
+        new(WorkspacePaths.Comparer);
+
+    private static SemaphoreSlim GateFor(string fullPath) =>
+        PathGates.GetOrAdd(fullPath, static _ => new SemaphoreSlim(1, 1));
 
     // JSONL requires one complete object per physical line, so metadata records must never use
     // SessionJson's indented presentation options.
@@ -122,44 +137,114 @@ internal static class SessionEventLog
 
     public static async Task AppendAsync(string path, object record, CancellationToken ct = default)
     {
-        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        var fullPath = Path.GetFullPath(path);
+        var sessionRoot = Path.GetDirectoryName(fullPath);
+        var fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrEmpty(sessionRoot) || string.IsNullOrEmpty(fileName))
+            throw new IOException($"Session log path '{path}' has no parent directory.");
+
+        var gate = GateFor(fullPath);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var line = JsonSerializer.Serialize(record, RecordOptions);
-            var existing = File.Exists(path)
-                ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)
-                : string.Empty;
-            var newline = existing.Length == 0 || existing.EndsWith('\n') ? string.Empty : "\n";
-            await AtomicFile.WriteTextAsync(path, existing + newline + line + "\n", ct)
-                .ConfigureAwait(false);
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(sessionRoot, childDirectoryName: null, out var dir))
+                throw new IOException($"Refusing to append to session log in invalid or symlinked directory '{sessionRoot}'.");
+
+            using (dir!)
+            {
+                var line = JsonSerializer.Serialize(record, RecordOptions);
+                string existing;
+                if (dir!.TryOpenRegularFileForRead(fileName, out var stream, out var isMissing))
+                {
+                    await using (stream!)
+                    {
+                        if (stream!.Length > MaxLogBytes)
+                            throw new IOException($"Session log '{fileName}' exceeds maximum size limit ({MaxLogBytes:n0} bytes).");
+                        existing = await ReadBoundedTextAsync(stream, MaxLogBytes, fileName, ct).ConfigureAwait(false);
+                    }
+                }
+                else if (isMissing)
+                {
+                    existing = string.Empty;
+                }
+                else
+                {
+                    throw new IOException(
+                        $"Refusing to append to non-regular or symlinked session log '{fileName}'.");
+                }
+
+                var newline = existing.Length == 0 || existing.EndsWith('\n') ? string.Empty : "\n";
+                await dir.WriteFileAtomicallyAsync(fileName, existing + newline + line + "\n", ct)
+                    .ConfigureAwait(false);
+            }
         }
         finally
         {
-            Gate.Release();
+            gate.Release();
         }
     }
 
-    /// <summary>Reads complete JSONL lines under the same process-wide gate as appends.</summary>
+    /// <summary>Reads complete JSONL lines under the per-file gate, bounded by <see cref="MaxLogBytes"/>.</summary>
     public static async Task<IReadOnlyList<string>> ReadAllLinesAsync(
         string path,
         CancellationToken ct = default)
     {
-        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        var (lines, _) = await ReadBoundedLinesAsync(path, int.MaxValue, MaxLogBytes, ct).ConfigureAwait(false);
+        return lines;
+    }
+
+    /// <summary>
+    /// Reads at most <paramref name="maxLines"/> lines and <paramref name="maxBytes"/> bytes from a
+    /// session JSONL log through a directory-pinned regular-file handle, reporting whether the file
+    /// was truncated so callers such as retention can refuse destructive work on an incomplete view.
+    /// </summary>
+    public static async Task<(IReadOnlyList<string> Lines, bool Truncated)> ReadBoundedLinesAsync(
+        string path,
+        int maxLines,
+        long maxBytes,
+        CancellationToken ct = default)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var sessionRoot = Path.GetDirectoryName(fullPath);
+        var fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrEmpty(sessionRoot) || string.IsNullOrEmpty(fileName))
+            throw new IOException($"Session log path '{path}' has no parent directory.");
+
+        var gate = GateFor(fullPath);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            return File.Exists(path)
-                ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false)
-                : Array.Empty<string>();
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(sessionRoot, childDirectoryName: null, out var dir))
+                throw new IOException($"Refusing to read session log in invalid or symlinked directory '{sessionRoot}'.");
+
+            using (dir!)
+            {
+                if (dir!.TryOpenRegularFileForRead(fileName, out var stream, out var isMissing))
+                {
+                    await using (stream!)
+                    {
+                        return await ReadBoundedLinesFromStreamAsync(stream!, maxLines, maxBytes, ct)
+                            .ConfigureAwait(false);
+                    }
+                }
+
+                if (isMissing)
+                    return (Array.Empty<string>(), false);
+
+                throw new IOException(
+                    $"Refusing to read non-regular or symlinked session log '{fileName}'.");
+            }
         }
         finally
         {
-            Gate.Release();
+            gate.Release();
         }
     }
 
     /// <summary>
-    /// Atomically rewrites a JSONL file after applying a line transform. The gate is held across
-    /// the read and the replace so a concurrent append cannot be lost. Returns the number of lines
+    /// Atomically rewrites a JSONL file after applying a line transform. The per-file gate and
+    /// pinned directory handle are held across the read and replace so a concurrent append cannot
+    /// be lost and path swaps cannot escape the session directory. Returns the number of lines
     /// removed; a no-op transform leaves the file untouched.
     /// </summary>
     public static async Task<int> TransformAsync(
@@ -168,24 +253,129 @@ internal static class SessionEventLog
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(transform);
-        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        var fullPath = Path.GetFullPath(path);
+        var sessionRoot = Path.GetDirectoryName(fullPath);
+        var fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrEmpty(sessionRoot) || string.IsNullOrEmpty(fileName))
+            throw new IOException($"Session log path '{path}' has no parent directory.");
+
+        var gate = GateFor(fullPath);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var existing = File.Exists(path)
-                ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false)
-                : Array.Empty<string>();
-            var kept = transform(existing);
-            if (kept.Count == existing.Length)
-                return 0;
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpen(sessionRoot, childDirectoryName: null, out var dir))
+                throw new IOException($"Refusing to rewrite session log in invalid or symlinked directory '{sessionRoot}'.");
 
-            var text = kept.Count == 0 ? string.Empty : string.Join("\n", kept) + "\n";
-            await AtomicFile.WriteTextAsync(path, text, ct).ConfigureAwait(false);
-            return existing.Length - kept.Count;
+            using (dir!)
+            {
+                IReadOnlyList<string> existing;
+                if (dir!.TryOpenRegularFileForRead(fileName, out var stream, out var isMissing))
+                {
+                    await using (stream!)
+                    {
+                        if (stream!.Length > MaxLogBytes)
+                            throw new IOException($"Session log '{fileName}' exceeds maximum size limit ({MaxLogBytes:n0} bytes).");
+                        var (lines, truncated) = await ReadBoundedLinesFromStreamAsync(
+                            stream, int.MaxValue, MaxLogBytes, ct).ConfigureAwait(false);
+                        if (truncated)
+                            throw new IOException($"Session log '{fileName}' exceeds maximum size limit ({MaxLogBytes:n0} bytes).");
+                        existing = lines;
+                    }
+                }
+                else if (isMissing)
+                {
+                    return 0;
+                }
+                else
+                {
+                    throw new IOException(
+                        $"Refusing to rewrite non-regular or symlinked session log '{fileName}'.");
+                }
+
+                var kept = transform(existing);
+                if (kept.Count == existing.Count)
+                    return 0;
+
+                var text = kept.Count == 0 ? string.Empty : string.Join("\n", kept) + "\n";
+                await dir.WriteFileAtomicallyAsync(fileName, text, ct).ConfigureAwait(false);
+                return existing.Count - kept.Count;
+            }
         }
         finally
         {
-            Gate.Release();
+            gate.Release();
         }
+    }
+
+    private static async Task<string> ReadBoundedTextAsync(
+        Stream stream,
+        long maxBytes,
+        string fileName,
+        CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[8192];
+        long total = 0;
+        while (true)
+        {
+            var remaining = maxBytes - total;
+            var toRead = (int)Math.Min(buffer.Length, remaining + 1);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            total += read;
+            if (total > maxBytes)
+                throw new IOException($"Session log '{fileName}' exceeds maximum size limit ({maxBytes:n0} bytes).");
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private static async Task<(IReadOnlyList<string> Lines, bool Truncated)> ReadBoundedLinesFromStreamAsync(
+        Stream stream,
+        int maxLines,
+        long maxBytes,
+        CancellationToken ct)
+    {
+        // Hard-cap raw bytes read from the stream to maxBytes + 1 BEFORE decoding lines so a
+        // giant single line with no newline can never allocate beyond maxBytes.
+        using var ms = new MemoryStream();
+        var buffer = new byte[8192];
+        long total = 0;
+        var byteTruncated = false;
+        while (true)
+        {
+            var remaining = maxBytes - total;
+            var toRead = (int)Math.Min(buffer.Length, remaining + 1);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            if (total + read > maxBytes)
+            {
+                var fit = (int)(maxBytes - total);
+                if (fit > 0)
+                    ms.Write(buffer, 0, fit);
+                byteTruncated = true;
+                break;
+            }
+            ms.Write(buffer, 0, read);
+            total += read;
+        }
+
+        ms.Position = 0;
+        var lines = new List<string>();
+        var lineTruncated = false;
+        using var reader = new StreamReader(ms, Encoding.UTF8);
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        {
+            if (lines.Count >= maxLines)
+            {
+                lineTruncated = true;
+                break;
+            }
+            lines.Add(line);
+        }
+        return (lines, byteTruncated || lineTruncated);
     }
 
     public static void Append(string path, object record) =>

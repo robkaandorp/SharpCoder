@@ -71,15 +71,21 @@ internal sealed class SubAgentTracker
         }
     }
 
-    /// <summary>Drops all run history and health rows. Used when a session switch retires the manager.</summary>
-    public void Reset()
+    /// <summary>Drops all run history while preserving process-wide model-health results.</summary>
+    public void ResetRuns()
     {
         lock (_lock)
         {
             _byRun.Clear();
-            _modelHealth = [];
             _runningCount = 0;
         }
+    }
+
+    /// <summary>Drops model-health verdicts; used only when the catalog itself is reconfigured.</summary>
+    public void ResetModelHealth()
+    {
+        lock (_lock)
+            _modelHealth = [];
     }
 
     private static string KeyOf(SubAgentInfo info) =>

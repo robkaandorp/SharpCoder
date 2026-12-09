@@ -1093,7 +1093,7 @@ public class UsageAccountingTests
         await using var agent = new CodingAgent(client, options);
         var session = AgentSession.Create("overflow-retry-nonstreaming");
         for (var i = 0; i < 6; i++)
-            session.MessageHistory.Add(new ChatMessage(ChatRole.User, $"history {i}"));
+            session.MessageHistory.Add(new ChatMessage(ChatRole.User, $"history {i}: {new string('h', 200)}"));
 
         var result = await agent.ExecuteAsync(session, "go", TestContext.Current.CancellationToken);
 
@@ -1218,7 +1218,7 @@ public class UsageAccountingTests
         await using var agent = new CodingAgent(client, options);
         var session = AgentSession.Create("overflow-retry");
         for (var i = 0; i < 6; i++)
-            session.MessageHistory.Add(new ChatMessage(ChatRole.User, $"history {i}"));
+            session.MessageHistory.Add(new ChatMessage(ChatRole.User, $"history {i}: {new string('h', 200)}"));
 
         var result = await RunAsync(UsageExecutionPath.StreamingManualToolLoop, agent, session,
             TestContext.Current.CancellationToken);

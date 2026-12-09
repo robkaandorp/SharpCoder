@@ -87,7 +87,7 @@ internal sealed class InteractiveReplReader
         // Foreground ownership wraps the entire read, including the external-editor round-trip:
         // a background sub-agent authorization prompt must not consume keys typed for the editor
         // or the prompt before/after it.
-        using var inputLease = _inputOwnership?.EnterForeground();
+        using var inputLease = _inputOwnership?.EnterForeground(cancellationToken);
         try
         {
             if (!string.IsNullOrEmpty(initialDraft))

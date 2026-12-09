@@ -560,24 +560,28 @@ public class SessionArtifactToolsTests
     }
 
     [Fact]
-    public async Task OriginBoundTools_AfterActiveSwitch_WriteFilesAndEventsOnlyToOrigin()
+    public async Task OriginBoundTools_AfterActiveSwitch_FailClosedAndNeverWriteToRetiredOriginOrNewSession()
     {
         await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
         var origin = harness.Active;
         var originTools = harness.Tools.ForOrigin(origin);
 
+        // While origin is still owned, writes land in origin.
+        var before = await originTools.WriteSessionArtifactAsync(
+            "origin-note.md", "written before switch", TestContext.Current.CancellationToken);
+        Assert.Contains("Wrote", before, StringComparison.Ordinal);
+
+        // Switching retires origin and releases its owner lock; a retained origin-bound tool must
+        // fail closed rather than writing to an unowned folder or spilling into the new session.
         var branch = await harness.Manager.NewAsync("branch", TestContext.Current.CancellationToken);
         Assert.NotSame(origin, branch);
 
-        var first = await originTools.WriteSessionArtifactAsync(
-            "origin-note.md", "written before switch", TestContext.Current.CancellationToken);
-        var second = await originTools.WriteSessionArtifactAsync(
+        var after = await originTools.WriteSessionArtifactAsync(
             "origin-note.md", "written after switch", TestContext.Current.CancellationToken);
 
-        Assert.Contains("Wrote", first, StringComparison.Ordinal);
-        Assert.Contains("Wrote", second, StringComparison.Ordinal);
+        Assert.Contains("artifact write failed", after, StringComparison.Ordinal);
         Assert.Equal(
-            "written after switch",
+            "written before switch",
             await File.ReadAllTextAsync(
                 Path.Combine(origin.ArtifactsDirectory!, "origin-note.md"),
                 TestContext.Current.CancellationToken));
@@ -587,7 +591,7 @@ public class SessionArtifactToolsTests
             origin.EventsPath!, TestContext.Current.CancellationToken);
         var branchEvents = await File.ReadAllTextAsync(
             branch.EventsPath!, TestContext.Current.CancellationToken);
-        Assert.Equal(2, CountOccurrences(originEvents, "artifact_written"));
+        Assert.Equal(1, CountOccurrences(originEvents, "artifact_written"));
         Assert.DoesNotContain("artifact_written", branchEvents, StringComparison.Ordinal);
     }
 
@@ -691,6 +695,169 @@ public class SessionArtifactToolsTests
             index += needle.Length;
         }
         return count;
+    }
+
+    [Fact]
+    public async Task SearchSessionHistoryAsync_LongSingleLine_IsBoundedWithoutReadingWholeFile()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var huge = new string('x', SessionArtifactTools.MaxHistoryReadChars + 50_000);
+        await File.WriteAllTextAsync(
+            harness.Active.EventsPath!,
+            "{\"kind\":\"turn\",\"detail\":\"needle " + huge + "\"}\n",
+            TestContext.Current.CancellationToken);
+
+        var result = await harness.Tools.SearchSessionHistoryAsync(
+            "needle", max_results: 1, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains("needle", result, StringComparison.Ordinal);
+        Assert.Contains("…", result, StringComparison.Ordinal);
+        Assert.True(result.Length < 20_000);
+    }
+
+    [Fact]
+    public async Task SearchSessionHistoryAsync_ContextDirectoryReparsePoint_ReturnsNoExternalNames()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // symlinks may require elevation on Windows; Linux CI covers this.
+
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var outside = Path.Combine(harness.Root.Root, "outside-context");
+        Directory.CreateDirectory(outside);
+        await File.WriteAllTextAsync(
+            Path.Combine(outside, "SECRET-context-marker.json"), "secret", TestContext.Current.CancellationToken);
+        var context = harness.Active.ContextDirectory!;
+        Directory.Delete(context, recursive: true);
+        try
+        {
+            Directory.CreateSymbolicLink(context, outside);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return;
+        }
+
+        var result = await harness.Tools.SearchSessionHistoryAsync(
+            "SECRET-context-marker", max_results: 5, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain("[context:SECRET-context-marker", result, StringComparison.Ordinal);
+        Assert.Contains("No matching", result, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(outside, "SECRET-context-marker.json")));
+    }
+
+    [Fact]
+    public async Task EventAppend_ToLiveOrDanglingSymlink_RefusesAndNeverImportsOutsideContent()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // symlinks may require elevation on Windows; Linux CI covers this.
+
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var outsideFile = Path.Combine(harness.Root.Root, "outside-secret.txt");
+        await File.WriteAllTextAsync(outsideFile, "TOP_SECRET_EXTERNAL_DATA\n", TestContext.Current.CancellationToken);
+
+        var eventsPath = harness.Active.EventsPath!;
+        File.Delete(eventsPath);
+        try
+        {
+            File.CreateSymbolicLink(eventsPath, outsideFile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return;
+        }
+
+        // Direct append MUST refuse rather than read+copy the symlink target into events.jsonl.
+        await Assert.ThrowsAsync<IOException>(() => SessionEventLog.AppendAsync(
+            eventsPath,
+            new SessionEventRecord { Kind = "test", TimestampUtc = DateTimeOffset.UtcNow },
+            TestContext.Current.CancellationToken));
+
+        // The symlink must still be untouched (not replaced with a regular file containing outside data)
+        // and history search must return no matches for the outside secret.
+        Assert.NotNull(new FileInfo(eventsPath).LinkTarget);
+        Assert.Equal("TOP_SECRET_EXTERNAL_DATA\n",
+            await File.ReadAllTextAsync(outsideFile, TestContext.Current.CancellationToken));
+        var search = await harness.Tools.SearchSessionHistoryAsync(
+            "TOP_SECRET_EXTERNAL_DATA", max_results: 5, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Contains("No matching", search, StringComparison.Ordinal);
+        Assert.DoesNotContain("[event:", search, StringComparison.Ordinal);
+
+        // Dangling symlink must ALSO be refused on append.
+        File.Delete(eventsPath);
+        File.CreateSymbolicLink(eventsPath, Path.Combine(harness.Root.Root, "does-not-exist.txt"));
+        await Assert.ThrowsAsync<IOException>(() => SessionEventLog.AppendAsync(
+            eventsPath,
+            new SessionEventRecord { Kind = "test", TimestampUtc = DateTimeOffset.UtcNow },
+            TestContext.Current.CancellationToken));
+        Assert.NotNull(new FileInfo(eventsPath).LinkTarget);
+    }
+
+    [Fact]
+    public async Task SearchAndAppend_UnixFifo_DoesNotBlockAndRefusesNonRegularFile()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var eventsPath = harness.Active.EventsPath!;
+        File.Delete(eventsPath);
+        using var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("mkfifo", eventsPath)
+        {
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        })!;
+        await mkfifo.WaitForExitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, mkfifo.ExitCode);
+
+        // Neither history search nor event append may block on the FIFO.
+        var search = await harness.Tools.SearchSessionHistoryAsync(
+            "anything", max_results: 5, cancellationToken: TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Contains("No matching", search, StringComparison.Ordinal);
+
+        await Assert.ThrowsAsync<IOException>(() => SessionEventLog.AppendAsync(
+            eventsPath,
+            new SessionEventRecord { Kind = "test", TimestampUtc = DateTimeOffset.UtcNow },
+            TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task SearchSessionHistoryAsync_CarriageReturnFlood_StopsAtByteBudget()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var crFlood = new string('\r', SessionArtifactTools.MaxHistoryReadBytes + 64 * 1024);
+        await File.WriteAllTextAsync(
+            harness.Active.EventsPath!,
+            crFlood + "{\"kind\":\"turn\",\"detail\":\"BEYOND_CR_BUDGET\"}\n",
+            TestContext.Current.CancellationToken);
+
+        var result = await harness.Tools.SearchSessionHistoryAsync(
+            "BEYOND_CR_BUDGET", max_results: 5, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains("No matching", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("[event:", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SearchSessionHistoryAsync_ContextDirectoryScan_IsBoundedByEntryCap()
+    {
+        await using var harness = await Harness.CreateAsync(TestContext.Current.CancellationToken);
+        var contextDir = harness.Active.ContextDirectory!;
+        var total = SessionArtifactTools.MaxContextScanEntries + 150;
+        for (var i = 0; i < total; i++)
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(contextDir, $"{i:D6}-dummy.json"),
+                "{}",
+                TestContext.Current.CancellationToken);
+        }
+
+        // Query that matches nothing forces a scan up to the cap; verify it completes cleanly and fast.
+        var result = await harness.Tools.SearchSessionHistoryAsync(
+            "no-such-snapshot-token", max_results: 5, cancellationToken: TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.Contains("No matching", result, StringComparison.Ordinal);
     }
 
     private sealed class Harness : IAsyncDisposable

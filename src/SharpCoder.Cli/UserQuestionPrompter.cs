@@ -84,9 +84,10 @@ internal sealed class TerminalQuestionPrompter : IUserQuestionPrompter
         ct.ThrowIfCancellationRequested();
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
-        var inputLease = _inputOwnership?.EnterForeground();
+        IDisposable? inputLease = null;
         try
         {
+            inputLease = _inputOwnership?.EnterForeground(ct);
             ct.ThrowIfCancellationRequested();
             var useRich = CanUseRichRegion;
             _ui.BeginInteractivePrompt(showCursor: !useRich);

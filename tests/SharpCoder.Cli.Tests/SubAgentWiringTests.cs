@@ -360,7 +360,7 @@ public class SubAgentWiringTests
         Assert.NotNull(agent.ActiveSubAgentManager);
 
         var changes = new List<SubAgentInfo>();
-        factory.OnSubAgentChanged = info => changes.Add(info);
+        factory.OnSubAgentChanged = (info, _) => changes.Add(info);
         var newAgent = factory.Agent;
         await factory.SwitchModelAsync("copilot/new-model", TestContext.Current.CancellationToken);
         Assert.NotSame(newAgent, factory.Agent);
@@ -400,6 +400,24 @@ public class SubAgentWiringTests
         Assert.Equal(0, tracker.RunningCount);
         Assert.Single(tracker.GetAll());
         Assert.Equal(SubAgentStatus.Completed, tracker.GetAll()[0].Status);
+    }
+
+    [Fact]
+    public void SubAgentTracker_ResetRuns_PreservesModelHealth()
+    {
+        var tracker = new SubAgentTracker();
+        tracker.SetModelHealth([new SubAgentModelHealthInfo("reviewer", SubAgentModelHealth.Ok, null)]);
+        tracker.OnSubAgentChanged(new SubAgentInfo
+        {
+            Id = "sub-1", RunKey = "run-a", Status = SubAgentStatus.Running,
+            StartedAt = DateTimeOffset.UtcNow,
+        });
+
+        tracker.ResetRuns();
+
+        Assert.Empty(tracker.GetAll());
+        Assert.Equal(0, tracker.RunningCount);
+        Assert.Equal(SubAgentModelHealth.Ok, Assert.Single(tracker.GetModelHealth()).Health);
     }
 
     [Fact]
@@ -472,5 +490,170 @@ public class SubAgentWiringTests
         Assert.DoesNotContain("git_commit", digest, StringComparison.Ordinal);
         Assert.DoesNotContain("web_search", digest, StringComparison.Ordinal);
         Assert.DoesNotContain("ask_user", digest, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SubAgentCommand_RejectsBareSubId_RequiresOpaqueRunHandle_AndShowsFullHandleOnCollision()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var console = TestConsoleFactory.Create(width: 160);
+        var ui = new ConsoleUi { RenderConsole = console };
+        var tracker = new SubAgentTracker();
+        var config = new ResolvedSubAgentsConfig(true, 4, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), 25, []);
+
+        var slowClient = new BlockingChatClient();
+        var parentOpts = new AgentOptions
+        {
+            WorkDirectory = Path.GetTempPath(),
+            EnableBash = false,
+            EnableFileOps = false,
+            EnableSkills = false,
+            AutoLoadWorkspaceInstructions = false,
+        };
+        await using var manager = new SubAgentManager(
+            new SubAgentOptions { DefaultClient = slowClient, MaxConcurrentSubAgents = 4 },
+            slowClient,
+            parentOpts);
+        manager.SubAgentChanged += tracker.OnSubAgentChanged;
+
+        // Seed a prior-generation completed run with Id = "sub-1" (simulating pre-/model history).
+        var liveRun = await manager.StartAsync(new SubAgentRequest { Task = "new gen work" }, ct);
+        Assert.Equal("sub-1", liveRun.Id);
+        var collidingOldKey = liveRun.RunKey[..8] + "ffffffffffffffffffffffff";
+        tracker.OnSubAgentChanged(new SubAgentInfo
+        {
+            Id = "sub-1",
+            RunKey = collidingOldKey,
+            Task = "old gen work",
+            Status = SubAgentStatus.Completed,
+            StartedAt = DateTimeOffset.UtcNow.AddSeconds(-5),
+            CompletedAt = DateTimeOffset.UtcNow.AddSeconds(-4),
+        });
+
+        var handler = new SubAgentCommandHandler(ui, () => config, () => tracker, () => manager);
+
+        // 1. Bare "sub-1" and short (< 8 char) prefixes MUST be rejected.
+        await handler.HandleAsync("cancel sub-1", ct);
+        Assert.Contains("unknown or invalid sub-agent run handle 'sub-1'", console.Output, StringComparison.Ordinal);
+        await handler.HandleAsync($"cancel {liveRun.RunKey[..3]}", ct);
+        Assert.Contains($"unknown or invalid sub-agent run handle '{liveRun.RunKey[..3]}'", console.Output, StringComparison.Ordinal);
+        Assert.Equal(SubAgentStatus.Running, Assert.Single(manager.GetStatus("sub-1")).Status);
+
+        // 2. /subagents table MUST display the FULL RunKey when two tracked runs share the 8-char prefix.
+        await handler.HandleAsync(null, ct);
+        Assert.Contains(liveRun.RunKey, console.Output, StringComparison.Ordinal);
+        Assert.Contains(collidingOldKey, console.Output, StringComparison.Ordinal);
+
+        // 3. Ambiguous 8-char prefix MUST be rejected.
+        await handler.HandleAsync($"cancel {liveRun.RunKey[..8]}", ct);
+        Assert.Contains("ambiguous run handle", console.Output, StringComparison.Ordinal);
+        Assert.Equal(SubAgentStatus.Running, Assert.Single(manager.GetStatus("sub-1")).Status);
+
+        // 4. Full opaque run handle cancels ONLY the exact matching live run.
+        await handler.HandleAsync($"cancel {liveRun.RunKey}", ct);
+        Assert.Equal(SubAgentStatus.Cancelled, Assert.Single(manager.GetStatus("sub-1")).Status);
+    }
+
+    [Fact]
+    public async Task InputOwnershipGate_EnterForeground_AndReadReplLineAsync_HonourCancellation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new InputOwnershipGate();
+        using var background = gate.TryEnterBackground();
+        Assert.NotNull(background);
+
+        using var cts = new CancellationTokenSource();
+        var waitTask = Task.Run(() => gate.EnterForeground(cts.Token), ct);
+        await Task.Delay(50, ct);
+        Assert.False(waitTask.IsCompleted);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        // ReadReplLineAsync must wake immediately on cancellation even when the underlying TextReader blocks.
+        using var readCts = new CancellationTokenSource();
+        var blockingReader = new BlockingTextReader();
+        var readTask = Program.ReadReplLineAsync(blockingReader, readCts.Token);
+        await Task.Delay(50, ct);
+        Assert.False(readTask.IsCompleted);
+
+        readCts.Cancel();
+        var (line, endedWithNewline) = await readTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Null(line);
+        Assert.False(endedWithNewline);
+        blockingReader.Release();
+    }
+
+    [Fact]
+    public async Task EditorForegroundOwnership_BlocksConcurrentSubAgentAuthorizationPrompt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new InputOwnershipGate();
+        var console = TestConsoleFactory.Create(width: 120);
+        var keyReads = 0;
+        var prompter = new SpectreToolConfirmationPrompter(
+            console,
+            _ => { keyReads++; return new ValueTask<char?>('y'); },
+            inputOwnership: gate);
+
+        var editorEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEditor = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Simulate /edit or Ctrl+E holding foreground ownership across the editor lifecycle.
+        var editorTask = Task.Run(async () =>
+        {
+            using var editorLease = gate.EnterForeground(ct);
+            editorEntered.TrySetResult();
+            await releaseEditor.Task.WaitAsync(ct);
+        }, ct);
+
+        await editorEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // Live contention: a background sub-agent authorization prompt MUST fail closed immediately
+        // without reading keys or painting over the editor.
+        var ctx = SubAgentAuthorizationContextFactory.Create("execute_bash_command", "sub-1", ("command", "echo hi"));
+        var answerDuringEditor = await prompter.AskAsync(ctx, ct);
+        Assert.Equal(ToolConfirmationAnswer.No, answerDuringEditor);
+        Assert.Equal(0, keyReads);
+        Assert.Equal(string.Empty, console.Output);
+
+        releaseEditor.TrySetResult();
+        await editorTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // Once the editor exits and releases foreground ownership, a subsequent child prompt works.
+        var answerAfterEditor = await prompter.AskAsync(ctx, ct);
+        Assert.Equal(ToolConfirmationAnswer.Yes, answerAfterEditor);
+        Assert.Equal(1, keyReads);
+    }
+
+    private sealed class BlockingChatClient : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("streaming only");
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            yield break;
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private sealed class BlockingTextReader : TextReader
+    {
+        private readonly ManualResetEventSlim _gate = new(false);
+
+        public override int Read()
+        {
+            _gate.Wait();
+            return -1;
+        }
+
+        public void Release() => _gate.Set();
     }
 }

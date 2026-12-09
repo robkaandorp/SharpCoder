@@ -14,13 +14,13 @@ public class InputOwnershipGateTests
     public async Task ForegroundLease_CanBeDisposedOnAnotherThread_AndThenReacquired()
     {
         var gate = new InputOwnershipGate();
-        var lease = gate.EnterForeground();
+        var lease = gate.EnterForeground(TestContext.Current.CancellationToken);
         Assert.True(gate.IsOwned);
 
         await Task.Run(() => lease.Dispose(), TestContext.Current.CancellationToken);
 
         Assert.False(gate.IsOwned);
-        using var next = gate.EnterForeground();
+        using var next = gate.EnterForeground(TestContext.Current.CancellationToken);
         Assert.True(gate.IsOwned);
     }
 
@@ -28,8 +28,8 @@ public class InputOwnershipGateTests
     public void ReentrantForeground_NestedLease_DoesNotDeadlock()
     {
         var gate = new InputOwnershipGate();
-        using var outer = gate.EnterForeground();
-        using var inner = gate.EnterForeground();
+        using var outer = gate.EnterForeground(TestContext.Current.CancellationToken);
+        using var inner = gate.EnterForeground(TestContext.Current.CancellationToken);
         Assert.True(gate.IsOwned);
         inner.Dispose();
         Assert.True(gate.IsOwned);
@@ -41,7 +41,7 @@ public class InputOwnershipGateTests
     public async Task BackgroundProbe_FailsClosedWhileForegroundOwnsInput()
     {
         var gate = new InputOwnershipGate();
-        var foreground = gate.EnterForeground();
+        var foreground = gate.EnterForeground(TestContext.Current.CancellationToken);
         var probe = await Task.Run(() => gate.TryEnterBackground())
             .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Null(probe);
@@ -55,7 +55,7 @@ public class InputOwnershipGateTests
     public void BackgroundProbe_DoesNotWaitForForegroundRelease()
     {
         var gate = new InputOwnershipGate();
-        using var foreground = gate.EnterForeground();
+        using var foreground = gate.EnterForeground(TestContext.Current.CancellationToken);
         using var background = gate.TryEnterBackground();
         Assert.Null(background);
         Assert.True(gate.IsOwned);

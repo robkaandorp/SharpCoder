@@ -583,21 +583,44 @@ public class ToolAuthorizationBoundaryTests
     // ========================================================================
 
     [Fact]
-    public async Task CallbackCancellation_IsNotConvertedIntoADenialRefusal()
+    public async Task CallbackLocalCancellation_OnSdkPath_FailsClosedWithoutDisclosingPrivateMessage()
     {
+        var ran = false;
         var opts = OptionsFor(Path.GetTempPath());
-        opts.CustomTools = [AIFunctionFactory.Create(() => "ran", "do_it")];
-        opts.AuthorizeTool = (_, _) => throw new OperationCanceledException("cancelled by the host");
+        opts.CustomTools = [AIFunctionFactory.Create(() => { ran = true; return "ran"; }, "do_it")];
+        opts.AuthorizeTool = (_, _) => throw new OperationCanceledException("private-auth-token-leak");
 
         var client = new ScriptedClient(Round.Call("do_it", new()), Round.Say("ok"));
         var agent = new CodingAgent(client, opts);
         await agent.ExecuteAsync("go", TestContext.Current.CancellationToken);
 
-        // The guard never turns a cancellation into a denial refusal: whatever the dispatch
-        // path did with the cancellation, it was not the fixed "was not executed" refusal.
+        Assert.False(ran);
         var result = client.ToolResults.Single();
-        Assert.DoesNotContain("was not executed", result);
-        Assert.DoesNotContain("could not be authorized", result);
+        Assert.Contains("was not executed", result, StringComparison.Ordinal);
+        Assert.Contains("could not be authorized", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-auth-token-leak", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GenuineCallerCancellation_InCallback_PropagatesAndNeverBecomesRefusal()
+    {
+        var ran = false;
+        using var cts = new CancellationTokenSource();
+        var opts = OptionsFor(Path.GetTempPath());
+        opts.CustomTools = [AIFunctionFactory.Create(() => { ran = true; return "ran"; }, "do_it")];
+        opts.AuthorizeTool = (_, ct) =>
+        {
+            cts.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(ToolAuthorizationDecision.Allow);
+        };
+
+        var client = new ScriptedClient(Round.Call("do_it", new()), Round.Say("ok"));
+        var agent = new CodingAgent(client, opts);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => agent.ExecuteAsync("go", cts.Token));
+        Assert.False(ran);
     }
 
     // ========================================================================

@@ -326,7 +326,7 @@ public class SubAgentUiTests
             CompletedAt = DateTimeOffset.UtcNow,
         };
 
-        using (gate.EnterForeground())
+        using (gate.EnterForeground(TestContext.Current.CancellationToken))
         {
             ui.ShowSubAgentNotice(info);
             Assert.Equal(string.Empty, console.Output);
@@ -357,7 +357,7 @@ public class SubAgentUiTests
             CompletedAt = DateTimeOffset.UtcNow,
         };
 
-        using (gate.EnterForeground())
+        using (gate.EnterForeground(TestContext.Current.CancellationToken))
             ui.ShowSubAgentNotice(info);
         Assert.Equal(string.Empty, console.Output);
     }

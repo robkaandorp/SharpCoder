@@ -734,19 +734,25 @@ public class ToolAuthorizationTests
     }
 
     [Fact]
-    public async Task CallbackThrowingOperationCanceled_PropagatesCancellationNotRefusal()
+    public async Task CallbackThrowingOperationCanceled_WithLiveCallerToken_FailsClosedWithoutDisclosingMessage()
     {
         var opts = OptionsFor(Path.GetTempPath());
         opts.CustomTools = [AIFunctionFactory.Create(() => "ran", "do_it")];
-        opts.AuthorizeTool = (_, _) => throw new OperationCanceledException("cancelled by host");
+        opts.AuthorizeTool = (_, _) => throw new OperationCanceledException("secret internal host cancellation");
 
         var client = new OptionsCapturingClient();
         var agent = new CodingAgent(client, opts);
         await agent.ExecuteAsync("go", TestContext.Current.CancellationToken);
 
         var tool = FunctionNamed(client.LastOptions, "do_it");
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            tool.InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?>()), TestContext.Current.CancellationToken).AsTask());
+        var result = await tool.InvokeAsync(
+            new AIFunctionArguments(new Dictionary<string, object?>()),
+            TestContext.Current.CancellationToken);
+
+        var text = result?.ToString() ?? string.Empty;
+        Assert.Contains("was not executed", text, StringComparison.Ordinal);
+        Assert.Contains("could not be authorized", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret internal host cancellation", text, StringComparison.Ordinal);
     }
 
     [Fact]

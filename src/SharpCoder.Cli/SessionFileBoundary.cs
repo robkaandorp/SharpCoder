@@ -1,0 +1,676 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace SharpCoder.Cli;
+
+/// <summary>
+/// Shared directory-pinned, no-follow regular-file boundary for managed-session metadata
+/// (<c>events.jsonl</c>, <c>checkpoints.jsonl</c>) and <c>context/</c> snapshots.
+/// <para>
+/// On Unix, <see cref="OwnedDirectoryHandle"/> pins the actual directory inode with
+/// <c>O_DIRECTORY | O_NOFOLLOW</c> and performs reads, atomic replacements, and deletions through
+/// <c>openat</c>/<c>renameat</c>/<c>unlinkat</c> relative to that handle so ancestor or leaf
+/// symlink swaps cannot redirect operations outside the owned session directory. On Windows, opened
+/// file handles are verified with <c>GetFinalPathNameByHandleW</c> and <see cref="SafeFileHandle.Type"/>
+/// to ensure the handle refers to a regular file strictly inside the pinned directory.
+/// </para>
+/// </summary>
+internal static class SessionFileBoundary
+{
+    private const int PosixErrnoNoEntry = 2; // ENOENT on Linux, macOS and FreeBSD
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// Pinned handle to an owned session directory (or direct child directory such as
+    /// <c>context</c>). Single-segment operations executed through this handle stay confined to the
+    /// pinned directory inode without re-traversing ancestor paths.
+    /// </summary>
+    internal sealed class OwnedDirectoryHandle : IDisposable
+    {
+        private readonly string _pinnedPath;
+        private readonly string _canonicalPrefix;
+        private readonly SafeFileHandle? _winDirHandle;
+        private int _dirFd;
+        private bool _disposed;
+
+        private OwnedDirectoryHandle(string pinnedPath, int dirFd, SafeFileHandle? winDirHandle = null)
+        {
+            _pinnedPath = pinnedPath;
+            _canonicalPrefix = EnsureTrailingSeparator(pinnedPath);
+            _dirFd = dirFd;
+            _winDirHandle = winDirHandle;
+        }
+
+        public string FullPath => _pinnedPath;
+
+        /// <summary>
+        /// Opens and pins <paramref name="sessionRoot"/> (and optionally one direct child directory
+        /// segment such as <c>"context"</c>) without following symlinks or reparse points.
+        /// </summary>
+        public static bool TryOpen(
+            string sessionRoot,
+            string? childDirectoryName,
+            out OwnedDirectoryHandle? handle)
+        {
+            handle = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(sessionRoot))
+                    return false;
+                if (childDirectoryName is not null && !IsSingleSegmentName(childDirectoryName))
+                    return false;
+
+                var fullRoot = Path.GetFullPath(sessionRoot);
+                if (TryGetUnixFlags(out var u))
+                {
+                    var rootFd = PosixOpen(fullRoot, u.OpenDirNoFollow);
+                    if (rootFd < 0)
+                        return false;
+
+                    if (childDirectoryName is null)
+                    {
+                        handle = new OwnedDirectoryHandle(fullRoot, rootFd);
+                        return true;
+                    }
+
+                    var childFd = PosixOpenAt(rootFd, childDirectoryName, u.OpenDirNoFollow);
+                    PosixClose(rootFd);
+                    if (childFd < 0)
+                        return false;
+
+                    handle = new OwnedDirectoryHandle(Path.Combine(fullRoot, childDirectoryName), childFd);
+                    return true;
+                }
+
+                // Windows (and non-POSIX fallback): pin a real directory handle via CreateFileW
+                // with FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT so the directory
+                // cannot be swapped out while operations run through this handle.
+                if (!Directory.Exists(fullRoot) || IsReparsePointOrLink(fullRoot))
+                    return false;
+                var target = childDirectoryName is null
+                    ? fullRoot
+                    : Path.Combine(fullRoot, childDirectoryName);
+                if (!Directory.Exists(target) || IsReparsePointOrLink(target))
+                    return false;
+
+                SafeFileHandle? winDirHandle = null;
+                string canonical = target;
+                if (OperatingSystem.IsWindows())
+                {
+                    winDirHandle = OpenWindowsDirectoryHandle(target);
+                    if (winDirHandle is null || winDirHandle.IsInvalid)
+                    {
+                        winDirHandle?.Dispose();
+                        return false;
+                    }
+                    var finalDir = TryGetWindowsFinalPath(winDirHandle);
+                    if (finalDir is null)
+                    {
+                        winDirHandle.Dispose();
+                        return false;
+                    }
+                    canonical = NormalizeWindowsFinalPath(finalDir);
+                }
+
+                handle = new OwnedDirectoryHandle(canonical, dirFd: -1, winDirHandle);
+                return true;
+            }
+            catch (Exception ex) when (IsBoundaryError(ex))
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Opens a regular file inside the pinned directory for reading without following symlinks
+        /// and without blocking on Unix FIFOs/devices.
+        /// </summary>
+        public bool TryOpenRegularFileForRead(
+            string fileName,
+            out FileStream? stream,
+            out bool isMissing)
+        {
+            stream = null;
+            isMissing = false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (!IsSingleSegmentName(fileName))
+                return false;
+
+            try
+            {
+                if (_dirFd >= 0 && TryGetUnixFlags(out var u))
+                {
+                    var fd = PosixOpenAt(_dirFd, fileName, u.OpenReadNoFollow);
+                    if (fd < 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        isMissing = errno == PosixErrnoNoEntry;
+                        return false;
+                    }
+
+                    SafeFileHandle? fileHandle = null;
+                    try
+                    {
+                        fileHandle = new SafeFileHandle((nint)fd, ownsHandle: true);
+                        if (fileHandle.Type != FileHandleType.RegularFile)
+                        {
+                            fileHandle.Dispose();
+                            return false;
+                        }
+
+                        stream = new FileStream(fileHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+                        fileHandle = null; // owned by FileStream
+                        return true;
+                    }
+                    catch
+                    {
+                        fileHandle?.Dispose();
+                        throw;
+                    }
+                }
+
+                var fullPath = Path.Combine(_pinnedPath, fileName);
+                if (!Path.Exists(fullPath))
+                {
+                    isMissing = true;
+                    return false;
+                }
+                if (IsReparsePointOrLink(fullPath) || Directory.Exists(fullPath))
+                    return false;
+
+                SafeFileHandle? winHandle = null;
+                try
+                {
+                    winHandle = File.OpenHandle(
+                        fullPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        FileOptions.SequentialScan);
+                    if (winHandle.Type != FileHandleType.RegularFile ||
+                        !VerifyWindowsHandleWithinDirectory(winHandle, _canonicalPrefix))
+                    {
+                        winHandle.Dispose();
+                        return false;
+                    }
+
+                    stream = new FileStream(winHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+                    winHandle = null; // owned by FileStream
+                    return true;
+                }
+                catch (FileNotFoundException)
+                {
+                    winHandle?.Dispose();
+                    isMissing = true;
+                    return false;
+                }
+                catch
+                {
+                    winHandle?.Dispose();
+                    throw;
+                }
+            }
+            catch (Exception ex) when (IsBoundaryError(ex))
+            {
+                stream?.Dispose();
+                stream = null;
+                isMissing = false;
+                return false;
+            }
+        }
+
+        /// <summary>True when <paramref name="fileName"/> is an existing regular file in the pinned directory.</summary>
+        public bool IsRegularFile(string fileName)
+        {
+            if (!TryOpenRegularFileForRead(fileName, out var stream, out _))
+                return false;
+            stream!.Dispose();
+            return true;
+        }
+
+        /// <summary>
+        /// Verifies that <paramref name="fileName"/> is either absent (not a dangling symlink) or an
+        /// existing regular file inside the pinned directory, then atomically writes and replaces it
+        /// relative to the pinned directory handle.
+        /// </summary>
+        public async Task WriteFileAtomicallyAsync(string fileName, string content, CancellationToken ct)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            if (!IsSingleSegmentName(fileName))
+                throw new IOException($"Invalid session metadata file name '{fileName}'.");
+
+            EnsureTargetAbsentOrRegular(fileName);
+            var bytes = Utf8NoBom.GetBytes(content);
+            var tempName = $".{fileName}.{Guid.NewGuid():N}.tmp";
+
+            if (_dirFd >= 0 && TryGetUnixFlags(out var u))
+            {
+                var moved = false;
+                try
+                {
+                    // Create temp file directly inside the pinned directory fd (never by pathname)
+                    // and explicitly apply 0600 permissions via fchmod on the open fd so even
+                    // platforms with variadic openat mode differences get exact user-only mode.
+                    var tempFd = PosixOpenAtCreate(_dirFd, tempName, u.OpenWriteCreateExclNoFollow, 0x180);
+                    if (tempFd < 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        throw new IOException($"Failed to create temporary session file '{tempName}' (errno {errno}).");
+                    }
+
+                    using (var tempHandle = new SafeFileHandle((nint)tempFd, ownsHandle: true))
+                    {
+                        PosixFchmod(tempFd, 0x180);
+                        await using var fs = new FileStream(tempHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
+                        await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
+                        await fs.FlushAsync(ct).ConfigureAwait(false);
+                    }
+
+                    EnsureTargetAbsentOrRegular(fileName);
+                    if (PosixRenameAt(_dirFd, tempName, _dirFd, fileName) != 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        throw new IOException($"Failed to atomically replace session file '{fileName}' (errno {errno}).");
+                    }
+                    moved = true;
+                }
+                finally
+                {
+                    if (!moved)
+                        PosixUnlinkAt(_dirFd, tempName, 0);
+                }
+                return;
+            }
+
+            // Windows fallback: verify pinned directory handle still resolves to _pinnedPath,
+            // create sibling temp handle directly inside it, verify handle containment, and move.
+            VerifyWindowsDirectoryPinned();
+            var fullTarget = Path.Combine(_pinnedPath, fileName);
+            var fullTemp = Path.Combine(_pinnedPath, tempName);
+            try
+            {
+                using (var tempHandle = File.OpenHandle(
+                           fullTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.WriteThrough))
+                {
+                    if (!VerifyWindowsHandleWithinDirectory(tempHandle, _canonicalPrefix))
+                        throw new IOException($"Temporary session file '{tempName}' escaped the owned directory.");
+                    await using var fs = new FileStream(tempHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
+                    await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    await fs.FlushAsync(ct).ConfigureAwait(false);
+                }
+                SessionPermissions.SetUserOnlyFile(fullTemp);
+                EnsureTargetAbsentOrRegular(fileName);
+                File.Move(fullTemp, fullTarget, overwrite: true);
+                SessionPermissions.SetUserOnlyFile(fullTarget);
+            }
+            finally
+            {
+                try { if (File.Exists(fullTemp)) File.Delete(fullTemp); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Deletes one regular file inside the pinned directory after verifying its handle type,
+        /// returning <see langword="true"/> and its byte length when deleted.
+        /// </summary>
+        public bool TryDeleteRegularFile(string fileName, out long bytesFreed)
+        {
+            bytesFreed = 0;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!IsSingleSegmentName(fileName))
+                return false;
+
+            if (!TryOpenRegularFileForRead(fileName, out var stream, out _))
+                return false;
+
+            try
+            {
+                bytesFreed = stream!.Length;
+            }
+            finally
+            {
+                stream!.Dispose();
+            }
+
+            if (_dirFd >= 0)
+                return PosixUnlinkAt(_dirFd, fileName, 0) == 0;
+
+            var fullPath = Path.Combine(_pinnedPath, fileName);
+            if (IsReparsePointOrLink(fullPath))
+                return false;
+            File.Delete(fullPath);
+            return true;
+        }
+
+        private void EnsureTargetAbsentOrRegular(string fileName)
+        {
+            if (TryOpenRegularFileForRead(fileName, out var existing, out var isMissing))
+            {
+                existing!.Dispose();
+                return;
+            }
+
+            if (isMissing)
+                return;
+
+            throw new IOException(
+                $"Refusing to access non-regular or symlinked session file '{fileName}'.");
+        }
+
+        private void VerifyWindowsDirectoryPinned()
+        {
+            if (_winDirHandle is null)
+                return;
+            var current = TryGetWindowsFinalPath(_winDirHandle);
+            if (current is null ||
+                !WorkspacePaths.Comparer.Equals(NormalizeWindowsFinalPath(current), _pinnedPath))
+            {
+                throw new IOException("The owned session directory moved or changed while pinned.");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            var fd = Interlocked.Exchange(ref _dirFd, -1);
+            if (fd >= 0)
+                PosixClose(fd);
+            _winDirHandle?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="directory"/> is an existing non-reparse directory at or under
+    /// <paramref name="sessionRoot"/>.
+    /// </summary>
+    public static bool ValidateOwnedDirectory(string sessionRoot, string directory, out string fullDirectory)
+    {
+        fullDirectory = string.Empty;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(sessionRoot) || string.IsNullOrWhiteSpace(directory))
+                return false;
+            var fullRoot = Path.GetFullPath(sessionRoot);
+            var target = Path.GetFullPath(directory);
+            string? childSegment = null;
+            if (!WorkspacePaths.Comparer.Equals(target, fullRoot))
+            {
+                var rel = Path.GetRelativePath(fullRoot, target);
+                if (!IsSingleSegmentName(rel))
+                    return false;
+                childSegment = rel;
+            }
+
+            if (!OwnedDirectoryHandle.TryOpen(fullRoot, childSegment, out var dir))
+                return false;
+            using (dir!)
+            {
+                fullDirectory = dir!.FullPath;
+                return true;
+            }
+        }
+        catch (Exception ex) when (IsBoundaryError(ex))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Convenience wrapper that pins <paramref name="directoryRoot"/> and opens a direct child
+    /// regular file without following symlinks.
+    /// </summary>
+    public static bool TryOpenRegularFileForRead(
+        string directoryRoot,
+        string filePath,
+        out FileStream? stream,
+        out bool isMissing)
+    {
+        stream = null;
+        isMissing = false;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(directoryRoot) || string.IsNullOrWhiteSpace(filePath))
+                return false;
+            var fullRoot = Path.GetFullPath(directoryRoot);
+            var fullTarget = Path.GetFullPath(filePath);
+            var rel = Path.GetRelativePath(fullRoot, fullTarget);
+            if (!IsSingleSegmentName(rel))
+                return false;
+
+            if (!OwnedDirectoryHandle.TryOpen(fullRoot, childDirectoryName: null, out var dir))
+                return false;
+            using (dir!)
+                return dir!.TryOpenRegularFileForRead(rel, out stream, out isMissing);
+        }
+        catch (Exception ex) when (IsBoundaryError(ex))
+        {
+            stream?.Dispose();
+            stream = null;
+            isMissing = false;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="filePath"/> is an existing regular file directly inside
+    /// <paramref name="directoryRoot"/> with no symlink/reparse point.
+    /// </summary>
+    public static bool IsOwnedRegularFile(string directoryRoot, string filePath)
+    {
+        if (!TryOpenRegularFileForRead(directoryRoot, filePath, out var stream, out _))
+            return false;
+        stream!.Dispose();
+        return true;
+    }
+
+    private static bool IsSingleSegmentName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name is "." or "..")
+            return false;
+        return name.IndexOf(Path.DirectorySeparatorChar) < 0 &&
+               name.IndexOf(Path.AltDirectorySeparatorChar) < 0 &&
+               !name.Contains('\0', StringComparison.Ordinal);
+    }
+
+    private static bool IsReparsePointOrLink(string path)
+    {
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+                return true;
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (IsBoundaryError(ex))
+        {
+            return true;
+        }
+    }
+
+    private static string EnsureTrailingSeparator(string path)
+    {
+        var full = Path.GetFullPath(path);
+        return full.EndsWith(Path.DirectorySeparatorChar) ? full : full + Path.DirectorySeparatorChar;
+    }
+
+    private static bool VerifyWindowsHandleWithinDirectory(SafeFileHandle handle, string canonicalPrefix)
+    {
+        if (!OperatingSystem.IsWindows())
+            return true;
+
+        var finalPath = TryGetWindowsFinalPath(handle);
+        if (finalPath is null)
+            return false;
+
+        var normalized = NormalizeWindowsFinalPath(finalPath);
+        return normalized.StartsWith(canonicalPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryGetWindowsFinalPath(SafeFileHandle handle)
+    {
+        const uint FileNameNormalized = 0x0;
+        var buffer = new char[512];
+        var len = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, FileNameNormalized);
+        if (len == 0)
+            return null;
+        if (len >= buffer.Length)
+        {
+            buffer = new char[len + 1];
+            len = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, FileNameNormalized);
+            if (len == 0 || len >= buffer.Length)
+                return null;
+        }
+        return new string(buffer, 0, (int)len);
+    }
+
+    private static string NormalizeWindowsFinalPath(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return @"\\" + path[8..];
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return path[4..];
+        return path;
+    }
+
+    private readonly record struct UnixFlags(
+        int OpenDirNoFollow,
+        int OpenReadNoFollow,
+        int OpenWriteCreateExclNoFollow);
+
+    private static bool TryGetUnixFlags(out UnixFlags flags)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            // Linux asm-generic uses different O_DIRECTORY / O_NOFOLLOW values on x86_64 vs arm64.
+            const int O_WRONLY = 0x1;
+            const int O_CREAT = 0x40;
+            const int O_EXCL = 0x80;
+            const int O_NONBLOCK = 0x800;
+            const int O_CLOEXEC = 0x80000;
+            if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.X86)
+            {
+                const int O_DIRECTORY = 0x10000;
+                const int O_NOFOLLOW = 0x20000;
+                flags = new UnixFlags(
+                    OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                return true;
+            }
+            if (RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm)
+            {
+                const int O_DIRECTORY = 0x4000;
+                const int O_NOFOLLOW = 0x8000;
+                flags = new UnixFlags(
+                    OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                return true;
+            }
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            const int O_WRONLY = 0x1;
+            const int O_NONBLOCK = 0x0004;
+            const int O_NOFOLLOW = 0x0100;
+            const int O_CREAT = 0x0200;
+            const int O_EXCL = 0x0800;
+            const int O_DIRECTORY = 0x100000;
+            const int O_CLOEXEC = 0x1000000;
+            flags = new UnixFlags(
+                OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+            return true;
+        }
+
+        if (OperatingSystem.IsFreeBSD())
+        {
+            const int O_WRONLY = 0x1;
+            const int O_NONBLOCK = 0x0004;
+            const int O_NOFOLLOW = 0x0100;
+            const int O_CREAT = 0x0200;
+            const int O_EXCL = 0x0800;
+            const int O_DIRECTORY = 0x20000;
+            const int O_CLOEXEC = 0x100000;
+            flags = new UnixFlags(
+                OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+            return true;
+        }
+
+        flags = default;
+        return false;
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int PosixOpen(string path, int flags);
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int PosixOpenAt(int dirfd, string pathname, int flags);
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
+    private static extern int PosixOpenAtCreate(int dirfd, string pathname, int flags, uint mode);
+
+    [DllImport("libc", EntryPoint = "renameat", SetLastError = true)]
+    private static extern int PosixRenameAt(int olddirfd, string oldpath, int newdirfd, string newpath);
+
+    [DllImport("libc", EntryPoint = "unlinkat", SetLastError = true)]
+    private static extern int PosixUnlinkAt(int dirfd, string pathname, int flags);
+
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int PosixClose(int fd);
+
+    private static SafeFileHandle? OpenWindowsDirectoryHandle(string directory)
+    {
+        const uint FileListDirectory = 0x0001;
+        const uint FileShareAll = 0x0001 | 0x0002 | 0x0004;
+        const uint OpenExisting = 3;
+        const uint FileFlagBackupSemantics = 0x02000000;
+        const uint FileFlagOpenReparsePoint = 0x00200000;
+        var handle = CreateFileW(
+            directory,
+            FileListDirectory,
+            FileShareAll,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+            IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            return null;
+        }
+        return handle;
+    }
+
+    [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
+    private static extern int PosixFchmod(int fd, uint mode);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    private static bool IsBoundaryError(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or NotSupportedException or
+            ArgumentException or InvalidOperationException or System.Security.SecurityException;
+}

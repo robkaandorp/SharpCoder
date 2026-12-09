@@ -39,6 +39,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private HostGitTools? _hostGitTools;
     private readonly IContainerProcessRunner? _containerProcessRunner;
     private readonly IHostGitRunner? _hostGitRunner;
+    private readonly Dictionary<CodingAgent, Action<SubAgentInfo>> _subAgentHandlers = new();
 
     /// <summary>
     /// Active model identity resolved from explicit CLI configuration or the constructed
@@ -73,7 +74,7 @@ public sealed class AgentFactory : IAsyncDisposable
     /// Optional callback invoked for every sub-agent lifecycle transition after the tracker is
     /// updated. The CLI uses it for completion notices and session event logging.
     /// </summary>
-    internal Action<SubAgentInfo>? OnSubAgentChanged { get; set; }
+    internal Action<SubAgentInfo, ManagedSession?>? OnSubAgentChanged { get; set; }
 
     /// <summary>Verbatim-tail token budget of the active agent options (0 before creation).</summary>
     internal int CompactionRetainTokens => _agentOptions?.CompactionRetainTokens ?? 0;
@@ -129,7 +130,7 @@ public sealed class AgentFactory : IAsyncDisposable
         var newAgent = new CodingAgent(newClient, _agentOptions);
         // Subscribe the replacement BEFORE disposing the previous agent so cancellation
         // transitions of still-running children are still reported to the tracker.
-        newAgent.SubAgentChanged += HandleSubAgentChanged;
+        SubscribeSubAgentEvents(newAgent);
         var previousAgent = _agent;
         var previousClient = _client;
 
@@ -143,7 +144,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
         await previousAgent.DisposeAsync().ConfigureAwait(false);
         // Unsubscribe only after disposal, matching CodingAgent.DisposeAsync semantics.
-        previousAgent.SubAgentChanged -= HandleSubAgentChanged;
+        UnsubscribeSubAgentEvents(previousAgent);
         if (previousClient is IDisposable disposable && !ReferenceEquals(disposable, newClient))
             disposable.Dispose();
         return true;
@@ -159,12 +160,11 @@ public sealed class AgentFactory : IAsyncDisposable
     }
 
     /// <summary>
-    /// Retires the active agent's sub-agent manager before a managed-session switch: cancels and
-    /// awaits every child, waits for accepted lifecycle writes, and drops the tracker's run
-    /// history. The old session's lock must not be released until this has completed; otherwise
-    /// a child could finish into the newly active session or into a released lock owner.
+    /// Cancels and awaits every active child sub-agent and drains accepted lifecycle event writes,
+    /// without clearing the CLI tracker yet. Used before a session-switch commit so a pre-commit
+    /// failure never wipes tracker state prematurely.
     /// </summary>
-    internal async Task RetireSubAgentsForSessionSwitchAsync(CancellationToken ct = default)
+    internal async Task QuiesceSubAgentsAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         var agent = _agent;
@@ -175,8 +175,18 @@ public sealed class AgentFactory : IAsyncDisposable
         // the manager has gone. Program wires that callback through SessionManager.
         if (OnSubAgentEventsDrained is { } drain)
             await drain(ct).ConfigureAwait(false);
+    }
 
-        SubAgentTracker.Reset();
+    /// <summary>
+    /// Retires the active agent's sub-agent manager before a managed-session switch or shutdown:
+    /// cancels and awaits every child, waits for accepted lifecycle writes, and drops the tracker's
+    /// run history. The old session's lock must not be released until this has completed; otherwise
+    /// a child could finish into the newly active session or into a released lock owner.
+    /// </summary>
+    internal async Task RetireSubAgentsForSessionSwitchAsync(CancellationToken ct = default)
+    {
+        await QuiesceSubAgentsAsync(ct).ConfigureAwait(false);
+        SubAgentTracker.ResetRuns();
     }
 
     /// <summary>
@@ -187,6 +197,115 @@ public sealed class AgentFactory : IAsyncDisposable
     internal Func<CancellationToken, Task>? OnSubAgentEventsDrained { get; set; }
 
     /// <summary>
+    /// Prebuilt replacement <see cref="CodingAgent"/> for a two-phase session switch. Constructing
+    /// the replacement before retiring children or committing <see cref="SessionManager.Active"/>
+    /// guarantees that a construction failure leaves the current session and children untouched,
+    /// while <see cref="Commit"/> performs an infallible swap at the exact commit boundary.
+    /// </summary>
+    internal sealed class PreparedAgentRebind : IAsyncDisposable
+    {
+        private readonly AgentFactory _factory;
+        private readonly ManagedSession? _targetOrigin;
+        private CodingAgent? _replacement;
+        private CodingAgent? _previous;
+        private bool _committed;
+        private bool _housekeepingDone;
+
+        internal PreparedAgentRebind(AgentFactory factory, CodingAgent replacement, ManagedSession? targetOrigin)
+        {
+            _factory = factory;
+            _replacement = replacement;
+            _targetOrigin = targetOrigin;
+        }
+
+        /// <summary>
+        /// Atomically activates the prebuilt replacement agent and binds its lifecycle handler to
+        /// <paramref name="committedOrigin"/> (or the prepared target). Infallible once reached.
+        /// </summary>
+        internal void Commit(ManagedSession? committedOrigin = null)
+        {
+            if (_committed)
+                return;
+            var replacement = _replacement
+                              ?? throw new ObjectDisposedException(nameof(PreparedAgentRebind));
+            var origin = committedOrigin
+                         ?? _targetOrigin
+                         ?? _factory._originSessionProvider?.Invoke()
+                         ?? _factory.SubAgentOriginSession;
+            _factory.SubAgentOriginSession = origin;
+            _factory.SubscribeSubAgentEvents(replacement, origin);
+            _previous = _factory._agent;
+            _factory._agent = replacement;
+            _replacement = null;
+            _committed = true;
+            _factory.RefreshCustomInstructions();
+        }
+
+        /// <summary>
+        /// Post-commit housekeeping: disposes the previous agent, unsubscribes its events, and
+        /// resets per-session run history in the tracker. Never throws.
+        /// </summary>
+        internal async Task FinishHousekeepingAsync()
+        {
+            if (!_committed || _housekeepingDone)
+                return;
+            _housekeepingDone = true;
+
+            var previous = _previous;
+            _previous = null;
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Post-commit housekeeping must never invalidate an already-committed switch.
+                }
+                finally
+                {
+                    _factory.UnsubscribeSubAgentEvents(previous);
+                }
+            }
+
+            _factory.SubAgentTracker.ResetRuns();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            var unused = Interlocked.Exchange(ref _replacement, null);
+            if (unused is not null)
+            {
+                try
+                {
+                    await unused.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cleanup of an uncommitted replacement agent.
+                }
+            }
+            if (_committed && !_housekeepingDone)
+                await FinishHousekeepingAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Builds a replacement <see cref="CodingAgent"/> over the existing client and options before
+    /// a session switch commits. Does not mutate <see cref="Agent"/> or retire children until
+    /// <see cref="PreparedAgentRebind.Commit"/> is called.
+    /// </summary>
+    internal PreparedAgentRebind PrepareRebindForSession(ManagedSession? targetOrigin = null)
+    {
+        if (_agent is null || _agentOptions is null || _client is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+
+        var replacement = new CodingAgent(_client, _agentOptions);
+        return new PreparedAgentRebind(this, replacement, targetOrigin);
+    }
+
+    /// <summary>
     /// Rebuilds the current agent over the existing client and agent options after a session
     /// switch. A fresh sub-agent manager is created lazily by the next turn, so its child tools
     /// and lifecycle events are bound to <see cref="SubAgentOriginSession"/> rather than to the
@@ -195,19 +314,9 @@ public sealed class AgentFactory : IAsyncDisposable
     internal async Task RebindAgentToActiveSessionAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        if (_agent is null || _agentOptions is null || _client is null)
-            throw new InvalidOperationException("Agent has not been created yet.");
-
-        if (_originSessionProvider is not null)
-            SubAgentOriginSession = _originSessionProvider();
-
-        var newAgent = new CodingAgent(_client, _agentOptions);
-        newAgent.SubAgentChanged += HandleSubAgentChanged;
-        var previous = _agent;
-        _agent = newAgent;
-        RefreshCustomInstructions();
-        await previous.DisposeAsync().ConfigureAwait(false);
-        previous.SubAgentChanged -= HandleSubAgentChanged;
+        await using var prepared = PrepareRebindForSession(_originSessionProvider?.Invoke());
+        prepared.Commit();
+        await prepared.FinishHousekeepingAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -525,7 +634,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
-        _agent.SubAgentChanged += HandleSubAgentChanged;
+        SubscribeSubAgentEvents(_agent);
 
         // Substitute the shell the agent actually resolved, so the model knows which command
         // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
@@ -579,17 +688,48 @@ public sealed class AgentFactory : IAsyncDisposable
         return $"[green]enabled[/] [dim]({models}, max {sub.MaxConcurrent} concurrent)[/]";
     }
 
-    private void HandleSubAgentChanged(SubAgentInfo info)
+    /// <summary>
+    /// Creates a lifecycle handler bound to the origin of the agent generation that produced it.
+    /// A late terminal transition from an old agent is therefore persisted to the old session
+    /// even if the factory has already rebound to a new one.
+    /// </summary>
+    private Action<SubAgentInfo> CreateBoundSubAgentHandler(ManagedSession? origin)
     {
-        SubAgentTracker.OnSubAgentChanged(info);
-        try
+        return info =>
         {
-            OnSubAgentChanged?.Invoke(info);
-        }
-        catch
-        {
-            // A UI/event-log failure must never escape into the sub-agent runtime.
-        }
+            SubAgentTracker.OnSubAgentChanged(info);
+            try
+            {
+                OnSubAgentChanged?.Invoke(info, origin);
+            }
+            catch
+            {
+                // A UI/event-log failure must never escape into the sub-agent runtime.
+            }
+        };
+    }
+
+    private void SubscribeSubAgentEvents(CodingAgent agent)
+    {
+        var origin = _originSessionProvider is not null
+            ? _originSessionProvider()
+            : SubAgentOriginSession;
+        SubAgentOriginSession = origin;
+        SubscribeSubAgentEvents(agent, origin);
+    }
+
+    private void SubscribeSubAgentEvents(CodingAgent agent, ManagedSession? origin)
+    {
+        var handler = CreateBoundSubAgentHandler(origin);
+        _subAgentHandlers[agent] = handler;
+        agent.SubAgentChanged += handler;
+    }
+
+    private void UnsubscribeSubAgentEvents(CodingAgent agent)
+    {
+        if (!_subAgentHandlers.Remove(agent, out var handler))
+            return;
+        agent.SubAgentChanged -= handler;
     }
 
     private Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildToolAuthorizationPreviewAsync(

@@ -402,7 +402,7 @@ description in sync; never expose a model-controlled bypass.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
-  The full suite is 2,885 tests (1,036 core, 583 provider, 1,266 CLI).
+  The full suite is 2,939 tests (1,054 core, 583 provider, 1,302 CLI).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in
