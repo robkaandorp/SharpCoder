@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-09
+
 ### Added
 
 - **Always-on agent & sub-agent runtime context (time, operation duration, step/timeout budget, and context pressure)** — `CodingAgent` and `SubAgentManager` now provide live operational awareness on the wire while keeping system prompts cacheable and canonical message text/result payloads clean:
@@ -21,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - **CLI `ask_user` option explanations wrap across multiple lines instead of truncating at one line** — in `single_select` and `multi_select` prompts, the highlighted option's `description` is now word-wrapped (cell-width and grapheme-safe, with a `│ ` callout prefix) across as many fixed region rows as needed for the prompt's longest description (up to the available terminal height, with an ellipsis only if the terminal viewport is too small or narrowed mid-prompt). `multi_select` also gives the `Selected:` counter and validation notices their own dedicated row below the description, and the plain-TTY `multi_select` fallback now displays option descriptions as well. CLI-only (`QuestionPromptView`, `TerminalQuestionPrompter`).
+
+- **Hardened sub-agents, session locks, file boundaries, compaction, and plain-PTY shutdown** — `CodingAgent` and `SubAgentManager` now fail closed on callback-local authorization `OperationCanceledException`, isolate observer/logger faults while guaranteeing child completion and concurrency-slot release, require strict compactable-slice reduction before publishing overflow compaction, and route legacy non-streaming sub-agents through the shared manual session-backed tool loop with exact `MaxSteps` and skipped-call pairing. In `SharpCoder.Cli`, `SessionManager` serializes open/rename transitions under `workspaces.lock` with atomic `flock` + `link(2)` lock publication and `LockToken` revalidation, `SessionFileBoundary` pins session event/history/retention file I/O to directory descriptors (`O_DIRECTORY|O_NOFOLLOW` + `openat`/`renameat`/`unlinkat` on Unix, handle-verified on Windows), replacement agents are prebuilt before retiring children or committing session switches, `TERM=dumb` PTY `Ctrl+C` wakes plain reads and foreground waits cleanly without losing post-commit persistence, and `/subagents cancel` requires opaque 8-char or full `RunKey` handles.
 
 ## [0.27.0] — 2026-12-04
 
