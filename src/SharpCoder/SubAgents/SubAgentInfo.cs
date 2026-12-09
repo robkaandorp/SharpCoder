@@ -8,6 +8,14 @@ public sealed class SubAgentInfo
     /// <summary>The sub-agent identifier (empty for validation failures).</summary>
     public string Id { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Process-unique identity of this run, distinct from <see cref="Id"/>. Ids are intentionally
+    /// short and restart at <c>sub-1</c> for each manager, so a host that observes more than one
+    /// manager (for example across a model switch) must key its run history by this value instead.
+    /// Empty only for snapshots created by hosts, never for manager-produced snapshots.
+    /// </summary>
+    public string RunKey { get; set; } = string.Empty;
+
     /// <summary>The (possibly truncated) task description.</summary>
     public string Task { get; set; } = string.Empty;
 
@@ -19,6 +27,12 @@ public sealed class SubAgentInfo
 
     /// <summary>When the sub-agent reached a terminal status, if it has.</summary>
     public DateTimeOffset? CompletedAt { get; set; }
+
+    /// <summary>
+    /// Monotonic elapsed duration of this sub-agent run (live while running, final once terminal),
+    /// or <c>null</c> for host-constructed snapshots that did not supply one.
+    /// </summary>
+    public TimeSpan? Elapsed { get; set; }
 
     /// <summary>The model ID used, if any.</summary>
     public string? Model { get; set; }

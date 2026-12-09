@@ -171,7 +171,7 @@ public class RuntimeModelSettingsTests
 
         // A different model id, or the same id on another provider, is a real switch.
         Assert.True(await factory.SwitchModelAsync("ollama-local/b", TestContext.Current.CancellationToken));
-        Assert.True(await factory.SwitchModelAsync("github/a", TestContext.Current.CancellationToken));
+        Assert.True(await factory.SwitchModelAsync("copilot/a", TestContext.Current.CancellationToken));
         Assert.NotSame(first, factory.Agent);
     }
 
@@ -200,7 +200,7 @@ public class RuntimeModelSettingsTests
 
     [Theory]
     [InlineData("ollama-local/org/model", "org/model", true)]
-    [InlineData("ollama-local/org/model", "github/org/model", false)]
+    [InlineData("ollama-local/org/model", "copilot/org/model", false)]
     [InlineData("ollama-local/a", "A", false)]
     [InlineData(null, null, true)]
     public void IsSameModel_ComparesProviderAndModelId(string? active, string? requested, bool expected)
@@ -333,7 +333,7 @@ public class RuntimeModelSettingsTests
         manager.Show();
         Assert.Contains("1,000,000 (default)", console.Output, StringComparison.Ordinal);
 
-        settings.SetModel("github/gpt-4.1", "github/gpt-4.1");
+        settings.SetModel("ollama-cloud/gpt-4.1", "ollama-cloud/gpt-4.1");
         settings.SetReasoning(ReasoningEffortLevel.ExtraHigh);
         settings.SetContextWindow(200_000);
         manager.MarkLive("model.name");
@@ -342,15 +342,15 @@ public class RuntimeModelSettingsTests
         manager.Show();
         manager.Save(null);
 
-        Assert.Contains("github/gpt-4.1", console.Output, StringComparison.Ordinal);
+        Assert.Contains("ollama-cloud/gpt-4.1", console.Output, StringComparison.Ordinal);
         Assert.Contains("extra-high", console.Output, StringComparison.Ordinal);
         Assert.Contains("200,000", console.Output, StringComparison.Ordinal);
         Assert.Equal(3, CountOccurrences(console.Output, "repl"));
         var yaml = File.ReadAllText(configPath);
-        Assert.Contains("name: github/gpt-4.1", yaml, StringComparison.Ordinal);
+        Assert.Contains("name: ollama-cloud/gpt-4.1", yaml, StringComparison.Ordinal);
         Assert.Contains("reasoning: extra-high", yaml, StringComparison.Ordinal);
         var roundTripped = ConfigFile.Deserialize(yaml)!;
-        Assert.Equal("github/gpt-4.1", roundTripped.Model!.Name);
+        Assert.Equal("ollama-cloud/gpt-4.1", roundTripped.Model!.Name);
         Assert.Equal("extra-high", roundTripped.Model.Reasoning);
         Assert.Equal(ReasoningEffortLevel.ExtraHigh, CliOptions.Parse(["--reasoning", roundTripped.Model.Reasoning!, "chat"], null)!.ReasoningEffort);
     }
@@ -423,7 +423,7 @@ public class RuntimeModelSettingsTests
         var eventsPath = Path.Combine(active.Directory!, "events.jsonl");
 
         await manager.RecordSettingsChangeAsync("reasoning", "high", "low", TestContext.Current.CancellationToken);
-        await manager.RecordSettingsChangeAsync("model", "copilot/test", "github/gpt-4.1", TestContext.Current.CancellationToken);
+        await manager.RecordSettingsChangeAsync("model", "copilot/test", "ollama-cloud/gpt-4.1", TestContext.Current.CancellationToken);
 
         // Session creation writes its own lifecycle rows; only the settings rows matter here.
         var records = File.ReadAllLines(eventsPath)
@@ -433,11 +433,11 @@ public class RuntimeModelSettingsTests
             .ToList();
         Assert.Equal(2, records.Count);
         Assert.Equal("reasoning: high → low", records[0].Detail);
-        Assert.Equal("model: copilot/test → github/gpt-4.1", records[1].Detail);
+        Assert.Equal("model: copilot/test → ollama-cloud/gpt-4.1", records[1].Detail);
         Assert.Equal(active.Session.SessionId, records[0].SessionId);
         var manifest = JsonSerializer.Deserialize<SessionManifest>(
             File.ReadAllText(Path.Combine(active.Directory!, "session.json")), SessionJson.Options)!;
-        Assert.Equal("github/gpt-4.1", manifest.Model);
+        Assert.Equal("ollama-cloud/gpt-4.1", manifest.Model);
     }
 
     [Fact]
@@ -503,11 +503,11 @@ public class RuntimeModelSettingsTests
         var ui = new ConsoleUi { RenderConsole = console };
         ui.ShowSessionStats(
             SharpCoder.AgentSession.Create("stats"),
-            model: "github/gpt-4.1",
+            model: "ollama-cloud/gpt-4.1",
             reasoning: "provider default");
 
         Assert.Contains("Model", console.Output, StringComparison.Ordinal);
-        Assert.Contains("github/gpt-4.1", console.Output, StringComparison.Ordinal);
+        Assert.Contains("ollama-cloud/gpt-4.1", console.Output, StringComparison.Ordinal);
         Assert.Contains("provider default", console.Output, StringComparison.Ordinal);
     }
 

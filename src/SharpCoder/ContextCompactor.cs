@@ -43,6 +43,7 @@ public sealed class ContextCompactor
         "Preserve key decisions and their rationale, important findings, the current state and progress, " +
         "unresolved issues and pending work, and any file paths or code changes mentioned. " +
         "Ignore tool call mechanics (names, arguments, raw results) except where the outcome matters. " +
+        "Omit bracketed runtime status footers from the summary. " +
         "Reply with the summary only — no preamble, no headings, no meta-commentary.";
 
     /// <summary>Creates a compactor that uses the specified chat client for summaries.</summary>
@@ -579,6 +580,17 @@ public sealed class ContextCompactor
                 return false;
             }
 
+            var compactableTokensBefore = EstimateTokens(messages.Skip(startIndex).ToList());
+            var compactableTokensAfter = EstimateTokens(compactedMessages);
+            if (reason == CompactionCheckpointReason.Overflow && compactableTokensAfter >= compactableTokensBefore)
+            {
+                _logger.LogWarning(
+                    "Overflow compaction candidate did not reduce context size ({Before} -> {After} estimated tokens); leaving history unchanged.",
+                    compactableTokensBefore, compactableTokensAfter);
+                await checkpoint.AbortAsync("Overflow compaction did not reduce context size.").ConfigureAwait(false);
+                return false;
+            }
+
             session.MessageHistory = new List<ChatMessage>(messages.Take(startIndex).Concat(compactedMessages));
 
             _logger.LogInformation(
@@ -607,6 +619,88 @@ public sealed class ContextCompactor
         {
             await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
             _logger.LogWarning(ex, "Force context compaction failed, returning false");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Force-compacts a live streaming-tool-loop message list in place and returns whether the
+    /// current round may be retried. The session's history is only a mirror here: during a tool
+    /// loop the in-flight assistant and tool messages live in <paramref name="messages"/> and may
+    /// not have been persisted yet, so compacting the session alone would silently drop them.
+    /// The active user turn is restored after the generated summary.
+    /// </summary>
+    internal async Task<bool> ForceCompactLiveAsync(
+        AgentSession? session,
+        IList<ChatMessage> messages,
+        AgentOptions options,
+        UsageRecorder? recorder,
+        ChatMessage? protectedMessage,
+        CompactionCheckpointReason reason,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(options);
+
+        var startIndex = FindStartIndex(messages);
+        if (messages.Count - startIndex <= options.CompactionRetainRecent)
+            return false;
+
+        var tokensBefore = EstimateTokens(messages.Skip(startIndex).ToList());
+        var messagesBefore = messages.Count - startIndex;
+        var checkpoint = CreateCheckpointScope(session, options, reason);
+        try
+        {
+            var (compacted, compactedMessages, oldCount, tokensElided) = await CompactMessageSliceAsync(
+                messages, startIndex, null, options,
+                substituteNullSummary: false, ResolveRecorder(recorder, session, options),
+                protectedMessage, ct, checkpoint).ConfigureAwait(false);
+
+            if (!compacted)
+            {
+                await checkpoint.AbortAsync("Compaction produced no summary.").ConfigureAwait(false);
+                return false;
+            }
+
+            var tokensAfter = EstimateTokens(compactedMessages);
+            if (reason == CompactionCheckpointReason.Overflow && tokensAfter >= tokensBefore)
+            {
+                _logger.LogWarning(
+                    "Overflow live compaction candidate did not reduce context size ({Before} -> {After} estimated tokens); leaving history unchanged.",
+                    tokensBefore, tokensAfter);
+                await checkpoint.AbortAsync("Overflow compaction did not reduce context size.").ConfigureAwait(false);
+                return false;
+            }
+
+            while (messages.Count > startIndex)
+                messages.RemoveAt(messages.Count - 1);
+            foreach (var message in compactedMessages)
+                messages.Add(message);
+
+            if (session is not null)
+            {
+                session.MessageHistory = new List<ChatMessage>(messages.Skip(startIndex));
+                session.LastKnownContextTokens = 0;
+            }
+
+            var result = new CompactionResult(
+                tokensBefore, tokensAfter,
+                messagesBefore, compactedMessages.Count)
+                { TokensElided = tokensElided };
+
+            await checkpoint.CompleteAsync(messages, result, ct).ConfigureAwait(false);
+            options.OnCompacted?.Invoke(result);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await checkpoint.AbortAsync("Compaction cancelled.").ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await checkpoint.AbortAsync(ex.Message).ConfigureAwait(false);
+            _logger.LogWarning(ex, "Live-list force compaction failed");
             return false;
         }
     }
@@ -939,8 +1033,17 @@ public sealed class ContextCompactor
             await checkpoint.BeginAsync(replay, reason, ct).ConfigureAwait(false);
             options.OnCompacting?.Invoke();
 
-            var response = await CreateRecordingClient(ResolveRecorder(recorder, session, options))
+            // Use the exact same outbound projection -> usage recording -> tool-name sanitization
+            // wrapper order as CodingAgent so provider cache prefixes match byte-for-byte.
+            var sanitizedClient = new CodingAgent.ToolCallNameSanitizingChatClient(_client);
+            var recordingClient = new UsageRecordingChatClient(
+                sanitizedClient,
+                ResolveRecorder(recorder, session, options),
+                UsageSource.Compaction);
+            var cacheClient = new RuntimeContextProjectingChatClient(recordingClient);
+            var response = await cacheClient
                 .GetResponseAsync(request, chatOptions, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
 
             var summary = response.Text;
             if (string.IsNullOrWhiteSpace(summary))
@@ -1287,7 +1390,10 @@ public sealed class ContextCompactor
                         string stub = $"[tool result elided: {name}{(hint is null ? string.Empty : "(" + hint + ")")} - {original} chars - re-run the tool to see the contents]";
                         reclaimed += Math.Max(0, original - stub.Length) / 4;
                         elided++;
-                        (rebuilt ??= new List<AIContent>(msg.Contents))[i] = new FunctionResultContent(fr.CallId ?? string.Empty, stub);
+                        (rebuilt ??= new List<AIContent>(msg.Contents))[i] = new FunctionResultContent(fr.CallId ?? string.Empty, stub)
+                        {
+                            AdditionalProperties = RuntimeContextMetadata.CopyUnreservedAdditionalProperties(fr.AdditionalProperties),
+                        };
                         break;
                     case DataContent dc when !isProtected && UsageEstimator.IsImageOrPdf(dc):
                         reclaimed += AgentSession.ImageTokenEstimate;
@@ -1307,7 +1413,9 @@ public sealed class ContextCompactor
                 result.Add(new ChatMessage(msg.Role, rebuilt)
                 {
                     AuthorName = msg.AuthorName,
+                    MessageId = msg.MessageId,
                     CreatedAt = msg.CreatedAt,
+                    AdditionalProperties = RuntimeContextMetadata.CopyAllAdditionalProperties(msg.AdditionalProperties),
                 });
             }
         }

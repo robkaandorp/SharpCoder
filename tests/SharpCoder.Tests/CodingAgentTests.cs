@@ -150,9 +150,9 @@ public class CodingAgentTests
         var secondCallMessages = client.ReceivedMessages[1];
         Assert.Equal(4, secondCallMessages.Count);
         Assert.Equal(ChatRole.System, secondCallMessages[0].Role);
-        Assert.Equal("Turn 1", secondCallMessages[1].Text);    // history from call 1
+        RuntimeContextTestAssertions.AssertProjectedUserText(secondCallMessages[1].Text, "Turn 1"); // history from call 1
         Assert.Equal("OK", secondCallMessages[2].Text);         // response from call 1
-        Assert.Equal("Turn 2", secondCallMessages[3].Text);     // new user message
+        RuntimeContextTestAssertions.AssertProjectedUserText(secondCallMessages[3].Text, "Turn 2"); // new user message
     }
 
     [Fact]
@@ -313,9 +313,9 @@ public class CodingAgentTests
         var secondCallMessages = client.ReceivedMessages[1];
         Assert.Equal(4, secondCallMessages.Count);
         Assert.Equal(ChatRole.System, secondCallMessages[0].Role);
-        Assert.Equal("Turn 1", secondCallMessages[1].Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(secondCallMessages[1].Text, "Turn 1");
         Assert.Equal("OK", secondCallMessages[2].Text);
-        Assert.Equal("Turn 2", secondCallMessages[3].Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(secondCallMessages[3].Text, "Turn 2");
     }
 
     // ── ShowToolCallsInStream tests ──

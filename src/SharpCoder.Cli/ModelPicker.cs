@@ -54,17 +54,20 @@ internal sealed class ModelPicker : IModelPicker
     private readonly IReplKeySource _keys;
     private readonly Action<bool>? _setTreatControlCAsInput;
     private readonly Func<bool> _isTerminal;
+    private readonly InputOwnershipGate? _inputOwnership;
 
     public ModelPicker(
         ConsoleUi ui,
         IReplKeySource keys,
         Action<bool>? setTreatControlCAsInput = null,
-        Func<bool>? isTerminal = null)
+        Func<bool>? isTerminal = null,
+        InputOwnershipGate? inputOwnership = null)
     {
         _ui = ui;
         _keys = keys;
         _setTreatControlCAsInput = setTreatControlCAsInput;
         _isTerminal = isTerminal ?? (() => true);
+        _inputOwnership = inputOwnership ?? ui.InputOwnership;
     }
 
     public bool CanOpen =>
@@ -106,6 +109,7 @@ internal sealed class ModelPicker : IModelPicker
         var regionRows = ModelPickerView.RegionRows(windowRows);
         var began = false;
         _setTreatControlCAsInput?.Invoke(true);
+        using var inputLease = _inputOwnership?.EnterForeground();
         try
         {
             _ui.BeginPickerRegion(render());

@@ -158,8 +158,8 @@ public class AgentFactoryWebToolsTests
         Assert.Equal(1, handler.SendCount);
         Assert.Equal("Bearer rotated-key", handler.Requests[0].Authorization);
         Assert.Equal(2, client.ToolResults.Count);
-        Assert.Equal("No results found.", client.ToolResults[0]);
-        Assert.Equal(WebToolErrorMessages.CredentialUnavailable, client.ToolResults[1]);
+        AssertProjectedToolResult(client.ToolResults[0], "No results found.");
+        AssertProjectedToolResult(client.ToolResults[1], WebToolErrorMessages.CredentialUnavailable);
 
         key = " ";
         using var bundle = OllamaWebToolBundle.Create(() => key, OllamaWebToolBundle.DefaultBaseUri, handler);
@@ -346,5 +346,13 @@ public class AgentFactoryWebToolsTests
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
             };
         }
+    }
+
+    private static void AssertProjectedToolResult(string actual, string expectedPayload)
+    {
+        var idx = actual.LastIndexOf("\n[took ", StringComparison.Ordinal);
+        Assert.True(idx >= 0, $"Expected projected runtime footer in tool result: {actual}");
+        Assert.Equal(expectedPayload, actual[..idx]);
+        Assert.EndsWith("]", actual[(idx + 1)..], StringComparison.Ordinal);
     }
 }

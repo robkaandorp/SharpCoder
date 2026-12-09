@@ -64,24 +64,6 @@ public static class ChatClientFactory
     }
 
     /// <summary>
-    /// Resolves the token to use for the GitHub Models provider: the first non-whitespace of the
-    /// <c>GH_TOKEN</c> → <c>GITHUB_TOKEN</c> environment variables. Whitespace is treated as
-    /// absent, so a whitespace value never suppresses a later valid value. Unlike
-    /// <see cref="ResolveCopilotToken"/>, the stored OAuth token does <b>not</b> participate.
-    /// </summary>
-    /// <returns>The first non-whitespace environment token, or <see langword="null"/> when both
-    /// variables are absent or whitespace.</returns>
-    internal static string? ResolveGitHubEnvToken()
-    {
-        var ghToken = Environment.GetEnvironmentVariable("GH_TOKEN");
-        if (!string.IsNullOrWhiteSpace(ghToken))
-            return ghToken;
-
-        var githubToken = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-        return string.IsNullOrWhiteSpace(githubToken) ? null : githubToken;
-    }
-
-    /// <summary>
     /// The Copilot API host used when no per-account endpoint is discovered:
     /// <c>https://api.githubcopilot.com</c>.
     /// </summary>
@@ -132,10 +114,6 @@ public static class ChatClientFactory
     /// </summary>
     /// <returns><see langword="true"/> when a non-whitespace Copilot token is available;
     /// <see langword="false"/> when all sources are absent or whitespace.</returns>
-    /// <remarks>
-    /// This is intentionally Copilot-only: the GitHub Models branch keeps its own internal
-    /// resolver (<see cref="ResolveGitHubEnvToken"/>) and is not surfaced here.
-    /// </remarks>
     public static bool IsTokenAvailable() => ResolveCopilotToken() != null;
 
     /// <summary>
@@ -409,7 +387,7 @@ public static class ChatClientFactory
     /// <see cref="UsageDetails.CachedInputTokenCount"/> by default. No opt-in or opt-out is provided:
     /// the bridge only observes responses and does not add anything to the request body.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">Thrown when the selected Ollama Cloud provider lacks <c>OLLAMA_API_KEY</c>, the GitHub provider has no non-whitespace <c>GH_TOKEN</c>/<c>GITHUB_TOKEN</c>, the Copilot provider has no non-whitespace OAuth token or <c>GH_TOKEN</c>/<c>GITHUB_TOKEN</c>, or the resolved provider is unknown.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when the selected Ollama Cloud provider lacks <c>OLLAMA_API_KEY</c>, the Copilot provider has no non-whitespace OAuth token or <c>GH_TOKEN</c>/<c>GITHUB_TOKEN</c>, or the resolved provider is unknown.</exception>
     public static IChatClient Create(string? modelOverride = null)
     {
         var (provider, model) = ParseProviderAndModel(modelOverride);
@@ -477,25 +455,6 @@ public static class ChatClientFactory
                         new OllamaExtraHighReasoningClient(ollamaClient, httpClient), cachedUsageStore);
                 }
 
-            case "github":
-                {
-                    var token = ResolveGitHubEnvToken();
-                    if (token is null) throw new InvalidOperationException("GH_TOKEN or GITHUB_TOKEN is required for github provider");
-
-                    model ??= GetDefaultModel("github")!;
-
-                    var openAiClient = new OpenAIClient(
-                        new ApiKeyCredential(token),
-                        new OpenAIClientOptions { Endpoint = new Uri("https://models.github.ai") }
-                    );
-
-                    // GitHub Models does not accept a reasoning effort above "high"; clamp the
-                    // internal ExtraHigh level at the provider boundary. The wrapper owns the
-                    // inner client's disposal.
-                    return new ReasoningEffortClampingClient(
-                        openAiClient.GetChatClient(model).AsIChatClient(), ReasoningEffort.High);
-                }
-
             case "copilot":
                 return CreateCopilotClient(model ?? GetDefaultModel("copilot")!);
 
@@ -506,17 +465,16 @@ public static class ChatClientFactory
 
     /// <summary>
     /// The model <see cref="Create"/> uses for <paramref name="provider"/> when none is given: the
-    /// provider's environment variable (<c>COPILOT_MODEL</c>, <c>OLLAMA_MODEL</c>, <c>GITHUB_MODEL</c>)
+    /// provider's environment variable (<c>COPILOT_MODEL</c>, <c>OLLAMA_MODEL</c>)
     /// or its built-in default. <see cref="Create"/> itself uses this method, so the two cannot drift.
     /// </summary>
-    /// <param name="provider"><c>copilot</c>, <c>ollama-cloud</c>, <c>ollama-local</c> or <c>github</c> (case-insensitive).</param>
+    /// <param name="provider"><c>copilot</c>, <c>ollama-cloud</c> or <c>ollama-local</c> (case-insensitive).</param>
     /// <returns>The effective default model id, or <see langword="null"/> for an unknown provider.</returns>
     public static string? GetDefaultModel(string? provider) => provider?.ToLowerInvariant() switch
     {
         "copilot" => Environment.GetEnvironmentVariable("COPILOT_MODEL") ?? "claude-sonnet-4.6",
         "ollama-cloud" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "gpt-oss:120b",
         "ollama-local" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "llama3",
-        "github" => Environment.GetEnvironmentVariable("GITHUB_MODEL") ?? "openai/gpt-4.1",
         _ => null,
     };
 
@@ -542,7 +500,7 @@ public static class ChatClientFactory
         var prefix = modelOverride.Substring(0, slashIndex).ToLowerInvariant();
 
         // Only treat as provider prefix if it matches a known provider.
-        if (prefix is "copilot" or "ollama-cloud" or "ollama-local" or "github")
+        if (prefix is "copilot" or "ollama-cloud" or "ollama-local")
             return (prefix, modelOverride.Substring(slashIndex + 1));
 
         return (defaultProvider, modelOverride);
@@ -574,7 +532,7 @@ public static class ChatClientFactory
 
     /// <summary>
     /// Reports whether <see cref="ListModelsAsync"/> can run for a provider: it has a model list and
-    /// its credentials are present. <c>github</c> (retired) and unknown providers return
+    /// its credentials are present. Unknown providers return
     /// <see langword="false"/>; <c>ollama-local</c> needs no credential.
     /// </summary>
     /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
@@ -584,8 +542,8 @@ public static class ChatClientFactory
     /// <summary>
     /// Reports whether the user has set a provider up, so a tool that lists every provider can skip the
     /// others without waiting for a request to fail: a Copilot token, <c>OLLAMA_API_KEY</c> for
-    /// <c>ollama-cloud</c>, or an explicit <c>OLLAMA_URL</c> for <c>ollama-local</c>. <c>github</c> and
-    /// unknown providers return <see langword="false"/>. No I/O is performed.
+    /// <c>ollama-cloud</c>, or an explicit <c>OLLAMA_URL</c> for <c>ollama-local</c>. Unknown
+    /// providers return <see langword="false"/>. No I/O is performed.
     /// </summary>
     /// <param name="provider">Provider name, or <see langword="null"/> for the <c>LLM_PROVIDER</c> default.</param>
     /// <returns><see langword="true"/> when the provider's credentials or endpoint are configured.</returns>
@@ -610,7 +568,7 @@ public static class ChatClientFactory
     /// <param name="refresh"><see langword="true"/> bypasses the 10-minute in-memory cache.</param>
     /// <param name="cancellationToken">Cancels the request; a cancelled request is not cached.</param>
     /// <returns>The models in provider order.</returns>
-    /// <exception cref="InvalidOperationException">The provider is unknown or retired (<c>github</c>), or its credentials are missing (same wording as <see cref="Create"/>).</exception>
+    /// <exception cref="InvalidOperationException">The provider is unknown, or its credentials are missing (same wording as <see cref="Create"/>).</exception>
     /// <exception cref="HttpRequestException">The request failed; the message is a short reason without response body or credentials.</exception>
     /// <exception cref="TimeoutException">The request exceeded its 10-second deadline.</exception>
     public static Task<IReadOnlyList<ProviderModelInfo>> ListModelsAsync(

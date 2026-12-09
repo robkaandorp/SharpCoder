@@ -73,20 +73,24 @@ public sealed class ChatClientFactoryTests
 
     #endregion
 
-    #region github/ prefix — extracts "github" provider and bare model name
+    #region github/ prefix — the retired GitHub Models provider is no longer recognised
 
     /// <summary>
-    /// When the model string begins with the "github/" prefix,
-    /// <see cref="ChatClientFactory.ParseProviderAndModel"/> must return
-    /// provider "github" and the model name that follows the slash.
+    /// The GitHub Models provider was removed, so "github/" is not a provider prefix any more:
+    /// <see cref="ChatClientFactory.ParseProviderAndModel"/> returns the default provider and the
+    /// whole string as the model, and <see cref="ChatClientFactory.Create"/> never builds a client
+    /// for a "github" provider.
     /// </summary>
     [Fact]
-    public void ParseProviderAndModel_GithubPrefix_ReturnsGithubProviderAndModel()
+    public void ParseProviderAndModel_GithubPrefix_IsNotAProviderPrefix()
     {
+        var expectedProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER")?.ToLowerInvariant() ?? "copilot";
+
         var (provider, model) = ChatClientFactory.ParseProviderAndModel("github/openai/gpt-4.1");
 
-        Assert.Equal("github", provider);
-        Assert.Equal("openai/gpt-4.1", model);
+        Assert.Equal(expectedProvider, provider);
+        Assert.Equal("github/openai/gpt-4.1", model);
+        Assert.Null(ChatClientFactory.GetDefaultModel("github"));
     }
 
     #endregion

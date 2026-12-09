@@ -29,7 +29,7 @@ internal static class StartupErrorHints
         if (Contains(message, "OLLAMA_API_KEY"))
             return "Set OLLAMA_API_KEY in the environment or --env <file> (or choose a different --model provider).";
         if (Contains(message, "GH_TOKEN") || Contains(message, "GITHUB_TOKEN"))
-            return "Set GH_TOKEN or GITHUB_TOKEN in the environment or --env <file> for the copilot/github providers (or choose a different --model).";
+            return "Set GH_TOKEN or GITHUB_TOKEN in the environment or --env <file> for the copilot provider (or choose a different --model).";
         if (Contains(message, "OLLAMA_URL"))
             return "Check OLLAMA_URL in the environment or --env <file> (default: http://localhost:11434).";
 

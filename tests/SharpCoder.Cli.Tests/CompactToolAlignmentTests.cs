@@ -204,6 +204,21 @@ public class CompactToolAlignmentTests
     }
 
     [Fact]
+    public void ControlCharacters_AreStrippedFromMarkupAndTransientAnsi()
+    {
+        var subject = CompactSubject.Plain("before\u001b[31m after\u0007");
+        var summary = CompactLineLayout.Build(
+            "✓", "Sub-Agent Start", subject, "1s", "1s", 80,
+            statusMarkup: "[green]✓[/]", statusAnsi: "\x1b[32m✓\x1b[0m");
+
+        Assert.DoesNotContain("\u001b[31m", summary.Ansi, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u0007", summary.Ansi, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u0007", summary.Markup, StringComparison.Ordinal);
+        Assert.Contains("before", summary.Plain, StringComparison.Ordinal);
+        Assert.Contains("after", summary.Plain, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BracketsInFilename_AreEscapedAndAlignmentIsPreserved()
     {
         var console = TestConsoleFactory.Create(width: 80);

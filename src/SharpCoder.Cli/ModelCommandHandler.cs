@@ -50,7 +50,7 @@ internal sealed class ModelCommandHandler(
     /// <summary>Deadline of the lookups made around <c>/model</c> and <c>/reasoning</c>; tests shorten it.</summary>
     internal static TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
-    private static readonly string[] ProviderNames = ["copilot", "ollama-cloud", "ollama-local", "github"];
+    private static readonly string[] ProviderNames = ["copilot", "ollama-cloud", "ollama-local"];
 
     /// <summary>The providers with a model list, in the order a bare <c>/models</c> shows them.</summary>
     private static readonly string[] ListableProviders = ["copilot", "ollama-cloud", "ollama-local"];
@@ -296,13 +296,6 @@ internal sealed class ModelCommandHandler(
         else
             (providers, notConfigured) = SelectProviders(active);
 
-        if (providers.Count == 1 && providers[0] == "github")
-        {
-            _ui.Error(ProviderModelCatalogMessages.GithubRetired);
-            return;
-        }
-
-        providers.RemoveAll(p => p == "github");
         var fetched = await Task.WhenAll(providers.Select(p => FetchAsync(p, refresh, ct))).ConfigureAwait(false);
 
         var withoutMatch = new List<string>();
@@ -380,14 +373,7 @@ internal sealed class ModelCommandHandler(
     {
         var picker = _picker!;
         var (active, activeModel) = ActiveProviderAndModel();
-        var (selected, _) = active == "github" ? ([], []) : SelectProviders(active);
-        selected.RemoveAll(p => p == "github");
-        if (selected.Count == 0)
-        {
-            ShowModel();
-            _ui.Info(ProviderModelCatalogMessages.GithubRetired);
-            return;
-        }
+        var (selected, _) = SelectProviders(active);
 
         _ui.Info("fetching models…");
         var fetched = await Task.WhenAll(selected.Select(p => FetchAsync(p, refresh: false, ct))).ConfigureAwait(false);
@@ -555,12 +541,6 @@ internal sealed class ModelCommandHandler(
         if (string.IsNullOrWhiteSpace(parsed))
             return true;
 
-        if (provider == "github")
-        {
-            _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' (the github provider has no model list); switching anyway.");
-            return true;
-        }
-
         // Missing credentials (and a catalog that is not wired) are reported by the switch itself.
         if (!_catalog.CanList(provider))
             return true;
@@ -723,11 +703,4 @@ internal sealed class ModelCommandHandler(
 
     private static bool IsRecoverable(Exception ex)
         => SessionCommandErrors.IsRecoverable(ex) || ex is HttpRequestException or TimeoutException;
-}
-
-/// <summary>Fixed wording shared by the model-list commands.</summary>
-internal static class ProviderModelCatalogMessages
-{
-    /// <summary>GitHub Models (provider <c>github</c>) no longer exists; there is nothing to list.</summary>
-    public const string GithubRetired = "the github provider (GitHub Models) was retired on 2026-07-30 and has no model list.";
 }

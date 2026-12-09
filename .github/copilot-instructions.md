@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,783 passed, 0 failed, 0 skipped (1,023 core, 602 provider, 1,158 CLI). To run a targeted class:
+2,799 passed, 0 failed, 0 skipped (1,023 core, 583 provider, 1,193 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -131,6 +131,27 @@ description in sync; never expose a model-controlled bypass.
   local `.git/config` auditing and disabled repo hooks; and `NuGetAuthProxy`
   must stay strictly `GET`/`HEAD`-only with domain-scoped host credentials and
   cross-origin redirect `Authorization` stripping.
+- **Sub-agents are flat and child-safe:** core `SharpCoder.SubAgents` supports
+  per-model `SubAgentModelInfo.ReasoningEffort`/`MaxSteps`/`CompactionRetainTokens`
+  (applied only when set; `ContextWindow` sets the child window), `CancelAsync` +
+  the reserved `cancel_sub_agent` tool, opt-in `AutoLoadWorkspaceInstructions`
+  (default false), `CustomInstructions`, and `ChildCustomToolsFactory` validated
+  by `CodingAgent.ThrowOnReservedToolNames`; `ToolAuthorizationContext.SubAgentId`
+  is separate from `ToolAuthorizationCorrelationId`, which must never change.
+  In `SharpCoder.Cli`, YAML `sub-agents:` (runtime limits + `models:` profiles
+  with optional `id` defaulting to `name`) auto-enables sub-agents;
+  `--sub-agents`/`--no-sub-agents` are last-wins and `/config save` must preserve
+  the model catalog. Children receive parent-capped built-in tools plus
+  `SessionArtifactTools` read-only tools, with artifact writes only when child
+  writes are enabled and `--read-only` is false; **never** expose `ask_user`,
+  host `git_*`, `web_*`, or nested sub-agent tools to children. Startup
+  sub-agent model validation uses the shared `IModelCatalog` and always fails
+  open (warnings only); the main model check stays fail-closed. CLI-only
+  `SubAgentTracker`, `SubAgentToolDisplay`, `SubAgentCommandHandler` and
+  `SessionManager.RecordSubAgentEventAsync` own compact rendering, the status-bar
+  running count, `/subagents`, and bounded `sub_agent_started`/`completed` rows;
+  `AgentFactory` keeps `DefaultClient = null` with per-run `ClientFactory`
+  clients and re-subscribes `SubAgentChanged` across `/model` switches.
 - **All projects target `net11.0`** and use the .NET 11 SDK. Do not reintroduce
   `netstandard2.1`, `net10.0`, or multi-targeting without an explicit request.
   Keep the public API source-compatible where practical, but the package now
@@ -274,8 +295,7 @@ description in sync; never expose a model-controlled bypass.
   list proves absent or non-chat is refused (`/model`) or exits 1 (startup). The startup check
   (`AgentFactory.CheckStartupModelAsync`) runs *before* the container sandbox starts; the
   sandbox still fails closed before the client is built and before any model turn. Test seams
-  default to `NullModelCatalog` so tests never touch the network. The `github` provider has no
-  list.
+  default to `NullModelCatalog` so tests never touch the network.
 - **The model picker is a chooser only:** a bare `/model` opens `ModelPicker` (pure state in
   `ModelPickerModel`/`ReasoningStepModel`, pure lines in `ModelPickerView`) only when
   `IModelPicker.CanOpen` (interactive ANSI terminal, not raw or redirected, at least 40×12) and a
@@ -291,6 +311,26 @@ description in sync; never expose a model-controlled bypass.
   Every line is clipped to the cell width and remote strings are sanitized, because lines are raw ANSI.
   A provider whose list reports `ProviderModelInfo.Vendor` (Copilot) gets one vendor level in the tree
   (sorted, models with none under `Other`); providers with no vendor data stay flat.
+- **Structured user question tools (`ask_user`) are CLI-only:** `UserQuestionTools` registers
+  `ask_user` (`confirm`, `single_select`, `multi_select`, `text`) via `AgentOptions.CustomTools`
+  only when `IUserQuestionPrompter.IsAvailable` (interactive non-redirected stdin/stdout and not
+  `--raw`, in both `chat` and `run`, including `--read-only` and `--no-session-history`);
+  non-interactive/redirected/`--raw` runs omit the tool and its custom instructions completely,
+  sub-agents never inherit `CustomTools`, and `ask_user` must stay out of
+  `ToolAuthorizationPolicy.SensitiveTools`. `TerminalQuestionPrompter` serializes prompts behind
+  a `SemaphoreSlim`, pauses/resumes turn status via `BeginInteractivePromptAction`/
+  `EndInteractivePromptAction`, renders the amber double-bordered Markdown `Panel` via
+  `SpectreWidgets` + `MarkdownRenderer.ToRenderable`, shares the REPL's single
+  `ConsoleReplKeySource`, paints the interactive selector via `BeginPickerRegion`/
+  `RepaintPickerRegion`/`ClearPickerRegion` (no `DECSTBM`, no `AnsiConsole.Ask`/`Confirm`/`Prompt`),
+  enables `Console.TreatControlCAsInput` (and bracketed paste for text/`Other…`) only while reading
+  keys and restores everything plus erases the region in `finally`, maps `Esc` to question
+  cancellation (`{"status":"cancelled"}`) and `Ctrl+C` to turn cancellation
+  (`OperationCanceledException`), falls back to plain line/key I/O on narrow or non-ANSI
+  interactive TTYs, attaches compact summary metadata via `UserQuestionRenderFactsStore`
+  (`ConditionalWeakTable<ToolCallUpdate, UserQuestionRenderFacts>`) without modifying core
+  `ToolCallFacts`, and appends bounded sanitized `user_question` rows via
+  `SessionManager.RecordUserQuestionAsync`.
 - **Agent runs use their own SharpCoder home:** when this coding agent (or any
   nested `SharpCoder.Cli` / `sharpcoder` invocation it starts for testing or
   demos) launches the CLI, always pass `--home` with a dedicated agent-only
@@ -362,6 +402,7 @@ description in sync; never expose a model-controlled bypass.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
+  The full suite is 2,939 tests (1,054 core, 583 provider, 1,302 CLI).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in

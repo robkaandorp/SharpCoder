@@ -35,7 +35,14 @@ public sealed class AgentOptions
         }
     }
 
-    /// <summary>Approximate tool-call budget; enforcement depends on the execution path. The streaming tool path checks the budget between model rounds but processes each round's full tool-call batch, so it can run beyond the configured value. Defaults to 25; reaching the path's limit returns a result with status <c>MaxStepsReached</c>.</summary>
+    /// <summary>
+    /// Tool-call budget for the execution; enforcement depends on the execution path.
+    /// The manual streaming tool loop (<see cref="ShowToolCallsInStream"/>) enforces <c>MaxSteps</c>
+    /// per tool call without executing calls beyond the budget, then allows a final tool-free answer round;
+    /// the <c>FunctionInvokingChatClient</c> path applies <c>MaxSteps</c> as <c>MaximumIterationsPerRequest</c>
+    /// (up to <c>MaxSteps</c> SDK tool rounds plus a final model request).
+    /// Defaults to 25; reaching the path's limit returns a result with status <c>MaxStepsReached</c>.
+    /// </summary>
     public int MaxSteps { get; set; } = 25;
 
     /// <summary>
@@ -239,6 +246,23 @@ public sealed class AgentOptions
     public ILogger Logger { get; set; } = NullLogger.Instance;
 
     /// <summary>
+    /// Clock and monotonic timestamp source used for runtime context (wall-clock timestamps,
+    /// turn/tool durations, and sub-agent timeout enforcement/timing). Captured once when each
+    /// <see cref="CodingAgent"/> is constructed. Defaults to <see cref="System.TimeProvider.System"/>.
+    /// </summary>
+    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>
+    /// Internal sub-agent execution timeout budget surfaced in the child's runtime context footers.
+    /// </summary>
+    internal TimeSpan? ExecutionTimeout { get; set; }
+
+    /// <summary>
+    /// Internal monotonic timestamp captured when the sub-agent's timeout cancellation source was armed.
+    /// </summary>
+    internal long? ExecutionTimeoutStartTimestamp { get; set; }
+
+    /// <summary>
     /// Optional callback invoked exactly once for every model call the agent records, as soon as
     /// that call ends — however it ends (a completed response, a failure, or a stream disposed
     /// early; a call that reported no usage arrives with zero tokens). Use it to report usage live.
@@ -295,8 +319,11 @@ public sealed class AgentOptions
     /// does not run and the model receives a fixed refusal that never contains the exception's type,
     /// message, or stack trace — on both the manual streaming tool loop and the
     /// <c>FunctionInvokingChatClient</c> path (which is configured with
-    /// <c>IncludeDetailedErrors = true</c>). An <see cref="OperationCanceledException"/> is
-    /// cancellation, not a fault, and propagates as cancellation. The caller's
+    /// <c>IncludeDetailedErrors = true</c>). Genuine invocation cancellation (an
+    /// <see cref="OperationCanceledException"/> when the caller's token is cancelled) propagates
+    /// as cancellation; a callback-local <see cref="OperationCanceledException"/> thrown while the
+    /// caller's token is still live fails closed with the same fixed refusal so no private
+    /// cancellation message is disclosed to the model. The caller's
     /// <see cref="System.Threading.CancellationToken"/> is passed to the callback and, on allow, to
     /// the tool unchanged.
     /// </para>
@@ -344,6 +371,14 @@ public sealed class AgentOptions
     public string? ToolAuthorizationCorrelationId { get; set; }
 
     /// <summary>
+    /// Internal sub-agent identity stamped into <see cref="ToolAuthorizationContext.SubAgentId"/>
+    /// for child tool calls. The parent agent leaves this null; <c>SubAgentManager</c> sets it on
+    /// each child's options. It is deliberately separate from
+    /// <see cref="ToolAuthorizationCorrelationId"/>, which is preserved for the whole agent family.
+    /// </summary>
+    internal string? ToolAuthorizationSubAgentId { get; set; }
+
+    /// <summary>
     /// Optional reasoning effort level for models that support extended thinking.
     /// When set, the model will adjust its reasoning depth accordingly.
     /// When <c>null</c>, no reasoning configuration is sent (provider default).
@@ -378,6 +413,28 @@ public sealed class AgentOptions
     /// </para>
     /// </summary>
     public bool EmitStructuredToolUpdates { get; set; }
+
+    /// <summary>
+    /// Internal compatibility switch for host-managed sub-agents: rethrow
+    /// <see cref="NotImplementedException"/>/<see cref="NotSupportedException"/> from a streaming
+    /// model call instead of converting it into an <c>Error</c> result. The sub-agent runtime uses
+    /// this to detect legacy clients that only implement non-streaming chat and retry them through
+    /// the non-streaming path. Never exposed in the CLI; default false.
+    /// </summary>
+    internal bool RethrowStreamingNotImplemented { get; set; }
+
+    /// <summary>
+    /// Host hint: an explicit retain-token budget was configured, so compaction must use the
+    /// bounded summary/tail strategy even when the compactor shares the agent's client.
+    /// Cache-replay compaction cannot honor a token-budgeted tail. Defaults to false.
+    /// </summary>
+    /// <remarks>
+    /// The library itself does not set this automatically because <see cref="CompactionRetainTokens"/>
+    /// always has a default value. Hosts that expose a per-model/per-run retain override set it only
+    /// when the user actually configured one. Sub-agents also set it for their child options when
+    /// the selected model profile supplies <c>SubAgentModelInfo.CompactionRetainTokens</c>.
+    /// </remarks>
+    public bool ForceBoundedCompaction { get; set; }
 
     /// <summary>
     /// Optional <see cref="IChatClient"/> to use for context compaction summaries.

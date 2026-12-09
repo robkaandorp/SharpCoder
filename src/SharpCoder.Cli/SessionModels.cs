@@ -96,6 +96,9 @@ internal sealed class SessionLockInfo
     /// <summary>PID plus process-start timestamp; distinguishes a reused PID.</summary>
     public string ProcessStartToken { get; set; } = string.Empty;
 
+    /// <summary>Per-acquisition unique token; prevents rollback or disposal from deleting another owner's lock.</summary>
+    public string? LockToken { get; set; }
+
     public DateTimeOffset ProcessStartedAt { get; set; }
 
     public DateTimeOffset AcquiredAt { get; set; }

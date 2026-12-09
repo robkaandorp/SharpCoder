@@ -63,12 +63,27 @@ public class SubAgentToolsTests
             ReceivedMessages.Add(messages.ToList());
             LastOptions = options;
             CallCount++;
+
+            if (_gate is not null)
+            {
+                var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (cancellationToken.Register(() => cancelTcs.TrySetResult(true)))
+                {
+                    await Task.WhenAny(_gate.Task, cancelTcs.Task).ConfigureAwait(false);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             await Task.Yield();
             yield return new ChatResponseUpdate
             {
                 Role = ChatRole.Assistant,
                 Contents = [new TextContent(_response)],
                 FinishReason = ChatFinishReason.Stop
+            };
+            yield return new ChatResponseUpdate
+            {
+                Contents = [new UsageContent(new UsageDetails { InputTokenCount = 11, OutputTokenCount = 7 })]
             };
         }
 
@@ -1031,7 +1046,8 @@ public class SubAgentToolsTests
         // them. The await-only schema (input_tokens/output_tokens, which the status tool
         // never emits) is additionally required.
         var awaitResults = script.ResultsFor("await_sub_agents");
-        var awaitJson = Assert.Single(awaitResults);
+        var awaitWire = Assert.Single(awaitResults);
+        var awaitJson = RuntimeContextTestAssertions.ExtractToolPayloadAndAssertFooter(awaitWire);
         using (var doc = JsonDocument.Parse(awaitJson))
         {
             Assert.Equal(JsonValueKind.Array, doc.RootElement.ValueKind);
@@ -1042,6 +1058,8 @@ public class SubAgentToolsTests
                 "The await_sub_agents payload must contain input_tokens.");
             Assert.True(item.TryGetProperty("output_tokens", out _),
                 "The await_sub_agents payload must contain output_tokens.");
+            Assert.True(item.TryGetProperty("elapsed", out var awaitElapsedProp) && awaitElapsedProp.ValueKind == JsonValueKind.String,
+                "The await_sub_agents payload must contain elapsed.");
             Assert.Equal("sub-1", item.GetProperty("id").GetString());
             Assert.Equal("Completed", item.GetProperty("status").GetString());
             // A missing/null "summary" fails here rather than passing via another payload.
@@ -1053,7 +1071,8 @@ public class SubAgentToolsTests
 
         // ---- get_sub_agent_status, asserted SEPARATELY and attributed too ----
         var statusResults = script.ResultsFor("get_sub_agent_status");
-        var statusJson = Assert.Single(statusResults);
+        var statusWire = Assert.Single(statusResults);
+        var statusJson = RuntimeContextTestAssertions.ExtractToolPayloadAndAssertFooter(statusWire);
         Assert.NotEqual(awaitJson, statusJson); // provably two distinct payloads
         using (var doc = JsonDocument.Parse(statusJson))
         {
@@ -1062,6 +1081,8 @@ public class SubAgentToolsTests
             Assert.Equal("sub-1", item.GetProperty("id").GetString());
             Assert.Equal("Completed", item.GetProperty("status").GetString());
             Assert.True(item.TryGetProperty("started_at", out _));
+            Assert.True(item.TryGetProperty("elapsed", out var statusElapsedProp) && statusElapsedProp.ValueKind == JsonValueKind.String,
+                "The get_sub_agent_status payload must contain elapsed.");
             Assert.Equal(payload, item.GetProperty("summary").GetString());
         }
 
@@ -1095,7 +1116,8 @@ public class SubAgentToolsTests
         var result = await agent.ExecuteAsync("delegate", TestContext.Current.CancellationToken);
 
         Assert.Equal("Success", result.Status);
-        var awaitJson = Assert.Single(script.ToolResults, r => r.StartsWith('['));
+        var awaitWire = Assert.Single(script.ToolResults, r => r.StartsWith('['));
+        var awaitJson = RuntimeContextTestAssertions.ExtractToolPayloadAndAssertFooter(awaitWire);
         using var doc = JsonDocument.Parse(awaitJson);
         var item = doc.RootElement[0];
         Assert.Equal("Completed", item.GetProperty("status").GetString());

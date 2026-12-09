@@ -14,7 +14,11 @@ internal sealed class SessionCommandHandler(
     Func<char?>? readPruneKey = null,
     Func<bool>? canPromptInteractively = null,
     Func<AgentSession, CancellationToken, Task<bool>>? compactSession = null,
-    RuntimeModelSettings? settings = null)
+    RuntimeModelSettings? settings = null,
+    Func<CancellationToken, Task>? retireSubAgents = null,
+    Func<CancellationToken, Task>? rebindAgent = null,
+    InputOwnershipGate? inputOwnership = null,
+    Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? prepareRebind = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
@@ -25,6 +29,10 @@ internal sealed class SessionCommandHandler(
     private readonly Func<bool> _canPromptInteractively = canPromptInteractively ??
         (() => !Console.IsInputRedirected && !Console.IsOutputRedirected);
     private readonly Func<AgentSession, CancellationToken, Task<bool>>? _compactSession = compactSession;
+    private readonly Func<CancellationToken, Task>? _retireSubAgents = retireSubAgents;
+    private readonly Func<CancellationToken, Task>? _rebindAgent = rebindAgent;
+    private readonly InputOwnershipGate? _inputOwnership = inputOwnership;
+    private readonly Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? _prepareRebind = prepareRebind;
 
     private static char? ReadPruneKey(ConsoleUi ui)
     {
@@ -38,18 +46,144 @@ internal sealed class SessionCommandHandler(
         }
     }
 
+    /// <summary>
+    /// Ordered session transition used by /new, /fork and /session open. For /session open, the
+    /// destination and registry locks are acquired and the replacement agent is constructed BEFORE
+    /// children are retired or the active session changes, so any pre-commit failure leaves the
+    /// live session, its children and tracker untouched. Once the active session swaps, the
+    /// prebuilt replacement agent commits atomically and post-commit housekeeping runs non-fatally.
+    /// </summary>
+    private async Task SwitchActiveSessionAsync(
+        Action preflight,
+        Func<Action<ManagedSession>?, Task<ManagedSession>> switchAsync,
+        Action<ManagedSession> render,
+        CancellationToken ct,
+        Func<CancellationToken, Task<SessionManager.PreparedSessionSwitch>>? prepare = null,
+        Func<SessionManager.PreparedSessionSwitch, Action?, CancellationToken, Task<ManagedSession>>? commitPrepared = null)
+    {
+        // Validate the destination before touching running children: a missing session, a name
+        // collision or a same-session open must leave the current agent/manager untouched.
+        preflight();
+        ct.ThrowIfCancellationRequested();
+
+        SessionManager.PreparedSessionSwitch? prepared = null;
+        AgentFactory.PreparedAgentRebind? preparedAgent = null;
+        try
+        {
+            // Open targets are loaded and locked (along with workspaces.lock) before children are
+            // retired, so a destination or registry lock conflict leaves the current session intact.
+            if (prepare is not null)
+                prepared = await prepare(ct).ConfigureAwait(false);
+
+            // Construct the replacement agent BEFORE retiring children or swapping Active so any
+            // construction failure rolls back cleanly without disturbing running children or state.
+            if (_prepareRebind is not null)
+                preparedAgent = _prepareRebind(prepared?.Session);
+
+            // Quiesce children while the old lock is still owned. Their final usage is forwarded
+            // to the old in-memory session, so finalize only AFTER they have terminated.
+            await RetireBeforeSwitchAsync(ct).ConfigureAwait(false);
+            await FinalizeCurrentAsync(ct).ConfigureAwait(false);
+
+            ManagedSession switched;
+            if (prepared is not null)
+            {
+                switched = await commitPrepared!(
+                    prepared,
+                    () => preparedAgent?.Commit(prepared.Session),
+                    ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // Commit Active and the prebuilt replacement agent atomically inside the manager
+                // BEFORE any post-commit housekeeping runs.
+                switched = await switchAsync(committed => preparedAgent?.Commit(committed))
+                    .ConfigureAwait(false);
+                preparedAgent?.Commit(switched);
+            }
+
+            // Commit point has passed: do not honour cancellation during post-commit housekeeping.
+            if (preparedAgent is not null)
+                await preparedAgent.FinishHousekeepingAsync().ConfigureAwait(false);
+            else
+                await RebindAfterSwitchAsync(CancellationToken.None).ConfigureAwait(false);
+
+            render(switched);
+        }
+        finally
+        {
+            if (preparedAgent is not null)
+                await preparedAgent.DisposeAsync().ConfigureAwait(false);
+            // Committed switches transfer ownership to the active session; uncommitted ones
+            // release the destination and registry locks acquired during preparation.
+            prepared?.Dispose();
+        }
+    }
+
+    private async Task RetireBeforeSwitchAsync(CancellationToken ct)
+    {
+        if (_retireSubAgents is null)
+            return;
+        await _retireSubAgents(ct).ConfigureAwait(false);
+    }
+
+    private async Task RebindAfterSwitchAsync(CancellationToken ct)
+    {
+        if (_rebindAgent is null)
+            return;
+        await _rebindAgent(ct).ConfigureAwait(false);
+    }
+
+    private void ValidateOpenTarget(string name)
+    {
+        var requested = SessionNaming.ValidateExplicit(name);
+        var active = _sessions.Active;
+        if (active?.Manifest is { } manifest &&
+            string.Equals(manifest.Name, requested.Canonical, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Session '{requested.DisplayName}' is already active.");
+        }
+
+        var directory = WorkspacePaths.GetSessionDirectory(_sessions.SessionsPath, requested.Canonical);
+        if (!Directory.Exists(directory))
+            throw new InvalidOperationException(
+                $"Managed session '{requested.DisplayName}' was not found. " +
+                "Use /session list to see available sessions, or --new to start one.");
+    }
+
+    private void ValidateNewTarget(string? name)
+    {
+        if (name is null)
+            return;
+        var requested = SessionNaming.ValidateExplicit(name);
+        var directory = WorkspacePaths.GetSessionDirectory(_sessions.SessionsPath, requested.Canonical);
+        if (Directory.Exists(directory))
+            throw new InvalidOperationException(
+                $"Session '{requested.Canonical}' already exists. Use /session list to choose another name.");
+    }
+
+    private void ValidateForkTarget(string? name)
+    {
+        // The fork source is the active session; validate only the requested destination name.
+        if (_sessions.Active is null)
+            throw new InvalidOperationException("There is no managed session to fork.");
+        ValidateNewTarget(name);
+    }
+
+    private IDisposable? EnterInputOwnership(CancellationToken ct = default)
+        => _inputOwnership?.EnterForeground(ct);
+
     /// <summary>Starts a fresh managed session, optionally with a single-token name.</summary>
     public async Task HandleNewAsync(string? name, CancellationToken ct = default)
     {
         if (!RequireHistory())
             return;
 
-        await RunAsync(async () =>
-        {
-            await FinalizeCurrentAsync(ct).ConfigureAwait(false);
-            var created = await _sessions.NewAsync(name, ct).ConfigureAwait(false);
-            _ui.SessionActive(created.Info, created.Session);
-        }).ConfigureAwait(false);
+        await RunAsync(() => SwitchActiveSessionAsync(
+            () => ValidateNewTarget(name),
+            onCommitted => _sessions.NewAsync(name, ct, onCommitted),
+            created => _ui.SessionActive(created.Info, created.Session),
+            ct)).ConfigureAwait(false);
     }
 
     /// <summary>Duplicates the current session into a new branch with a fresh identity.</summary>
@@ -60,10 +194,12 @@ internal sealed class SessionCommandHandler(
 
         await RunAsync(async () =>
         {
-            await FinalizeCurrentAsync(ct).ConfigureAwait(false);
             var sourceName = _sessions.Active?.Info.Name;
-            var forked = await _sessions.ForkAsync(name, ct: ct).ConfigureAwait(false);
-            _ui.SessionForked(forked.Info, forked.Session, sourceName);
+            await SwitchActiveSessionAsync(
+                () => ValidateForkTarget(name),
+                onCommitted => _sessions.ForkAsync(name, ct: ct, onCommitted: onCommitted),
+                forked => _ui.SessionForked(forked.Info, forked.Session, sourceName),
+                ct).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -134,7 +270,9 @@ internal sealed class SessionCommandHandler(
             return;
         }
 
-        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
+        // Compaction already mutated the in-memory session; persist latest.json without honouring
+        // the command cancellation token so disk state stays in sync.
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, CancellationToken.None)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -165,13 +303,16 @@ internal sealed class SessionCommandHandler(
                 _ui.Error("/compact clear without session history cannot be undone and requires an interactive terminal for its single-key confirmation.");
                 return;
             }
-            if (!ConsoleUi.AskConfirmation(
-                    _ui.RenderConsole,
-                    "Clear the context? It is not archived in --no-session-history mode.",
-                    _readPruneKey))
+            using (EnterInputOwnership(ct))
             {
-                _ui.Info("Clear cancelled.");
-                return;
+                if (!ConsoleUi.AskConfirmation(
+                        _ui.RenderConsole,
+                        "Clear the context? It is not archived in --no-session-history mode.",
+                        _readPruneKey))
+                {
+                    _ui.Info("Clear cancelled.");
+                    return;
+                }
             }
         }
 
@@ -184,7 +325,9 @@ internal sealed class SessionCommandHandler(
             return;
 
         _ui.ContextCleared(result);
-        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, ct)).ConfigureAwait(false);
+        // ClearContextAsync already committed the archive and cleared memory; persist latest.json
+        // without honouring the command cancellation token so the cleared state is durable on disk.
+        await RunAsync(() => _sessions.SaveLatestAsync(active.Session, CancellationToken.None)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -225,12 +368,18 @@ internal sealed class SessionCommandHandler(
                     _ui.Error("/session open requires a session name; use /session list to choose one.");
                     return;
                 }
-                await RunAsync(async () =>
-                {
-                    await FinalizeCurrentAsync(ct).ConfigureAwait(false);
-                    var opened = await _sessions.OpenAsync(rest, ct).ConfigureAwait(false);
-                    _ui.SessionActive(opened.Info, opened.Session);
-                }).ConfigureAwait(false);
+                await RunAsync(() => SwitchActiveSessionAsync(
+                    () => ValidateOpenTarget(rest),
+                    _ => _sessions.OpenAsync(rest, ct),
+                    opened =>
+                    {
+                        _ui.SessionActive(opened.Info, opened.Session);
+                        _ui.ShowRecentHistory(opened.Session, leadingBlankLine: true);
+                    },
+                    ct,
+                    prepare: token => _sessions.PrepareOpenAsync(rest, token),
+                    commitPrepared: (prepared, onCommitted, token) =>
+                        _sessions.CommitPreparedOpenAsync(prepared, token, onCommitted))).ConfigureAwait(false);
                 return;
 
             case "rename":
@@ -244,6 +393,9 @@ internal sealed class SessionCommandHandler(
                 await RunAsync(async () =>
                 {
                     await FinalizeCurrentAsync(ct).ConfigureAwait(false);
+                    var origin = _sessions.Active!;
+                    using var transition = await _sessions
+                        .BeginSessionFolderTransitionAsync(origin, ct).ConfigureAwait(false);
                     var info = await _sessions.RenameAsync(rest, ct).ConfigureAwait(false);
                     _ui.SessionRenamed(info);
                 }).ConfigureAwait(false);
@@ -320,10 +472,13 @@ internal sealed class SessionCommandHandler(
                     _ui.Error("/session prune requires an interactive terminal for its single-key confirmation.");
                     return;
                 }
-                if (!ConsoleUi.AskPruneConfirmation(_ui.RenderConsole, _readPruneKey))
+                using (EnterInputOwnership(ct))
                 {
-                    _ui.Info("Prune cancelled.");
-                    return;
+                    if (!ConsoleUi.AskPruneConfirmation(_ui.RenderConsole, _readPruneKey))
+                    {
+                        _ui.Info("Prune cancelled.");
+                        return;
+                    }
                 }
                 await RunAsync(async () =>
                 {

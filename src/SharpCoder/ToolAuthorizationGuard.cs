@@ -70,15 +70,20 @@ internal static class ToolAuthorizationGuard
     /// <param name="authorize">The callback captured when the agent was constructed.</param>
     /// <param name="correlationId">The host correlation copied when the agent was constructed.</param>
     /// <param name="logger">Logger for decision/fault diagnostics (never model-visible).</param>
+    /// <param name="subAgentId">
+    /// The sub-agent id stamped into each <see cref="ToolAuthorizationContext.SubAgentId"/>; null
+    /// for the parent agent's own tools.
+    /// </param>
     internal static AIFunction Wrap(
         AIFunction function,
         Func<ToolAuthorizationContext, CancellationToken, Task<ToolAuthorizationDecision>> authorize,
         string? correlationId,
-        ILogger logger)
+        ILogger logger,
+        string? subAgentId = null)
     {
         if (function is null) throw new ArgumentNullException(nameof(function));
         if (authorize is null) throw new ArgumentNullException(nameof(authorize));
-        return new AuthorizedAIFunction(function, authorize, correlationId, logger);
+        return new AuthorizedAIFunction(function, authorize, correlationId, logger, subAgentId);
     }
 
     /// <summary>
@@ -163,18 +168,21 @@ internal static class ToolAuthorizationGuard
         private readonly AIFunction _inner;
         private readonly Func<ToolAuthorizationContext, CancellationToken, Task<ToolAuthorizationDecision>> _authorize;
         private readonly string? _correlationId;
+        private readonly string? _subAgentId;
         private readonly ILogger _logger;
 
         internal AuthorizedAIFunction(
             AIFunction inner,
             Func<ToolAuthorizationContext, CancellationToken, Task<ToolAuthorizationDecision>> authorize,
             string? correlationId,
-            ILogger logger)
+            ILogger logger,
+            string? subAgentId = null)
         {
             _inner = inner;
             _authorize = authorize;
             _correlationId = correlationId;
             _logger = logger;
+            _subAgentId = subAgentId;
         }
 
         /// <summary>The guarded function — the same instance SharpCoder would have registered.</summary>
@@ -223,14 +231,25 @@ internal static class ToolAuthorizationGuard
                 var context = new ToolAuthorizationContext(
                     Name,
                     _correlationId,
-                    SnapshotArguments(arguments));
+                    SnapshotArguments(arguments),
+                    _subAgentId);
 
                 decision = await _authorize(context, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // Cancellation keeps its identity: it is never converted into a refusal.
+                // Genuine invocation cancellation keeps its identity: it is never converted into
+                // a refusal and aborts the turn cleanly.
                 throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // A callback-local cancellation while the invocation token is still live must
+                // fail CLOSED at the guard with the fixed refusal. Propagating it to
+                // FunctionInvokingChatClient (which runs with IncludeDetailedErrors = true)
+                // would disclose the callback's private cancellation message to the model.
+                LogFault(ex);
+                return string.Format(FaultedRefusalFormat, Name);
             }
             catch (Exception ex)
             {

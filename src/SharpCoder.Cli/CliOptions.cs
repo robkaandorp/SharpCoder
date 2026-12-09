@@ -18,7 +18,7 @@ public enum Command
 
 /// <summary>
 /// Parsed command-line options. Providers are selected through a provider-prefixed model string
-/// (<c>copilot/...</c>, <c>github/...</c>, <c>ollama-cloud/...</c>, <c>ollama-local/...</c>);
+/// (<c>copilot/...</c>, <c>ollama-cloud/...</c>, <c>ollama-local/...</c>);
 /// see <see cref="SharpCoder.Providers.ChatClientFactory"/>. Credentials are read from the
 /// environment by the factory (<c>GITHUB_TOKEN</c>/<c>GH_TOKEN</c>, <c>OLLAMA_API_KEY</c>,
 /// <c>OLLAMA_URL</c>, <c>LLM_PROVIDER</c>). <c>--env</c> values are applied before this object is
@@ -256,6 +256,15 @@ public sealed class CliOptions
     /// </summary>
     public string? Editor { get; init; }
 
+    /// <summary>Resolved sub-agent runtime configuration (limits + model catalog).</summary>
+    internal ResolvedSubAgentsConfig SubAgents { get; init; } = SubAgentConfigParser.Resolve(null, cliOverride: null);
+
+    /// <summary>
+    /// The raw <c>sub-agents:</c> YAML block when the active config file defined one, so
+    /// <c>/config save</c> can preserve the configured model catalog.
+    /// </summary>
+    internal SubAgentsConfig? SubAgentsYaml { get; init; }
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -272,7 +281,7 @@ public sealed class CliOptions
 
         OPTIONS
             -m, --model <model>       Provider-prefixed model, e.g. copilot/<model>,
-                                      github/<model>, ollama-cloud/<model>, ollama-local/<model>.
+                                      ollama-cloud/<model>, ollama-local/<model>.
                                       Defaults to $LLM_PROVIDER (provider default 'copilot').
             -w, --workdir <dir>       Working directory for the agent (default: current directory).
             -n, --max-steps <n>       Max tool-call iterations per execution (default: 25).
@@ -329,6 +338,9 @@ public sealed class CliOptions
                 --no-status-bar       Disable the inline status bar above the REPL prompt and
                                       at the bottom of active transient status regions.
                 --status-bar          Override config.yaml status-bar: false.
+                --sub-agents          Enable sub-agent delegation (uses the main model when no
+                                      sub-agents.models are configured). Overrides config.yaml.
+                --no-sub-agents       Disable sub-agent delegation for this run.
                 --editor <command>    External editor command for Ctrl+E and /edit (e.g.
                                       'code --wait', 'nvim'). Overrides SHARPCODER_EDITOR,
                                       VISUAL, and EDITOR.
@@ -369,7 +381,7 @@ public sealed class CliOptions
 
         ENVIRONMENT
             LLM_PROVIDER              Default provider when --model is absent (default: copilot).
-            GITHUB_TOKEN / GH_TOKEN   Token for the copilot and github providers.
+            GITHUB_TOKEN / GH_TOKEN   Token for the copilot provider.
             OLLAMA_API_KEY            Required for the ollama-cloud provider. Also enables
                                       web_search/web_fetch against https://ollama.com when set.
             OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool
@@ -444,6 +456,11 @@ public sealed class CliOptions
             the --no-* / --writes / --web-tools / --env-context / --hide-cursor / --status-bar
             options above turn config settings back off or on. status-bar accepts true/false;
             /statusbar on|off changes it for the current REPL and /config save can persist it.
+            Sub-agent delegation is configured with a sub-agents: block (enabled, max-concurrent,
+            default-timeout, max-timeout, max-steps and a models list); it activates automatically
+            when at least one model is configured, and --sub-agents / --no-sub-agents override
+            config.yaml for one run. Use /subagents in the REPL to inspect configured models and
+            running sub-agents.
             In the REPL, a bare /model opens a keyboard model picker on interactive terminals;
             /model <name> [reasoning], /reasoning <level> and /context-window
             <tokens> change the model, reasoning effort and context window for the running
@@ -466,6 +483,18 @@ public sealed class CliOptions
                 shell: pwsh
                 session-retention-days: 30
                 session-max-checkpoints: 20
+                sub-agents:
+                  enabled: true
+                  max-concurrent: 4
+                  models:
+                    - id: reviewer
+                      name: copilot/claude-sonnet-4.6
+                      description: Thorough code review and bug hunting.
+                      reasoning: high
+                      max-steps: 30
+                      context-tokens: 200k
+                      retain-tokens: 16k
+                      supports-vision: true
 
             env paths are resolved relative to the config file's directory. --env overrides it.
             Unknown/duplicate keys and accidental workdir/session-specific/home/secret entries are rejected.
@@ -592,6 +621,7 @@ public sealed class CliOptions
         var showStatusBar = true;
         string? editor = null;
         var noWebTools = false;
+        var subAgents = SubAgentConfigParser.Resolve(config?.File?.SubAgents, cliOverride: null);
         var positionals = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -723,6 +753,12 @@ public sealed class CliOptions
                     break;
                 case "--no-status-bar":
                     showStatusBar = false;
+                    break;
+                case "--sub-agents":
+                    subAgents = SubAgentConfigParser.Resolve(config?.File?.SubAgents, cliOverride: true);
+                    break;
+                case "--no-sub-agents":
+                    subAgents = SubAgentConfigParser.Resolve(config?.File?.SubAgents, cliOverride: false);
                     break;
                 case "--editor":
                     editor = RequireValue(args, ref i, arg).Trim();
@@ -932,6 +968,8 @@ public sealed class CliOptions
             ConfigFileLoaded = config?.File is not null,
             EnvFileAppliedVariables = envFile?.AppliedCount ?? 0,
             EnvFileSkippedVariables = envFile?.SkippedExistingCount ?? 0,
+            SubAgents = subAgents,
+            SubAgentsYaml = config?.File?.SubAgents,
         };
     }
 

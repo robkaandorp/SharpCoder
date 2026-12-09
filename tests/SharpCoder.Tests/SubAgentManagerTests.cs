@@ -1581,7 +1581,7 @@ public class SubAgentManagerTests
             .Where(m => m.Role == ChatRole.User)
             .Select(m => m.Text)
             .FirstOrDefault();
-        Assert.Equal("original task", userText);
+        RuntimeContextTestAssertions.AssertProjectedUserText(userText, "original task");
         var systemText = client.ReceivedMessages[0]
             .Where(m => m.Role == ChatRole.System)
             .Select(m => m.Text)

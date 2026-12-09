@@ -1,4 +1,5 @@
 using System;
+using Microsoft.Extensions.AI;
 
 namespace SharpCoder.SubAgents;
 
@@ -52,4 +53,25 @@ public sealed record SubAgentModelInfo
     /// Defaults to <see langword="false"/>.
     /// </summary>
     public bool SupportsVision { get; } = false;
+
+    /// <summary>
+    /// Optional reasoning effort for sub-agents that select this model. When <see langword="null"/>
+    /// (the default), the parent agent's <see cref="AgentOptions.ReasoningEffort"/> is inherited.
+    /// </summary>
+    public ReasoningEffort? ReasoningEffort { get; init; }
+
+    /// <summary>
+    /// Optional agent-loop step budget for sub-agents that select this model. When
+    /// <see langword="null"/> (the default), <see cref="SubAgentOptions.MaxSteps"/> is used.
+    /// The value must be greater than zero.
+    /// </summary>
+    public int? MaxSteps { get; init; }
+
+    /// <summary>
+    /// Optional token budget for the verbatim tail retained during compaction for sub-agents that
+    /// select this model. When <see langword="null"/> (the default), the parent agent's
+    /// <see cref="AgentOptions.CompactionRetainTokens"/> is inherited. The value must be greater
+    /// than zero.
+    /// </summary>
+    public int? CompactionRetainTokens { get; init; }
 }

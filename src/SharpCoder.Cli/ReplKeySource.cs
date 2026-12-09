@@ -429,6 +429,26 @@ internal sealed class ConsoleReplKeySource : IReplKeySource
                (key.KeyChar != '\0' && !char.IsControl(key.KeyChar));
     }
 
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="key"/> represents a multiline newline
+    /// shortcut (<c>Shift+Enter</c>, <c>Alt+Enter</c>, <c>Ctrl+Enter</c>, or <c>Ctrl+J</c>).
+    /// <c>Ctrl+J</c> sends ASCII LF (<c>'\n'</c> / <c>0x0A</c>), which Unix .NET <c>StdInReader</c>
+    /// and Windows ConPTY VT frequently decode as <see cref="ConsoleKey.Enter"/> + <c>'\n'</c>
+    /// (with or without <see cref="ConsoleModifiers.Control"/>), whereas physical <c>Enter</c>
+    /// sends CR (<c>'\r'</c> / <c>0x0D</c>).
+    /// </summary>
+    internal static bool IsMultilineNewlineKey(ConsoleKeyInfo key)
+    {
+        var ctrl = (key.Modifiers & ConsoleModifiers.Control) != 0;
+        var alt = (key.Modifiers & ConsoleModifiers.Alt) != 0;
+        var shift = (key.Modifiers & ConsoleModifiers.Shift) != 0;
+        var isEnterKey = key.Key == ConsoleKey.Enter || (key.Key == ConsoleKey.None && key.KeyChar == '\r');
+
+        return (isEnterKey && (shift || alt || ctrl || key.KeyChar == '\n')) ||
+               (ctrl && !alt && (key.Key == ConsoleKey.J || key.KeyChar == '\n')) ||
+               (!alt && key.KeyChar == '\n');
+    }
+
     internal static bool TryMapCsiKey(string csi, out ConsoleKeyInfo key)
     {
         switch (csi)
@@ -441,6 +461,11 @@ internal sealed class ConsoleReplKeySource : IReplKeySource
             case "13;3u":
             case "27;3;13~":
                 key = new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift: false, alt: true, control: false);
+                return true;
+
+            case "13;5u":
+            case "27;5;13~":
+                key = new ConsoleKeyInfo('\n', ConsoleKey.Enter, shift: false, alt: false, control: true);
                 return true;
 
             case "127;5u":

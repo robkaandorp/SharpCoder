@@ -44,6 +44,7 @@ public class ManualCompactionCommandTests
             null!,
             handler,
             null,
+            null,
         ])!;
 
         Assert.False(await task);

@@ -213,13 +213,15 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
     private readonly Action? _pauseStatus;
     private readonly Action? _resumeStatus;
     private readonly Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? _extraPreviewProvider;
+    private readonly Func<InputOwnershipGate?>? _inputOwnership;
 
     public SpectreToolConfirmationPrompter(
         IAnsiConsole console,
         Action? pauseStatus = null,
         Action? resumeStatus = null,
-        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null)
-        : this(console, ct => ReadKeyAsync(console, ct), pauseStatus, resumeStatus, extraPreviewProvider)
+        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null,
+        Func<InputOwnershipGate?>? inputOwnership = null)
+        : this(console, ct => ReadKeyAsync(console, ct), pauseStatus, resumeStatus, extraPreviewProvider, inputOwnership)
     {
     }
 
@@ -229,18 +231,53 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         Func<CancellationToken, ValueTask<char?>> readKey,
         Action? pauseStatus = null,
         Action? resumeStatus = null,
-        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null)
+        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider = null,
+        InputOwnershipGate? inputOwnership = null)
+        : this(console, readKey, pauseStatus, resumeStatus, extraPreviewProvider,
+            inputOwnership is null ? null : () => inputOwnership)
+    {
+    }
+
+    /// <summary>
+    /// Composition seam that resolves the terminal-input gate lazily, because the factory's
+    /// <see cref="AgentFactory.InputOwnership"/> is assigned after the factory is constructed.
+    /// </summary>
+    internal SpectreToolConfirmationPrompter(
+        IAnsiConsole console,
+        Func<CancellationToken, ValueTask<char?>> readKey,
+        Action? pauseStatus,
+        Action? resumeStatus,
+        Func<ToolAuthorizationContext, CancellationToken, Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>>? extraPreviewProvider,
+        Func<InputOwnershipGate?>? inputOwnership)
     {
         _console = console;
         _readKey = readKey;
         _pauseStatus = pauseStatus;
         _resumeStatus = resumeStatus;
         _extraPreviewProvider = extraPreviewProvider;
+        _inputOwnership = inputOwnership;
     }
 
     public async Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        // A sub-agent runs on a background thread and must never steal a key from the REPL,
+        // model picker or question prompt. If a foreground reader owns input, fail closed without
+        // drawing a panel or touching the key stream.
+        var ownership = _inputOwnership?.Invoke();
+        var isSubAgent = !string.IsNullOrWhiteSpace(context.SubAgentId);
+        IDisposable? inputLease;
+        if (isSubAgent)
+        {
+            inputLease = ownership?.TryEnterBackground();
+            if (ownership is not null && inputLease is null)
+                return ToolConfirmationAnswer.No;
+        }
+        else
+        {
+            inputLease = ownership?.EnterForeground(ct);
+        }
 
         // Clear the transient in-flight tool line before drawing the confirmation prompt.
         // The streaming heartbeat stays paused until the prompt has been answered. The pause is
@@ -253,6 +290,7 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         finally
         {
             _resumeStatus?.Invoke();
+            inputLease?.Dispose();
         }
     }
 
@@ -264,10 +302,13 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
 
         SpectreWidgets.WriteBlankLine(_console);
         var friendly = ToolDisplayLabels.Plain(context.ToolName);
+        var subAgentBadge = string.IsNullOrWhiteSpace(context.SubAgentId)
+            ? string.Empty
+            : $"[yellow][[{Markup.Escape(context.SubAgentId)}]][/]  ";
         var panel = new Panel(new Rows(Describe(context, extraSections).Select(line => new Markup(line))))
         {
             Header = new PanelHeader(
-                $" \uD83D\uDD27 [cyan]{Markup.Escape(friendly)}[/]  " +
+                $" \uD83D\uDD27 {subAgentBadge}[cyan]{Markup.Escape(friendly)}[/]  " +
                 $"[dim]tool authorization: {Markup.Escape(context.ToolName)}[/] ",
                 Justify.Left),
             Border = BoxBorder.Rounded,

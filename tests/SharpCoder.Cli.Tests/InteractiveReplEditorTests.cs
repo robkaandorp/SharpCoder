@@ -547,6 +547,35 @@ public class InteractiveReplEditorTests
     }
 
     [Fact]
+    public async Task InteractiveReplReader_CtrlJAndCtrlEnter_InsertNewlineAcrossTerminalEncodings()
+    {
+        var console = InteractiveConsole(width: 80, height: 24);
+        var ui = Ui(console);
+
+        var events = new List<ReplKeyEvent>();
+        events.AddRange(TextEvents("one"));
+        events.Add(ReplKeyEvent.FromKey(new ConsoleKeyInfo('\n', ConsoleKey.J, shift: false, alt: false, control: true)));
+        events.AddRange(TextEvents("two"));
+        events.Add(ReplKeyEvent.FromKey(new ConsoleKeyInfo('\n', ConsoleKey.Enter, shift: false, alt: false, control: true)));
+        events.AddRange(TextEvents("three"));
+        events.Add(ReplKeyEvent.FromKey(new ConsoleKeyInfo('\n', ConsoleKey.Enter, shift: false, alt: false, control: false)));
+        events.AddRange(TextEvents("four"));
+        events.Add(ReplKeyEvent.FromKey(Key(ConsoleKey.Enter, '\r')));
+
+        var reader = new InteractiveReplReader(
+            ui,
+            new ScriptedReplKeySource(events),
+            new ReplHistory(),
+            (_, _) => Task.FromResult(new ExternalEditorLauncher.EditResult(true, string.Empty)));
+
+        ui.WriteReplPrompt();
+        var result = await reader.ReadAsync(cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal("one\ntwo\nthree\nfour", result.Line);
+        Assert.Equal(4, result.RenderedRows);
+    }
+
+    [Fact]
     public async Task InteractiveReplReader_CtrlCClearsDraftThenExitsWhenEmpty()
     {
         var console = InteractiveConsole(width: 80, height: 24);

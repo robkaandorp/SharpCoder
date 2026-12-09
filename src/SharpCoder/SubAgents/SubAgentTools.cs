@@ -27,19 +27,25 @@ internal static class SubAgentTools
 
     private const string AwaitDescription =
         "Block until all (or the specified) sub-agents finish, then return their results as a JSON array. Each item " +
-        "has id, status, summary, error, input_tokens, output_tokens. Never throws for failed or timed-out " +
+        "has id, status, summary, error, input_tokens, output_tokens, elapsed. Never throws for failed or timed-out " +
         "sub-agents. Cancelling the current execution aborts the wait.";
 
     private const string StatusDescription =
-        "Get the status of sub-agents. Always returns a JSON array. With an id, returns a single-item array (or " +
+        "Get the status of sub-agents. Always returns a JSON array (each item includes id, status, started_at, " +
+        "completed_at, elapsed, model, summary). With an id, returns a single-item array (or " +
         "empty [] if unknown). Without an id, returns all tracked sub-agents.";
 
     private const string ModelsDescription =
-        "List the available sub-agent models. Returns a JSON array of {id, description, context_window, supports_vision}. " +
-        "supports_vision is informational and marks vision-capable models to guide image/PDF image_paths model selection. " +
-        "If no models are configured, returns a message indicating the default model is used.";
+        "List the available sub-agent models. Returns a JSON array of {id, description, context_window, supports_vision} plus " +
+        "optional reasoning, max_steps and retain_tokens overrides when configured. supports_vision is informational and " +
+        "marks vision-capable models to guide image/PDF image_paths model selection. If no models are configured, returns " +
+        "a message indicating the default model is used.";
 
-    /// <summary>Creates the four sub-agent tools bound to the given manager.</summary>
+    private const string CancelDescription =
+        "Cancel one running sub-agent by id and wait until it reaches a terminal status. Returns " +
+        "{\"id\":\"sub-1\",\"status\":\"Cancelled\"} or an error when the id is blank or unknown.";
+
+    /// <summary>Creates the five sub-agent tools bound to the given manager.</summary>
     /// <param name="manager">The manager that starts, tracks and awaits the sub-agents.</param>
     /// <param name="options">The sub-agent options this manager was created from.</param>
     /// <param name="executionCt">
@@ -157,6 +163,7 @@ internal static class SubAgentTools
                     WriteNullableString(w, "error", info.Error);
                     WriteNullableLong(w, "input_tokens", info.InputTokens);
                     WriteNullableLong(w, "output_tokens", info.OutputTokens);
+                    w.WriteString("elapsed", RuntimeDurationFormatter.FormatDuration(ResolveElapsed(info)));
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
@@ -179,6 +186,7 @@ internal static class SubAgentTools
                         w.WriteString("completed_at", ToIso(info.CompletedAt.Value));
                     else
                         w.WriteNull("completed_at");
+                    w.WriteString("elapsed", RuntimeDurationFormatter.FormatDuration(ResolveElapsed(info)));
                     WriteNullableString(w, "model", info.Model);
                     WriteNullableString(w, "summary", info.Summary);
                     w.WriteEndObject();
@@ -214,9 +222,47 @@ internal static class SubAgentTools
                     else
                         w.WriteNull("context_window");
                     w.WriteBoolean("supports_vision", model.SupportsVision);
+                    if (model.ReasoningEffort.HasValue)
+                        w.WriteString("reasoning", model.ReasoningEffort.Value.ToString().ToLowerInvariant());
+                    if (model.MaxSteps.HasValue)
+                        w.WriteNumber("max_steps", model.MaxSteps.Value);
+                    if (model.CompactionRetainTokens.HasValue)
+                        w.WriteNumber("retain_tokens", model.CompactionRetainTokens.Value);
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
+            });
+        }
+
+        async Task<string> CancelSubAgentAsync(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return WriteJson(w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("error", "A sub-agent id is required.");
+                    w.WriteEndObject();
+                });
+            }
+
+            var info = await manager.CancelAsync(id, executionCt).ConfigureAwait(false);
+            if (info is null)
+            {
+                return WriteJson(w =>
+                {
+                    w.WriteStartObject();
+                    w.WriteString("error", $"Unknown sub-agent id '{id}'.");
+                    w.WriteEndObject();
+                });
+            }
+
+            return WriteJson(w =>
+            {
+                w.WriteStartObject();
+                w.WriteString("id", info.Id);
+                w.WriteString("status", info.Status.ToString());
+                w.WriteEndObject();
             });
         }
 
@@ -237,8 +283,21 @@ internal static class SubAgentTools
             AIFunctionFactory.Create(
                 (Func<string>)ListSubAgentModels,
                 "list_sub_agent_models",
-                ModelsDescription)
+                ModelsDescription),
+            AIFunctionFactory.Create(
+                (Func<string, Task<string>>)CancelSubAgentAsync,
+                "cancel_sub_agent",
+                CancelDescription)
         };
+    }
+
+    private static TimeSpan ResolveElapsed(SubAgentInfo info)
+    {
+        if (info.Elapsed.HasValue)
+            return info.Elapsed.Value < TimeSpan.Zero ? TimeSpan.Zero : info.Elapsed.Value;
+        if (info.CompletedAt.HasValue && info.CompletedAt.Value >= info.StartedAt)
+            return info.CompletedAt.Value - info.StartedAt;
+        return TimeSpan.Zero;
     }
 
     private static string ToIso(DateTimeOffset value) =>

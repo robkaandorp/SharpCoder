@@ -1,6 +1,32 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace SharpCoder.Cli;
+
+/// <summary>
+/// CLI-only render summary published by <see cref="UserQuestionTools"/> so
+/// <see cref="StructuredToolCallRenderer"/> can render compact question rows without modifying
+/// core <see cref="ToolCallFacts"/> or parsing tool result JSON.
+/// </summary>
+internal sealed record UserQuestionRenderFacts(
+    string Subject,
+    string AnswerSummary,
+    bool Cancelled);
+
+/// <summary>
+/// Weakly attaches CLI-only <see cref="UserQuestionRenderFacts"/> to a completed
+/// <see cref="ToolCallUpdate"/> instance without retaining updates past rendering.
+/// </summary>
+internal static class UserQuestionRenderFactsStore
+{
+    private static readonly ConditionalWeakTable<ToolCallUpdate, UserQuestionRenderFacts> Store = new();
+
+    public static void Attach(ToolCallUpdate update, UserQuestionRenderFacts facts) =>
+        Store.AddOrUpdate(update, facts);
+
+    public static bool TryGet(ToolCallUpdate update, out UserQuestionRenderFacts? facts) =>
+        Store.TryGetValue(update, out facts);
+}
 
 /// <summary>
 /// CLI-only numeric metrics published by <see cref="SessionArtifactTools"/> during a turn so
@@ -38,6 +64,8 @@ internal sealed class SessionArtifactFactsChannel
 {
     private readonly ConcurrentDictionary<string, SessionArtifactRenderFacts> _pending =
         new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, UserQuestionRenderFacts> _questionPending =
+        new(StringComparer.Ordinal);
     private long _syntheticSequence;
     private string? _currentKey;
 
@@ -51,6 +79,7 @@ internal sealed class SessionArtifactFactsChannel
             : $"__synthetic_{Interlocked.Increment(ref _syntheticSequence)}";
         Volatile.Write(ref _currentKey, key);
         _pending.TryRemove(key, out _);
+        _questionPending.TryRemove(key, out _);
     }
 
     public void Publish(SessionArtifactRenderFacts facts)
@@ -59,6 +88,14 @@ internal sealed class SessionArtifactFactsChannel
         if (key is null)
             return;
         _pending[key] = facts;
+    }
+
+    public void PublishQuestion(UserQuestionRenderFacts facts)
+    {
+        var key = Volatile.Read(ref _currentKey);
+        if (key is null)
+            return;
+        _questionPending[key] = facts;
     }
 
     public void CompleteToolCall(ToolCallUpdate? detail)
@@ -70,6 +107,9 @@ internal sealed class SessionArtifactFactsChannel
         var lookupKey = !string.IsNullOrEmpty(detail.CallId) ? detail.CallId : current;
         if (lookupKey is null)
             return;
+
+        if (_questionPending.TryRemove(lookupKey, out var questionFacts))
+            UserQuestionRenderFactsStore.Attach(detail, questionFacts);
 
         if (!_pending.TryRemove(lookupKey, out var facts))
             return;
@@ -117,5 +157,10 @@ internal static class SessionArtifactFactsContext
     internal static void Publish(SessionArtifactRenderFacts facts)
     {
         Current.Value?.Publish(facts);
+    }
+
+    internal static void PublishQuestion(UserQuestionRenderFacts facts)
+    {
+        Current.Value?.PublishQuestion(facts);
     }
 }

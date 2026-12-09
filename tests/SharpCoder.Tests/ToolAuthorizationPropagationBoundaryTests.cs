@@ -995,7 +995,7 @@ public class ToolAuthorizationPropagationBoundaryTests
     // ========================================================================
 
     [Fact]
-    public async Task ChildCallbackCancellation_IsNotConvertedIntoADenialRefusal()
+    public async Task ChildCallbackLocalCancellation_FailsClosedAtGuardWithoutDisclosingPrivateMessage()
     {
         using var dir = new TempDir();
         var child = new ChildClient(
@@ -1007,7 +1007,7 @@ public class ToolAuthorizationPropagationBoundaryTests
         parent.AuthorizeTool = (context, _) =>
         {
             if (string.Equals(context.ToolName, "read_file", StringComparison.Ordinal))
-                throw new OperationCanceledException("cancelled inside the child callback");
+                throw new OperationCanceledException("private-child-cancel-secret");
             return Task.FromResult(ToolAuthorizationDecision.Allow);
         };
 
@@ -1015,13 +1015,15 @@ public class ToolAuthorizationPropagationBoundaryTests
         await using var agent = new CodingAgent(client, parent);
         await agent.ExecuteAsync("delegate", TestContext.Current.CancellationToken);
 
-        // The cancellation is never turned into the fixed denial refusal.
+        // A callback-local cancellation with a live child token fails closed at the guard with
+        // the fixed refusal and never leaks the private cancellation message to the child model.
         var results = child.ToolResults;
         Assert.NotEmpty(results);
         foreach (var result in results)
         {
-            Assert.DoesNotContain("was not executed", result);
-            Assert.DoesNotContain("could not be authorized", result);
+            Assert.Contains("was not executed", result, StringComparison.Ordinal);
+            Assert.Contains("could not be authorized", result, StringComparison.Ordinal);
+            Assert.DoesNotContain("private-child-cancel-secret", result, StringComparison.Ordinal);
         }
     }
 

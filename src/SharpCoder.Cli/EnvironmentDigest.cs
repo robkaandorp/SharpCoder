@@ -239,6 +239,52 @@ internal sealed class EnvironmentDigest
         }
     }
 
+    /// <summary>
+    /// Builds the child-safe environment block for a sub-agent. It intentionally omits the
+    /// parent-only capability hints (host git tools, web tools, ask_user, and sub-agent tools),
+    /// so a child never learns about tools it cannot call.
+    /// </summary>
+    internal string BuildForSubAgent(
+        CliOptions options,
+        string shellDescription,
+        ContainerSandboxInfo? sandbox,
+        bool enableBash,
+        bool enableFileWrites,
+        CancellationToken ct = default)
+    {
+        var workDirectory = options.WorkDirectory;
+        var sb = new StringBuilder();
+        sb.AppendLine("# Environment context (sub-agent)");
+        sb.AppendLine("Snapshot taken at startup. Re-check with a tool if state may have changed.");
+        sb.AppendLine();
+
+        if (sandbox is not null)
+        {
+            sb.AppendLine($"Sandbox: {sandbox.RuntimeName} ({sandbox.Image}; workspace mounted at {sandbox.WorkspaceFolder}{(sandbox.ReadOnlyWorkspace ? ", read-only" : string.Empty)})");
+            sb.AppendLine($"OS: Linux container (host is {DescribeOs()})");
+            sb.AppendLine($"Work directory: {sandbox.WorkspaceFolder} (container mount; use POSIX paths for bash, relative or {sandbox.WorkspaceFolder}/... paths for file tools)");
+        }
+        else
+        {
+            sb.AppendLine($"OS: {DescribeOs()}");
+            sb.AppendLine($".NET runtime: {Environment.Version}");
+            sb.AppendLine($"Work directory: {workDirectory}");
+        }
+
+        sb.AppendLine($"dotnet SDK: {ValueOrUnavailable(_probe("dotnet", "--version", workDirectory, ct))}");
+        var branch = _probe("git", "rev-parse --abbrev-ref HEAD", workDirectory, ct);
+        sb.AppendLine($"Git branch: {ValueOrUnavailable(branch)}");
+        sb.AppendLine("Top-level workspace entries:");
+        AppendTopLevel(sb, workDirectory);
+        sb.AppendLine();
+        sb.AppendLine("Configured capabilities:");
+        sb.AppendLine($"  Bash tool: {(enableBash ? $"enabled (shell: {shellDescription})" : "disabled")}");
+        sb.AppendLine($"  File tools: read_file, glob, grep{(enableFileWrites ? ", write_file, edit_file" : string.Empty)} ({(enableFileWrites ? "writes enabled" : "read-only")})");
+        sb.AppendLine("  Skills: enabled (list_skills, load_skill)");
+        sb.AppendLine("  Sub-agent tools, host git, web and interactive question tools are not available to sub-agents.");
+        return sb.ToString().TrimEnd();
+    }
+
     private static string? RunProcess(string fileName, string arguments, string workingDirectory, CancellationToken ct)
     {
         Process? process = null;

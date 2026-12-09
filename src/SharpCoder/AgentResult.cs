@@ -69,6 +69,12 @@ public sealed class AgentResult
     public SessionDiagnostics? Diagnostics { get; set; }
 
     /// <summary>
+    /// Internal terminal tool-free response text for host-managed sub-agents. Unlike
+    /// <see cref="Message"/>, this never contains progress narration from earlier tool rounds.
+    /// </summary>
+    internal string? SubAgentTerminalText { get; set; }
+
+    /// <summary>
     /// Counts tool calls across all messages in the conversation.
     /// </summary>
     internal static int CountToolCalls(IEnumerable<ChatMessage> messages) =>

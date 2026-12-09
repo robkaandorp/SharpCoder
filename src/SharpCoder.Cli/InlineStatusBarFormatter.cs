@@ -114,6 +114,11 @@ internal static class InlineStatusBarFormatter
                 builder.Append(SandboxLabel(snapshot.Sandbox)).Append(" │ ");
             if (level < 2)
                 builder.Append(session).Append(" │ ");
+            if (level < 3 && snapshot.RunningSubAgents > 0)
+            {
+                builder.Append(snapshot.RunningSubAgents).Append(" sub-agent")
+                    .Append(snapshot.RunningSubAgents == 1 ? string.Empty : "s").Append(" │ ");
+            }
             builder.Append(activity);
             if (level < 3)
                 builder.Append(elapsed);
@@ -152,6 +157,13 @@ internal static class InlineStatusBarFormatter
             if (level < 2)
             {
                 builder.Append(Foreground(BarColor.Text, colorSystem)).Append(session)
+                    .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+            }
+            if (level < 3 && snapshot.RunningSubAgents > 0)
+            {
+                builder.Append(Foreground(BarColor.Accent, colorSystem))
+                    .Append(snapshot.RunningSubAgents).Append(" sub-agent")
+                    .Append(snapshot.RunningSubAgents == 1 ? string.Empty : "s")
                     .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             }
             builder.Append(Foreground(ActivityColor(activity), colorSystem)).Append(activity);

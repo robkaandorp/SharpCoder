@@ -66,12 +66,40 @@ public sealed class AgentSession
     public DateTimeOffset LastActivityAt { get; set; } = DateTimeOffset.UtcNow;
 
     /// <summary>
-    /// Exact input token count from the most recent API response.
-    /// Represents the actual context size the model processed, including system prompt,
-    /// message history, tool definitions, and all overhead. Updated after each API call.
-    /// Zero until the first API response is received.
+    /// UTC timestamp when the most recent completed (including <c>MaxStepsReached</c>) turn started,
+    /// or <c>null</c> when no turn has completed under runtime-context tracking yet (for example a
+    /// new, cleared, or pre-feature legacy session). Used to compute the <c>since last turn</c>
+    /// elapsed gap on the next turn.
     /// </summary>
-    public long LastKnownContextTokens { get; set; }
+    public DateTimeOffset? LastTurnStartedAt { get; set; }
+
+    private long _lastKnownContextTokens;
+
+    /// <summary>
+    /// Exact input token count from the most recent API response that reported a positive input
+    /// token count (responses with missing or zero usage preserve the last positive value).
+    /// Represents the actual context size the model processed, including system prompt,
+    /// message history, tool definitions, and all overhead. Zero until a positive count is reported
+    /// or after compaction/history clear.
+    /// </summary>
+    public long LastKnownContextTokens
+    {
+        get => _lastKnownContextTokens;
+        set
+        {
+            _lastKnownContextTokens = value;
+            if (value <= 0)
+                LastKnownContextMessageCount = 0;
+        }
+    }
+
+    /// <summary>
+    /// Non-system message count covered by <see cref="LastKnownContextTokens"/> at the moment it was
+    /// recorded, or <c>0</c> when unknown (e.g. loaded from disk or set manually by a host). Used by
+    /// runtime-context pressure estimates so intermediate rounds with missing/zero usage do not hide
+    /// newly appended tool results.
+    /// </summary>
+    internal int LastKnownContextMessageCount { get; set; }
 
     /// <summary>
     /// Flat per-image token estimate added to the text-based estimate.
@@ -105,6 +133,7 @@ public sealed class AgentSession
             OutputTokensUsed = OutputTokensUsed,
             CreatedAt = CreatedAt,
             LastActivityAt = LastActivityAt,
+            LastTurnStartedAt = LastTurnStartedAt,
             Messages = MessageHistory,
             LastKnownContextTokens = LastKnownContextTokens,
             Usage = Usage.Snapshot()
@@ -139,6 +168,7 @@ public sealed class AgentSession
             OutputTokensUsed = data.OutputTokensUsed,
             CreatedAt = data.CreatedAt,
             LastActivityAt = data.LastActivityAt,
+            LastTurnStartedAt = data.LastTurnStartedAt,
             LastKnownContextTokens = data.LastKnownContextTokens,
             // Session files written before Usage existed have no such field: they load with an
             // empty summary (their stored token counters are preserved above).
@@ -183,8 +213,10 @@ public sealed class AgentSession
             OutputTokensUsed = 0,
             Usage = new UsageSummary(),
             LastKnownContextTokens = LastKnownContextTokens,
+            LastKnownContextMessageCount = LastKnownContextMessageCount,
             CreatedAt = now,
-            LastActivityAt = now
+            LastActivityAt = now,
+            LastTurnStartedAt = clonedHistory.Count > 0 ? LastTurnStartedAt : null
         };
     }
 
@@ -193,6 +225,8 @@ public sealed class AgentSession
     {
         MessageHistory.Clear();
         LastKnownContextTokens = 0;
+        LastKnownContextMessageCount = 0;
+        LastTurnStartedAt = null;
     }
 
     // Use AIJsonUtilities.DefaultOptions which has built-in converters for
@@ -212,6 +246,7 @@ public sealed class AgentSession
         public long OutputTokensUsed { get; set; }
         public DateTimeOffset CreatedAt { get; set; }
         public DateTimeOffset LastActivityAt { get; set; }
+        public DateTimeOffset? LastTurnStartedAt { get; set; }
         public long LastKnownContextTokens { get; set; }
 
         /// <summary>

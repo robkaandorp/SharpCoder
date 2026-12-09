@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using SharpCoder;
 using SharpCoder.Providers;
+using SharpCoder.SubAgents;
 
 namespace SharpCoder.Cli;
 
@@ -28,6 +31,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private OllamaWebToolBundle? _webTools;
     private string? _webBackend;
     private string? _baseCustomInstructions;
+    private string? _subAgentEnvironmentDigest;
     private string? _resolvedShell;
     private string? _resolvedModel;
     private CopilotEndpointKind? _activeEndpointKind;
@@ -35,6 +39,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private HostGitTools? _hostGitTools;
     private readonly IContainerProcessRunner? _containerProcessRunner;
     private readonly IHostGitRunner? _hostGitRunner;
+    private readonly Dictionary<CodingAgent, Action<SubAgentInfo>> _subAgentHandlers = new();
 
     /// <summary>
     /// Active model identity resolved from explicit CLI configuration or the constructed
@@ -61,6 +66,15 @@ public sealed class AgentFactory : IAsyncDisposable
     /// rebuilds the agent) is never followed by a turn on a disposed instance.
     /// </summary>
     internal CodingAgent Agent => _agent ?? throw new InvalidOperationException("Agent has not been created yet.");
+
+    /// <summary>CLI-only live view of sub-agent state for the status bar and /subagents.</summary>
+    internal SubAgentTracker SubAgentTracker { get; } = new();
+
+    /// <summary>
+    /// Optional callback invoked for every sub-agent lifecycle transition after the tracker is
+    /// updated. The CLI uses it for completion notices and session event logging.
+    /// </summary>
+    internal Action<SubAgentInfo, ManagedSession?>? OnSubAgentChanged { get; set; }
 
     /// <summary>Verbatim-tail token budget of the active agent options (0 before creation).</summary>
     internal int CompactionRetainTokens => _agentOptions?.CompactionRetainTokens ?? 0;
@@ -114,6 +128,9 @@ public sealed class AgentFactory : IAsyncDisposable
         // Build the replacement before disposing the current pair: nothing after this line
         // can fail, so the REPL is never left without a usable agent.
         var newAgent = new CodingAgent(newClient, _agentOptions);
+        // Subscribe the replacement BEFORE disposing the previous agent so cancellation
+        // transitions of still-running children are still reported to the tracker.
+        SubscribeSubAgentEvents(newAgent);
         var previousAgent = _agent;
         var previousClient = _client;
 
@@ -126,6 +143,8 @@ public sealed class AgentFactory : IAsyncDisposable
         ModelSettings?.SetModel(requested, resolved);
 
         await previousAgent.DisposeAsync().ConfigureAwait(false);
+        // Unsubscribe only after disposal, matching CodingAgent.DisposeAsync semantics.
+        UnsubscribeSubAgentEvents(previousAgent);
         if (previousClient is IDisposable disposable && !ReferenceEquals(disposable, newClient))
             disposable.Dispose();
         return true;
@@ -139,6 +158,174 @@ public sealed class AgentFactory : IAsyncDisposable
         _agentOptions.ReasoningEffort = level;
         ModelSettings?.SetReasoning(level);
     }
+
+    /// <summary>
+    /// Cancels and awaits every active child sub-agent and drains accepted lifecycle event writes,
+    /// without clearing the CLI tracker yet. Used before a session-switch commit so a pre-commit
+    /// failure never wipes tracker state prematurely.
+    /// </summary>
+    internal async Task QuiesceSubAgentsAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var agent = _agent;
+        if (agent?.ActiveSubAgentManager is { } manager)
+            await manager.CancelAllAsync().ConfigureAwait(false);
+
+        // The lifecycle observer tracks event appends globally so they can be drained even after
+        // the manager has gone. Program wires that callback through SessionManager.
+        if (OnSubAgentEventsDrained is { } drain)
+            await drain(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Retires the active agent's sub-agent manager before a managed-session switch or shutdown:
+    /// cancels and awaits every child, waits for accepted lifecycle writes, and drops the tracker's
+    /// run history. The old session's lock must not be released until this has completed; otherwise
+    /// a child could finish into the newly active session or into a released lock owner.
+    /// </summary>
+    internal async Task RetireSubAgentsForSessionSwitchAsync(CancellationToken ct = default)
+    {
+        await QuiesceSubAgentsAsync(ct).ConfigureAwait(false);
+        SubAgentTracker.ResetRuns();
+    }
+
+    /// <summary>
+    /// Optional drain for asynchronously appended sub-agent lifecycle events. Program wires this
+    /// to <see cref="SessionManager.DrainPendingEventWritesAsync"/> so a session switch does not
+    /// release the old lock while a started/completed row is still being written.
+    /// </summary>
+    internal Func<CancellationToken, Task>? OnSubAgentEventsDrained { get; set; }
+
+    /// <summary>
+    /// Prebuilt replacement <see cref="CodingAgent"/> for a two-phase session switch. Constructing
+    /// the replacement before retiring children or committing <see cref="SessionManager.Active"/>
+    /// guarantees that a construction failure leaves the current session and children untouched,
+    /// while <see cref="Commit"/> performs an infallible swap at the exact commit boundary.
+    /// </summary>
+    internal sealed class PreparedAgentRebind : IAsyncDisposable
+    {
+        private readonly AgentFactory _factory;
+        private readonly ManagedSession? _targetOrigin;
+        private CodingAgent? _replacement;
+        private CodingAgent? _previous;
+        private bool _committed;
+        private bool _housekeepingDone;
+
+        internal PreparedAgentRebind(AgentFactory factory, CodingAgent replacement, ManagedSession? targetOrigin)
+        {
+            _factory = factory;
+            _replacement = replacement;
+            _targetOrigin = targetOrigin;
+        }
+
+        /// <summary>
+        /// Atomically activates the prebuilt replacement agent and binds its lifecycle handler to
+        /// <paramref name="committedOrigin"/> (or the prepared target). Infallible once reached.
+        /// </summary>
+        internal void Commit(ManagedSession? committedOrigin = null)
+        {
+            if (_committed)
+                return;
+            var replacement = _replacement
+                              ?? throw new ObjectDisposedException(nameof(PreparedAgentRebind));
+            var origin = committedOrigin
+                         ?? _targetOrigin
+                         ?? _factory._originSessionProvider?.Invoke()
+                         ?? _factory.SubAgentOriginSession;
+            _factory.SubAgentOriginSession = origin;
+            _factory.SubscribeSubAgentEvents(replacement, origin);
+            _previous = _factory._agent;
+            _factory._agent = replacement;
+            _replacement = null;
+            _committed = true;
+            _factory.RefreshCustomInstructions();
+        }
+
+        /// <summary>
+        /// Post-commit housekeeping: disposes the previous agent, unsubscribes its events, and
+        /// resets per-session run history in the tracker. Never throws.
+        /// </summary>
+        internal async Task FinishHousekeepingAsync()
+        {
+            if (!_committed || _housekeepingDone)
+                return;
+            _housekeepingDone = true;
+
+            var previous = _previous;
+            _previous = null;
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Post-commit housekeeping must never invalidate an already-committed switch.
+                }
+                finally
+                {
+                    _factory.UnsubscribeSubAgentEvents(previous);
+                }
+            }
+
+            _factory.SubAgentTracker.ResetRuns();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            var unused = Interlocked.Exchange(ref _replacement, null);
+            if (unused is not null)
+            {
+                try
+                {
+                    await unused.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cleanup of an uncommitted replacement agent.
+                }
+            }
+            if (_committed && !_housekeepingDone)
+                await FinishHousekeepingAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Builds a replacement <see cref="CodingAgent"/> over the existing client and options before
+    /// a session switch commits. Does not mutate <see cref="Agent"/> or retire children until
+    /// <see cref="PreparedAgentRebind.Commit"/> is called.
+    /// </summary>
+    internal PreparedAgentRebind PrepareRebindForSession(ManagedSession? targetOrigin = null)
+    {
+        if (_agent is null || _agentOptions is null || _client is null)
+            throw new InvalidOperationException("Agent has not been created yet.");
+
+        var replacement = new CodingAgent(_client, _agentOptions);
+        return new PreparedAgentRebind(this, replacement, targetOrigin);
+    }
+
+    /// <summary>
+    /// Rebuilds the current agent over the existing client and agent options after a session
+    /// switch. A fresh sub-agent manager is created lazily by the next turn, so its child tools
+    /// and lifecycle events are bound to <see cref="SubAgentOriginSession"/> rather than to the
+    /// session that was active before the switch.
+    /// </summary>
+    internal async Task RebindAgentToActiveSessionAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await using var prepared = PrepareRebindForSession(_originSessionProvider?.Invoke());
+        prepared.Commit();
+        await prepared.FinishHousekeepingAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Records the managed session that the current (and next rebuilt) agent belongs to. Child
+    /// artifact tools and lifecycle events use this origin, so a later REPL switch cannot redirect
+    /// a still-running child into the newly active session.
+    /// </summary>
+    internal void SetSubAgentOriginSession(ManagedSession? session)
+        => SubAgentOriginSession = session;
 
     /// <summary>Sets the context window used by the next compaction check.</summary>
     internal void SetContextWindow(int tokens)
@@ -160,18 +347,57 @@ public sealed class AgentFactory : IAsyncDisposable
 
     /// <summary>
     /// Optional CLI-only managed-session artifact/history tools. Program sets this before
-    /// <see cref="CreateAsync(AgentSession?)"/>; the tools read the active session dynamically so
-    /// REPL switches remain reflected in their paths.
+    /// <see cref="CreateAsync(AgentSession?)"/>; the parent tools read the active session
+    /// dynamically so REPL switches remain reflected in their paths.
     /// </summary>
     internal SessionArtifactTools? ArtifactTools { get; set; }
 
     /// <summary>
-    /// Recomputes the system-prompt artifact block before a turn. Program calls this after any
+    /// Terminal-input ownership shared with the CLI's foreground readers. Production wires the
+    /// confirmation prompter so a background sub-agent prompt fails closed instead of reading a
+    /// key from the user's active prompt.
+    /// </summary>
+    internal InputOwnershipGate? InputOwnership { get; set; }
+
+    /// <summary>
+    /// Session that an agent created by this factory belongs to. Children started by that agent
+    /// receive origin-bound artifact tools and lifecycle events for this session, so a later
+    /// REPL switch cannot redirect their writes. Set by the CLI when the active session changes.
+    /// </summary>
+    private Func<ManagedSession?>? _originSessionProvider;
+
+    internal ManagedSession? SubAgentOriginSession { get; set; }
+
+    /// <summary>
+    /// Resolves the currently active managed session whenever the agent is rebound after a
+    /// <c>/new</c>, <c>/fork</c> or <c>/session open</c>. Program wires this to
+    /// <c>() => sessions.Active</c>; when unset the explicit <see cref="SubAgentOriginSession"/>
+    /// value is preserved.
+    /// </summary>
+    internal Func<ManagedSession?>? SubAgentOriginSessionProvider
+    {
+        get => _originSessionProvider;
+        set
+        {
+            _originSessionProvider = value;
+            if (value is not null)
+                SubAgentOriginSession = value();
+        }
+    }
+
+    /// <summary>
+    /// Optional CLI-only structured user question tools (<c>ask_user</c>). Registered only when an
+    /// interactive terminal is available; omitted in redirected, piped, or <c>--raw</c> runs.
+    /// </summary>
+    internal UserQuestionTools? QuestionTools { get; set; }
+
+    /// <summary>
+    /// Recomputes the system-prompt custom instructions before a turn. Program calls this after any
     /// REPL session switch so the model sees the current session name and artifact directory.
     /// </summary>
     internal void RefreshCustomInstructions()
     {
-        if (_agentOptions is null || ArtifactTools is null)
+        if (_agentOptions is null || (ArtifactTools is null && QuestionTools is null))
             return;
         _agentOptions.CustomInstructions = ReplaceShellPlaceholder(
             ComposeCustomInstructions(_baseCustomInstructions));
@@ -224,7 +450,8 @@ public sealed class AgentFactory : IAsyncDisposable
                 ui.RenderConsole,
                 ui.BeginInteractivePromptAction,
                 ui.EndInteractivePromptAction,
-                BuildToolAuthorizationPreviewAsync);
+                BuildToolAuthorizationPreviewAsync,
+                () => InputOwnership);
         _webCredentialAccessor = webCredentialAccessor
             ?? (() => Environment.GetEnvironmentVariable(OllamaWebToolBundle.ApiKeyVariable));
         _webHandler = webHandler;
@@ -250,6 +477,7 @@ public sealed class AgentFactory : IAsyncDisposable
         // sandbox rule: an explicit --sandbox is still started, and still fatal on failure, before the
         // client is built and before any model call.
         await CheckStartupModelAsync().ConfigureAwait(false);
+        await CheckStartupSubAgentModelsAsync().ConfigureAwait(false);
 
         // Start the container sandbox before the provider client is constructed so a
         // missing/unhealthy Docker/Podman fails before any model call is attempted.
@@ -294,6 +522,14 @@ public sealed class AgentFactory : IAsyncDisposable
                 _sandbox?.Info,
                 containerProbe: _sandbox is null ? null : (cmd, ct) => _sandbox.RunProbeSync(cmd, 5_000, ct),
                 hostGitToolsEnabled: enableHostGitTools);
+        _subAgentEnvironmentDigest = _options.NoEnvContext
+            ? null
+            : _environmentDigest.BuildForSubAgent(
+                _options,
+                EnvironmentDigest.ShellPlaceholder,
+                _sandbox?.Info,
+                enableBash: _options.EnableBash,
+                enableFileWrites: !_options.ReadOnly);
         var customInstructions = ComposeCustomInstructions(_baseCustomInstructions);
 
         // In Auto mode a redirected stdin/stdout means no human can answer, so prompting would
@@ -324,6 +560,7 @@ public sealed class AgentFactory : IAsyncDisposable
             ToolAuthorizationCorrelationId = "SharpCoder.Cli",
             OnCompacting = _ui.Compacting,
             OnCompacted = _ui.Compacted,
+            ForceBoundedCompaction = _options.RetainTokens is not null,
             OnCompactionCheckpointAsync = CompactionCheckpointHook,
         };
         // The CLI defaults to a 1M-token window (the library keeps a conservative 100k default).
@@ -332,6 +569,29 @@ public sealed class AgentFactory : IAsyncDisposable
             agentOptions.CompactionRetainTokens = retainTokens;
         if (_options.BashTimeoutMs is { } bashTimeoutMs)
             agentOptions.BashTimeoutMs = bashTimeoutMs;
+
+        if (_options.SubAgents.Enabled)
+        {
+            var subAgentConfig = _options.SubAgents;
+            var catalog = SubAgentConfigParser.BuildModelCatalog(subAgentConfig);
+            var byId = subAgentConfig.Models.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
+            agentOptions.SubAgents = new SubAgentOptions
+            {
+                MaxConcurrentSubAgents = subAgentConfig.MaxConcurrent,
+                DefaultTimeout = subAgentConfig.DefaultTimeout,
+                MaxTimeout = subAgentConfig.MaxTimeout,
+                MaxSteps = subAgentConfig.MaxSteps,
+                // The active main client is always the fallback; a fresh per-run client is
+                // created for each explicit catalog selection and disposed by SubAgentManager.
+                DefaultClient = null,
+                ClientFactory = id => _clientFactory(byId[id].ModelName),
+                AutoLoadWorkspaceInstructions = true,
+                CustomInstructions = BuildSubAgentCustomInstructions(),
+                ChildCustomToolsFactory = BuildChildCustomTools
+            };
+            foreach (var model in catalog)
+                agentOptions.SubAgents.AvailableModels.Add(model);
+        }
 
         // Web tools are independent of the selected chat provider: OLLAMA_API_KEY is the key for
         // Ollama's cloud web API. Registration is a startup decision; the credential accessor is
@@ -352,6 +612,13 @@ public sealed class AgentFactory : IAsyncDisposable
                 agentOptions.CustomTools.Add(tool);
         }
 
+        // Structured user question tools are CLI-only and omitted when non-interactive/raw.
+        if (QuestionTools is not null)
+        {
+            foreach (var tool in QuestionTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
+
         // Guarded host-side Git tools (commit/push/fetch/pull) for sandboxed Git workspaces.
         if (enableHostGitTools)
         {
@@ -367,14 +634,102 @@ public sealed class AgentFactory : IAsyncDisposable
 
         _agentOptions = agentOptions;
         _agent = new CodingAgent(_client, agentOptions);
+        SubscribeSubAgentEvents(_agent);
 
         // Substitute the shell the agent actually resolved, so the model knows which command
         // syntax to emit for execute_bash_command. Falls back to the preference if bash is off.
         // RefreshCustomInstructions uses the same resolved value after REPL session switches.
         _resolvedShell = _agent.ResolvedBashShell ?? _options.Shell.ToString();
         agentOptions.CustomInstructions = ReplaceShellPlaceholder(customInstructions);
+        if (agentOptions.SubAgents is { } subAgents)
+            subAgents.CustomInstructions = ReplaceShellPlaceholder(subAgents.CustomInstructions);
 
         return (_agent, session);
+    }
+
+    private IReadOnlyList<AITool> BuildChildCustomTools(SubAgentChildContext context)
+        {
+            var tools = new List<AITool>();
+            // Bind to the agent's origin session at child creation time. A child that outlives a
+            // /session switch must never write artifacts or events into the newly active session.
+            var artifacts = ArtifactTools?.ForOrigin(SubAgentOriginSession);
+            if (artifacts?.Enabled == true)
+            {
+                var childCanWrite = context.EnableFileWrites && !_options.ReadOnly;
+                foreach (var tool in childCanWrite ? artifacts.Tools : artifacts.ReadOnlyTools)
+                    tools.Add(tool);
+            }
+            return tools;
+        }
+
+    private string? BuildSubAgentCustomInstructions()
+    {
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(_subAgentEnvironmentDigest))
+            parts.Add(_subAgentEnvironmentDigest);
+        if (ArtifactTools?.Enabled == true)
+            parts.Add(ArtifactTools.BuildChildCustomInstructions());
+        if (QuestionTools is not null)
+        {
+            // Never expose ask_user to sub-agents: the child prompt intentionally omits it.
+        }
+        return parts.Count == 0 ? null : string.Join(Environment.NewLine + Environment.NewLine, parts);
+    }
+
+    private string FormatSubAgentsConfiguration()
+    {
+        var sub = _options.SubAgents;
+        if (!sub.Enabled)
+            return "[dim]disabled[/]";
+
+        var models = sub.Models.Count == 0
+            ? "main model"
+            : $"{sub.Models.Count} model{(sub.Models.Count == 1 ? string.Empty : "s")}";
+        return $"[green]enabled[/] [dim]({models}, max {sub.MaxConcurrent} concurrent)[/]";
+    }
+
+    /// <summary>
+    /// Creates a lifecycle handler bound to the origin of the agent generation that produced it.
+    /// A late terminal transition from an old agent is therefore persisted to the old session
+    /// even if the factory has already rebound to a new one.
+    /// </summary>
+    private Action<SubAgentInfo> CreateBoundSubAgentHandler(ManagedSession? origin)
+    {
+        return info =>
+        {
+            SubAgentTracker.OnSubAgentChanged(info);
+            try
+            {
+                OnSubAgentChanged?.Invoke(info, origin);
+            }
+            catch
+            {
+                // A UI/event-log failure must never escape into the sub-agent runtime.
+            }
+        };
+    }
+
+    private void SubscribeSubAgentEvents(CodingAgent agent)
+    {
+        var origin = _originSessionProvider is not null
+            ? _originSessionProvider()
+            : SubAgentOriginSession;
+        SubAgentOriginSession = origin;
+        SubscribeSubAgentEvents(agent, origin);
+    }
+
+    private void SubscribeSubAgentEvents(CodingAgent agent, ManagedSession? origin)
+    {
+        var handler = CreateBoundSubAgentHandler(origin);
+        _subAgentHandlers[agent] = handler;
+        agent.SubAgentChanged += handler;
+    }
+
+    private void UnsubscribeSubAgentEvents(CodingAgent agent)
+    {
+        if (!_subAgentHandlers.Remove(agent, out var handler))
+            return;
+        agent.SubAgentChanged -= handler;
     }
 
     private Task<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>> BuildToolAuthorizationPreviewAsync(
@@ -386,12 +741,16 @@ public sealed class AgentFactory : IAsyncDisposable
 
     private string? ComposeCustomInstructions(string? baseInstructions)
     {
-        var artifactInstructions = ArtifactTools?.CustomInstructions;
-        if (string.IsNullOrWhiteSpace(artifactInstructions))
-            return baseInstructions;
-        return string.IsNullOrWhiteSpace(baseInstructions)
-            ? artifactInstructions
-            : baseInstructions + Environment.NewLine + Environment.NewLine + artifactInstructions;
+        var parts = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(baseInstructions))
+            parts.Add(baseInstructions);
+        if (!string.IsNullOrWhiteSpace(ArtifactTools?.CustomInstructions))
+            parts.Add(ArtifactTools.CustomInstructions);
+        if (!string.IsNullOrWhiteSpace(QuestionTools?.CustomInstructions))
+            parts.Add(QuestionTools.CustomInstructions);
+        return parts.Count == 0
+            ? baseInstructions
+            : string.Join(Environment.NewLine + Environment.NewLine, parts);
     }
 
     private string? ReplaceShellPlaceholder(string? instructions) =>
@@ -517,6 +876,126 @@ public sealed class AgentFactory : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Non-blocking startup validation of the configured sub-agent model catalog. It reuses the
+    /// same <see cref="IModelCatalog"/> cache as the main-model check, so a provider fetched for
+    /// the main model is not fetched again. Missing credentials, fetch failures and absent or
+    /// non-chat models only warn: the main agent must always start.
+    /// </summary>
+    internal async Task CheckStartupSubAgentModelsAsync()
+    {
+        try
+        {
+            // An explicit --no-sub-agents must not trigger provider model-list traffic: the
+            // catalog is preserved for /config save and a later opt-in, but this run will never
+            // start a child.
+            if (!_options.SubAgents.Enabled)
+                return;
+
+            var models = _options.SubAgents.Models;
+            if (models.Count == 0)
+                return;
+
+            var health = new List<SubAgentModelHealthInfo>();
+            var groups = models
+                .GroupBy(m => ChatClientFactory.ParseProviderAndModel(m.ModelName).provider,
+                    StringComparer.OrdinalIgnoreCase);
+
+            // One overall budget across all providers, not one per provider: several configured
+            // providers must not multiply the worst-case startup delay.
+            using var overall = new CancellationTokenSource(StartupFetchTimeout);
+
+            foreach (var group in groups)
+            {
+                var provider = group.Key;
+                if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") ||
+                    !_catalog.CanList(provider))
+                {
+                    if (provider is "copilot" or "ollama-cloud" or "ollama-local")
+                    {
+                        _ui.Warning(
+                            $"sub-agent model check skipped for {provider}: provider is not configured; " +
+                            "configured sub-agent models are not verified.");
+                        foreach (var model in group)
+                            health.Add(new SubAgentModelHealthInfo(model.Id, SubAgentModelHealth.Warning,
+                                "provider not configured"));
+                    }
+                    else
+                    {
+                        foreach (var model in group)
+                            health.Add(new SubAgentModelHealthInfo(model.Id, SubAgentModelHealth.Unchecked,
+                                "provider does not expose a model list"));
+                    }
+                    continue;
+                }
+
+                IReadOnlyList<ProviderModelInfo> list;
+                try
+                {
+                    list = await _catalog.ListAsync(provider, false, overall.Token)
+                        .WaitAsync(overall.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    var timedOut = overall.IsCancellationRequested || ex is OperationCanceledException;
+                    var reason = timedOut
+                        ? $"timed out after {StartupFetchTimeout.TotalSeconds:0.##} s"
+                        : DescribeFetchFailure(ex);
+                    _ui.Warning($"could not verify sub-agent models on {provider} ({reason}).");
+                    foreach (var model in group)
+                        health.Add(new SubAgentModelHealthInfo(model.Id,
+                            SubAgentModelHealth.Unchecked, reason));
+                    continue;
+                }
+
+                foreach (var model in group)
+                {
+                    var (_, modelId) = ChatClientFactory.ParseProviderAndModel(model.ModelName);
+                    var effective = modelId ?? _catalog.GetDefaultModel(provider);
+                    if (string.IsNullOrWhiteSpace(effective))
+                    {
+                        health.Add(new SubAgentModelHealthInfo(model.Id,
+                            SubAgentModelHealth.Unchecked, "no model id"));
+                        continue;
+                    }
+
+                    var verdict = ModelAvailability.Evaluate(provider, effective, list);
+                    switch (verdict.Kind)
+                    {
+                        case ModelAvailabilityKind.Available:
+                            health.Add(new SubAgentModelHealthInfo(model.Id, SubAgentModelHealth.Ok, null));
+                            break;
+                        case ModelAvailabilityKind.Unverifiable:
+                            health.Add(new SubAgentModelHealthInfo(model.Id,
+                                SubAgentModelHealth.Unchecked, "no chat models were listed"));
+                            break;
+                        case ModelAvailabilityKind.NotChat:
+                            _ui.Warning(
+                                $"sub-agent model '{model.Id}' ({ModelListFormatter.Clean(model.ModelName)}) " +
+                                $"is not a chat model; {ModelAvailability.NotChatMessage(verdict.Model!)}");
+                            health.Add(new SubAgentModelHealthInfo(model.Id,
+                                SubAgentModelHealth.Unavailable, "not a chat model"));
+                            break;
+                        default:
+                            _ui.Warning(
+                                $"sub-agent model '{model.Id}' ({ModelListFormatter.Clean(model.ModelName)}) " +
+                                $"is not available on {provider}; it will fail if used.");
+                            health.Add(new SubAgentModelHealthInfo(model.Id,
+                                SubAgentModelHealth.Unavailable, "not available"));
+                            break;
+                    }
+                }
+            }
+
+            SubAgentTracker.SetModelHealth(health);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Fail open: sub-agent validation must never block main-agent startup.
+            _ui.Warning($"sub-agent model validation failed: {DescribeFetchFailure(ex)}");
+        }
+    }
+
     private void WarnUnchecked(string provider, string label, string? model, string reason)
     {
         var tail = provider == "copilot" ? "; using name-based endpoint selection" : string.Empty;
@@ -608,7 +1087,8 @@ public sealed class AgentFactory : IAsyncDisposable
             configPath: _options.ConfigPath,
             configFileLoaded: _options.ConfigFileLoaded,
             sandbox: _sandbox?.Info,
-            statusBar: _options.ShowStatusBar);
+            statusBar: _options.ShowStatusBar,
+            subAgents: FormatSubAgentsConfiguration());
 
     public async ValueTask DisposeAsync()
     {

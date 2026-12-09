@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using SharpCoder;
 using SharpCoder.Tools;
 
 namespace SharpCoder.SubAgents;
@@ -55,10 +56,18 @@ public sealed class SubAgentManager : IAsyncDisposable
         public bool EnableSkills;
         public string? Model;
         public IChatClient Client = null!;
+        public SubAgentModelInfo? SelectedModel;
 
         /// <summary>Client created by the manager's ClientFactory and owned by the manager, if any.</summary>
         public IChatClient? OwnedClientForDisposal;
         public int MaxSteps;
+        public int CompactionRetainTokens;
+        public int CompactionRetainRecent;
+        public double CompactionThreshold;
+        public bool ForceBoundedCompaction;
+        public bool AutoLoadWorkspaceInstructions;
+        public string? CustomInstructions;
+        public Func<SubAgentChildContext, IReadOnlyList<AITool>>? ChildCustomToolsFactory;
 
         /// <summary>
         /// The usage sink this sub-agent's model calls are forwarded to: the parent execution's
@@ -81,6 +90,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         public ICommandExecutor? BashCommandExecutor;
         public string? VirtualWorkDirectory;
         public IReadOnlyList<ImageAttachment>? Images;
+        public TimeProvider TimeProvider = TimeProvider.System;
 
         /// <summary>
         /// The tool-authorization pair this sub-agent was accepted with, copied from the manager's
@@ -96,10 +106,14 @@ public sealed class SubAgentManager : IAsyncDisposable
     private sealed class Entry
     {
         public string Id = string.Empty;
+        public string RunKey = string.Empty;
         public string Task = string.Empty;
         public string? Model;
         public DateTimeOffset StartedAt;
         public DateTimeOffset? CompletedAt;
+        public long? StartedTimestamp;
+        public long? CompletedTimestamp;
+        public TimeProvider TimeProvider = TimeProvider.System;
         public int Status; // SubAgentStatus as int
         public int Terminal; // 0 = running, 1 = terminal
         public string? Summary;
@@ -112,9 +126,6 @@ public sealed class SubAgentManager : IAsyncDisposable
         /// been recorded. Mutated only under <c>lock (this)</c>, together with the snapshot reads.
         /// </summary>
         public TokenUsage? Usage;
-
-        /// <summary>Fires when the sub-agent's own timeout elapses.</summary>
-        public CancellationTokenSource? TimeoutCts;
 
         /// <summary>Fires when <see cref="CancelAllAsync"/> or disposal cancels this sub-agent.</summary>
         public CancellationTokenSource? CancelCts;
@@ -153,13 +164,31 @@ public sealed class SubAgentManager : IAsyncDisposable
             lock (this)
             {
                 var usage = Usage;
+                TimeSpan? elapsed = null;
+                if (StartedTimestamp is { } startedTs)
+                {
+                    try
+                    {
+                        elapsed = CompletedTimestamp is { } completedTs
+                            ? TimeProvider.GetElapsedTime(startedTs, completedTs)
+                            : TimeProvider.GetElapsedTime(startedTs);
+                        if (elapsed < TimeSpan.Zero)
+                            elapsed = TimeSpan.Zero;
+                    }
+                    catch
+                    {
+                        elapsed = null;
+                    }
+                }
                 return new SubAgentInfo
                 {
                     Id = Id,
+                    RunKey = RunKey,
                     Task = Task,
                     Model = Model,
                     StartedAt = StartedAt,
                     CompletedAt = CompletedAt,
+                    Elapsed = elapsed,
                     Status = (SubAgentStatus)Status,
                     Summary = Summary,
                     Error = Error,
@@ -179,8 +208,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly IChatClient _defaultClient;
     private readonly AgentOptions _parentOptions;
     private readonly ILogger _logger;
+    private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _slots;
+    private readonly object _lifecycleSync = new();
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Task, Entry> _runnerTasks = new();
     private int _counter;
     private int _disposed;
 
@@ -219,6 +251,11 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly ICommandExecutor? _bashCommandExecutorSnapshot;
     private readonly string? _additionalImagesRootSnapshot;
 
+    // Sub-agent child-customization snapshots, fixed at manager construction.
+    private readonly bool _autoLoadWorkspaceInstructionsSnapshot;
+    private readonly string? _customInstructionsSnapshot;
+    private readonly Func<SubAgentChildContext, IReadOnlyList<AITool>>? _childCustomToolsFactorySnapshot;
+
     /// <summary>
     /// Test seam: invoked with the freshly built <see cref="AgentOptions"/> for each sub-agent,
     /// immediately before the sub-agent's <see cref="CodingAgent"/> is constructed.
@@ -239,6 +276,8 @@ public sealed class SubAgentManager : IAsyncDisposable
     internal Action? OnSlotAcquiredBeforeStart { get; set; }
 
     private AgentOptions? _lastChildOptions;
+    private AgentSession? _lastChildSession;
+    private int _lastChildUsedStreaming;
 
     /// <summary>
     /// Test seam: the most recently built child <see cref="AgentOptions"/> — captured at the moment
@@ -247,6 +286,19 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// run. <c>null</c> until the first child is constructed.
     /// </summary>
     internal AgentOptions? LastChildOptions => Volatile.Read(ref _lastChildOptions);
+
+    /// <summary>
+    /// Test seam: the isolated in-memory session the most recent child executed in. Sub-agents use
+    /// the streaming tool loop when the client supports it, so mid-loop compaction honors their
+    /// context-window and <see cref="AgentOptions.CompactionRetainTokens"/> overrides.
+    /// </summary>
+    internal AgentSession? LastChildSession => Volatile.Read(ref _lastChildSession);
+
+    /// <summary>
+    /// Test seam: true when the most recent child used the streaming tool loop; false when its
+    /// client only implemented the non-streaming API and the compatibility path was used.
+    /// </summary>
+    internal bool LastChildUsedStreaming => Volatile.Read(ref _lastChildUsedStreaming) != 0;
 
     /// <summary>
     /// Test seam: the tool-authorization pair this manager fixed at creation, which every child is
@@ -311,39 +363,19 @@ public sealed class SubAgentManager : IAsyncDisposable
     {
     }
 
-    /// <summary>
-    /// Creates a new sub-agent manager with the tool-authorization pair fixed explicitly by the
-    /// caller, instead of capturing it from <paramref name="parentOptions"/>.
-    /// <para>
-    /// <see cref="CodingAgent"/> uses this overload to hand over the pair it captured at ITS
-    /// construction, so the lazy creation of the manager cannot pick up a callback the host added to
-    /// the live options afterwards. <paramref name="captureToolAuthorization"/> is used verbatim:
-    /// <c>null</c> means "authorization disabled for this manager", and is never replaced by a
-    /// capture from <paramref name="parentOptions"/>.
-    /// </para>
-    /// </summary>
-    /// <param name="options">Configuration for available models, limits, defaults, and optional image root.</param>
-    /// <param name="defaultClient">Fallback client used when no model-specific client is selected.</param>
-    /// <param name="parentOptions">Parent agent configuration; its capabilities bound those available to sub-agents.</param>
-    /// <param name="logger">Optional logger; null uses the parent logger, then a no-op logger.</param>
-    /// <param name="captureToolAuthorization">
-    /// The already-fixed authorization pair, or <c>null</c> for a manager whose children register
-    /// their tools unguarded.
-    /// </param>
-    /// <exception cref="ArgumentNullException">Thrown when a required argument is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when the model catalog is invalid.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when limits or timeouts are invalid.</exception>
     internal SubAgentManager(
         SubAgentOptions options,
         IChatClient defaultClient,
         AgentOptions parentOptions,
         ILogger? logger,
-        ToolAuthorizationCapture? captureToolAuthorization)
+        ToolAuthorizationCapture? captureToolAuthorization,
+        TimeProvider? timeProvider = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _defaultClient = defaultClient ?? throw new ArgumentNullException(nameof(defaultClient));
         _parentOptions = parentOptions ?? throw new ArgumentNullException(nameof(parentOptions));
         _logger = logger ?? parentOptions.Logger ?? NullLogger.Instance;
+        _timeProvider = timeProvider ?? parentOptions.TimeProvider ?? TimeProvider.System;
 
         _parentEnableBashSnapshot = parentOptions.EnableBash;
         _parentEnableFileOpsSnapshot = parentOptions.EnableFileOps;
@@ -353,6 +385,9 @@ public sealed class SubAgentManager : IAsyncDisposable
         _virtualWorkDirectorySnapshot = parentOptions.VirtualWorkDirectory;
         _bashCommandExecutorSnapshot = parentOptions.BashCommandExecutor;
         _additionalImagesRootSnapshot = CanonicalizeAdditionalImagesRoot(options.AdditionalImagesRoot);
+        _autoLoadWorkspaceInstructionsSnapshot = options.AutoLoadWorkspaceInstructions;
+        _customInstructionsSnapshot = options.CustomInstructions;
+        _childCustomToolsFactorySnapshot = options.ChildCustomToolsFactory;
 
         // Fixed ONCE, at creation, exactly like the capability ceiling above. Every RunSpec copies
         // this value at acceptance time, so neither later AgentOptions mutation nor a later change of
@@ -375,6 +410,16 @@ public sealed class SubAgentManager : IAsyncDisposable
                 throw new ArgumentException("AvailableModels contains an entry with a null or blank Id.", nameof(options));
             if (!seen.Add(model.Id))
                 throw new ArgumentException($"Duplicate model id '{model.Id}' in AvailableModels.", nameof(options));
+            if (model.MaxSteps is <= 0)
+                throw new ArgumentException(
+                    $"AvailableModels entry '{model.Id}' has MaxSteps {model.MaxSteps}; it must be greater than zero.",
+                    nameof(options));
+            if (model.CompactionRetainTokens is <= 0)
+                throw new ArgumentException(
+                    $"AvailableModels entry '{model.Id}' has CompactionRetainTokens {model.CompactionRetainTokens}; it must be greater than zero.",
+                    nameof(options));
+            // ContextWindow <= 0 is legacy metadata meaning "unspecified" (it was accepted before
+                // per-model context overrides existed), matching the application branch below.
         }
 
         _slots = new SemaphoreSlim(options.MaxConcurrentSubAgents, options.MaxConcurrentSubAgents);
@@ -490,6 +535,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         IChatClient client;
         IChatClient? ownedClient = null;
         string? modelId = null;
+        SubAgentModelInfo? selectedModel = null;
         var requestedModel = request.Model;
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
@@ -507,6 +553,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (_options.ClientFactory is null)
                 return ValidationFailure($"ClientFactory is required to resolve model '{model.Id}'");
             modelId = model.Id;
+            selectedModel = model;
             // A throwing factory is a pre-slot failure: nothing was created, nothing to clean up.
             client = _options.ClientFactory(model.Id);
             ownedClient = client;
@@ -554,14 +601,24 @@ public sealed class SubAgentManager : IAsyncDisposable
                 EnableSkills = (request.EnableSkills ?? _options.DefaultEnableSkills) && _parentEnableSkillsSnapshot,
                 Model = modelId,
                 Client = client,
+                SelectedModel = selectedModel,
                 OwnedClientForDisposal = ownedClient,
-                MaxSteps = _options.MaxSteps,
+                MaxSteps = selectedModel?.MaxSteps ?? _options.MaxSteps,
+                CompactionRetainTokens = selectedModel?.CompactionRetainTokens ?? _parentOptions.CompactionRetainTokens,
+                CompactionRetainRecent = _parentOptions.CompactionRetainRecent,
+                CompactionThreshold = _parentOptions.CompactionThreshold,
+                ForceBoundedCompaction = _parentOptions.ForceBoundedCompaction,
+                AutoLoadWorkspaceInstructions = _autoLoadWorkspaceInstructionsSnapshot,
+                CustomInstructions = _customInstructionsSnapshot,
+                ChildCustomToolsFactory = _childCustomToolsFactorySnapshot,
                 UsageSink = usageSink,
                 WorkDirectory = _workDirectorySnapshot,
-                MaxContextTokens = _parentOptions.MaxContextTokens,
+                MaxContextTokens = selectedModel?.ContextWindow is > 0
+                    ? selectedModel.ContextWindow.Value
+                    : _parentOptions.MaxContextTokens,
                 CompactionClient = _parentOptions.CompactionClient,
                 CompactionMaxTokens = _parentOptions.CompactionMaxTokens,
-                ReasoningEffort = _parentOptions.ReasoningEffort,
+                ReasoningEffort = selectedModel?.ReasoningEffort ?? _parentOptions.ReasoningEffort,
                 BashShell = _parentOptions.BashShell,
                 BashShellPath = _parentOptions.BashShellPath,
                 BashShellArgsFormat = _parentOptions.BashShellArgsFormat,
@@ -570,6 +627,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashCommandExecutor = _bashCommandExecutorSnapshot,
                 VirtualWorkDirectory = _virtualWorkDirectorySnapshot,
                 Images = SnapshotImages(request.Images),
+                TimeProvider = _timeProvider,
 
                 // Copied from the manager's fixed creation-time pair while the request is being
                 // accepted — BEFORE the concurrency slot is awaited — so this child runs under the
@@ -593,12 +651,10 @@ public sealed class SubAgentManager : IAsyncDisposable
 
                 // Post-slot startup transaction: on any failure release the slot, dispose any
                 // created CTSs and leave no orphaned entry behind.
-                CancellationTokenSource? timeoutCts = null;
                 CancellationTokenSource? cancelCts = null;
                 Entry? entry = null;
                 try
                 {
-                    timeoutCts = new CancellationTokenSource();
                     cancelCts = new CancellationTokenSource();
 
                     OnSlotAcquiredBeforeStart?.Invoke();
@@ -607,35 +663,70 @@ public sealed class SubAgentManager : IAsyncDisposable
                     entry = new Entry
                     {
                         Id = id,
+                        // Manager-scoped ids are deliberately short for model-facing tools; this
+                        // separate key keeps CLI observations distinct across manager generations.
+                        RunKey = Guid.NewGuid().ToString("N"),
                         Task = SubAgentInfo.Truncate(spec.Task, 200),
                         Model = modelId,
-                        StartedAt = DateTimeOffset.UtcNow,
+                        StartedAt = _timeProvider.GetUtcNow(),
+                        StartedTimestamp = _timeProvider.GetTimestamp(),
+                        TimeProvider = _timeProvider,
                         Status = (int)SubAgentStatus.Running
                     };
-                    entry.TimeoutCts = timeoutCts;
                     entry.CancelCts = cancelCts;
-                    _entries[id] = entry;
 
                     // Capture the Running snapshot BEFORE the background task can transition it.
                     var initial = entry.Snapshot();
 
-                    // Fire the start event BEFORE launching the runner. A handler synchronously
-                    // blocking on manager lifecycle methods (AwaitAsync, CancelAllAsync, DisposeAsync)
-                    // from this notification will deadlock — the runner has not started yet.
-                    RaiseSubAgentChanged(initial);
-
+                    // Publish entry and runner atomically under _lifecycleSync while gating the
+                    // runner body until RaiseSubAgentChanged(initial) completes. CancelAllCoreAsync
+                    // reads _entries and _runnerTasks under the same lock, eliminating any window
+                    // where a newly started runner could escape cancellation or draining.
                     var capturedEntry = entry;
-                    entry.Runner = Task.Run(() => RunAsync(capturedEntry, spec));
+                    var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Task runner;
+                    lock (_lifecycleSync)
+                    {
+                        _entries[id] = entry;
+                        runner = Task.Run(async () =>
+                        {
+                            await startGate.Task.ConfigureAwait(false);
+                            await RunAsync(capturedEntry, spec).ConfigureAwait(false);
+                        });
+                        entry.Runner = runner;
+                        _runnerTasks[runner] = capturedEntry;
+                    }
+                    _ = runner.ContinueWith(
+                        static (completed, state) =>
+                        {
+                            var tasks = (ConcurrentDictionary<Task, Entry>)state!;
+                            tasks.TryRemove(completed, out _);
+                        },
+                        _runnerTasks,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
 
-                    // Ownership handed to the runner.
-                    timeoutCts = null;
+                    // Ownership handed to the runner before raising the start notification.
                     cancelCts = null;
                     ownedClient = null;
+
+                    // Fire the start event BEFORE releasing startGate so RunAsync cannot race
+                    // ahead of the start notification; always release startGate in finally so a
+                    // runner can never stall waiting for it.
+                    try
+                    {
+                        RaiseSubAgentChanged(initial);
+                    }
+                    finally
+                    {
+                        startGate.TrySetResult();
+                    }
+
                     return initial;
                 }
                 catch
                 {
-                    try { timeoutCts?.Dispose(); } catch (ObjectDisposedException) { }
                     try { cancelCts?.Dispose(); } catch (ObjectDisposedException) { }
                     if (entry != null)
                         _entries.TryRemove(entry.Id, out _);
@@ -655,6 +746,53 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Runs one child execution, preferring the streaming tool loop and falling back to the
+    /// non-streaming API for legacy clients that do not implement streaming. The fallback is
+    /// limited to NotImplementedException/NotSupportedException so real provider failures still
+    /// surface through the normal child failure path.
+    /// </summary>
+    private async Task<AgentResult> ExecuteChildAsync(
+        CodingAgent agent,
+        AgentSession childSession,
+        RunSpec spec,
+        CancellationToken ct)
+    {
+        Volatile.Write(ref _lastChildUsedStreaming, 0);
+        AgentResult? result = null;
+        var streamingStarted = false;
+        try
+        {
+            await foreach (var update in agent.ExecuteStreamingAsync(
+                               childSession, spec.Task, spec.Images, ct).ConfigureAwait(false))
+            {
+                // Only a failure to start streaming may fall back to the legacy non-streaming
+                // path. Once any update arrived (or a tool round ran), restarting would replay
+                // side effects: a child could write the same artifact or run the same shell
+                // command twice. After this boundary a streaming failure is a normal failure.
+                streamingStarted = true;
+                if (update.Kind == StreamingUpdateKind.Completed)
+                    result = update.Result;
+            }
+        }
+        catch (Exception ex) when (!streamingStarted && ex is NotImplementedException or NotSupportedException)
+        {
+            // Legacy clients may never have implemented GetStreamingResponseAsync. Route them
+            // through the same session-backed manual tool loop (exact per-call MaxSteps budget,
+            // tool authorization, mid-loop compaction and terminal-answer extraction) rather than
+            // FunctionInvokingChatClient.
+            return await agent.ExecuteManualToolLoopNonStreamingAsync(childSession, spec.Task, spec.Images, ct)
+                .ConfigureAwait(false);
+        }
+
+        Volatile.Write(ref _lastChildUsedStreaming, 1);
+        return result ?? new AgentResult
+        {
+            Status = "Error",
+            Message = "Sub-agent produced no result.",
+        };
+    }
+
     /// <summary>Disposes a manager-owned client, never throwing and never blocking synchronously.</summary>
     private async ValueTask DisposeOwnedClientAsync(IChatClient? client)
     {
@@ -672,13 +810,13 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to dispose sub-agent client");
+            SafeLogWarning(ex, "Failed to dispose sub-agent client");
         }
     }
 
-    private static SubAgentInfo ValidationFailure(string message)
+    private SubAgentInfo ValidationFailure(string message)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         return new SubAgentInfo
         {
             Id = string.Empty,
@@ -687,7 +825,8 @@ public sealed class SubAgentManager : IAsyncDisposable
             Error = message,
             Summary = null,
             StartedAt = now,
-            CompletedAt = now
+            CompletedAt = now,
+            Elapsed = TimeSpan.Zero
         };
     }
 
@@ -711,7 +850,7 @@ public sealed class SubAgentManager : IAsyncDisposable
 
     private async Task RunAsync(Entry entry, RunSpec spec)
     {
-        var timeoutCts = entry.TimeoutCts!;
+        CancellationTokenSource? timeoutCts = null;
         var cancelCts = entry.CancelCts!;
         CancellationTokenSource? linked = null;
         var status = SubAgentStatus.Failed;
@@ -724,9 +863,31 @@ public sealed class SubAgentManager : IAsyncDisposable
             OnSubAgentRunStarting?.Invoke();
 
             // The caller's token is intentionally NOT linked: once started, the sub-agent's
-            // lifetime is governed solely by its own timeout and CancelAllAsync.
+            // lifetime is governed solely by its own TimeProvider-backed timeout and CancelAllAsync.
+            // Sample the monotonic origin immediately before arming the timer so scheduling jitter
+            // never makes the displayed countdown more optimistic than the real deadline.
+            var timeoutStartTimestamp = spec.TimeProvider.GetTimestamp();
+            timeoutCts = new CancellationTokenSource(spec.Timeout, spec.TimeProvider);
             linked = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancelCts.Token);
-            timeoutCts.CancelAfter(spec.Timeout);
+
+            var childContext = new SubAgentChildContext
+            {
+                SubAgentId = entry.Id,
+                ModelId = spec.Model,
+                EnableBash = spec.EnableBash,
+                EnableFileOps = spec.EnableFileOps,
+                EnableFileWrites = spec.EnableFileWrites,
+                EnableSkills = spec.EnableSkills,
+                WorkDirectory = spec.WorkDirectory,
+                VirtualWorkDirectory = spec.VirtualWorkDirectory
+            };
+
+            // Copy and validate exactly the list that is registered. A factory returning a mutable or
+            // stateful list must not be able to change the tool surface between validation and use.
+            var childCustomTools = spec.ChildCustomToolsFactory?.Invoke(childContext)?.ToList()
+                                   ?? new List<AITool>();
+            CodingAgent.ThrowOnReservedToolNames(childCustomTools);
+            linked.Token.ThrowIfCancellationRequested();
 
             var subOptions = new AgentOptions
             {
@@ -736,11 +897,19 @@ public sealed class SubAgentManager : IAsyncDisposable
                 EnableFileOps = spec.EnableFileOps,
                 EnableFileWrites = spec.EnableFileWrites,
                 EnableSkills = spec.EnableSkills,
-                CustomTools = new List<AITool>(),
-                AutoLoadWorkspaceInstructions = false,
+                CustomTools = childCustomTools,
+                AutoLoadWorkspaceInstructions = spec.AutoLoadWorkspaceInstructions,
+                CustomInstructions = spec.CustomInstructions,
+                ShowToolCallsInStream = true,
+                RethrowStreamingNotImplemented = true,
+                ForceBoundedCompaction = spec.ForceBoundedCompaction ||
+                                         spec.SelectedModel?.CompactionRetainTokens is not null,
                 MaxContextTokens = spec.MaxContextTokens,
                 CompactionClient = spec.CompactionClient,
                 CompactionMaxTokens = spec.CompactionMaxTokens,
+                CompactionRetainTokens = spec.CompactionRetainTokens,
+                CompactionRetainRecent = spec.CompactionRetainRecent,
+                CompactionThreshold = spec.CompactionThreshold,
                 ReasoningEffort = spec.ReasoningEffort,
                 BashShell = spec.BashShell,
                 BashShellPath = spec.BashShellPath,
@@ -748,7 +917,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashHomeGuard = spec.BashHomeGuard,
                 BashCommandExecutor = spec.BashCommandExecutor,
                 VirtualWorkDirectory = spec.VirtualWorkDirectory,
-                Logger = _logger
+                Logger = _logger,
+                TimeProvider = spec.TimeProvider,
+                ExecutionTimeout = spec.Timeout,
+                ExecutionTimeoutStartTimestamp = timeoutStartTimestamp
             };
             if (spec.SystemPrompt != null)
                 subOptions.SystemPrompt = spec.SystemPrompt;
@@ -768,6 +940,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             // FileTools/BashTools/SkillTools keep the pre-authorization shape byte for byte.
             subOptions.AuthorizeTool = spec.ToolAuthorization?.AuthorizeTool;
             subOptions.ToolAuthorizationCorrelationId = spec.ToolAuthorization?.CorrelationId;
+            subOptions.ToolAuthorizationSubAgentId = entry.Id;
 
             OnSubAgentOptionsCreated?.Invoke(subOptions);
 
@@ -776,7 +949,22 @@ public sealed class SubAgentManager : IAsyncDisposable
             Volatile.Write(ref _lastChildOptions, subOptions);
 
             var agent = new CodingAgent(spec.Client, subOptions);
-            var result = await agent.ExecuteAsync(spec.Task, spec.Images, linked.Token).ConfigureAwait(false);
+            // Execute in an isolated in-memory session. The streaming tool loop is preferred because
+            // it preserves the child's multi-round history and makes per-model
+            // ContextWindow/CompactionRetainTokens overrides effective: the stateless
+            // ExecuteAsync(task, ...) path skips both the initial and mid-loop compaction checks.
+            //
+            // Compatibility fallback: older/host-supplied IChatClient implementations may implement
+            // only GetResponseAsync (their streaming method throws NotImplementedException). The
+            // pre-0.9 child path was non-streaming for exactly those clients, so keep it working
+            // while real provider clients use the streaming path.
+            var childSession = AgentSession.Create();
+            Volatile.Write(ref _lastChildSession, childSession);
+            var result = await ExecuteChildAsync(agent, childSession, spec, linked.Token).ConfigureAwait(false);
+
+            // A client that ignores cancellation can return normally after the token fired. Do
+            // not let that turn a cancelled/timed-out run into a Completed one.
+            linked.Token.ThrowIfCancellationRequested();
 
             if (!string.Equals(result.Status, "Success", StringComparison.Ordinal))
             {
@@ -789,10 +977,12 @@ public sealed class SubAgentManager : IAsyncDisposable
             {
                 status = SubAgentStatus.Completed;
 
-                // Preserve the successful sub-agent's final message verbatim: no
+                // Preserve the successful sub-agent's terminal tool-free answer verbatim: no
                 // truncation, trimming or normalization. The parent receives the
-                // complete text via AwaitAsync / await_sub_agents.
-                summary = result.Message ?? string.Empty;
+                // complete text via AwaitAsync / await_sub_agents. Fall back to the
+                // aggregate only for compatibility clients that do not populate the
+                // internal terminal-text companion.
+                summary = result.SubAgentTerminalText ?? result.Message ?? string.Empty;
                 error = null;
                 usage = result.Usage;
             }
@@ -802,7 +992,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             // Determine which source caused the cancellation. Timeout wins when both fired
             // only if the timeout source is the one that is cancelled; otherwise it is a
             // manager-initiated cancellation.
-            if (timeoutCts.IsCancellationRequested)
+            if (timeoutCts?.IsCancellationRequested == true)
             {
                 status = SubAgentStatus.TimedOut;
                 error = "Sub-agent timed out.";
@@ -817,7 +1007,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Sub-agent {Id} failed", entry.Id);
+            SafeLogWarning(ex, "Sub-agent {Id} failed", entry.Id);
             status = SubAgentStatus.Failed;
             summary = null;
             error = ex.Message;
@@ -826,14 +1016,45 @@ public sealed class SubAgentManager : IAsyncDisposable
         finally
         {
             // Dispose the owned client BEFORE signalling completion so awaiters can rely on
-            // "await returned ⇒ owned client already disposed".
-            await DisposeOwnedClientAsync(spec.OwnedClientForDisposal).ConfigureAwait(false);
-            Complete(entry, status, summary, error, usage);
-
-            try { linked?.Dispose(); } catch (ObjectDisposedException) { }
-            try { timeoutCts.Dispose(); } catch (ObjectDisposedException) { }
-            try { cancelCts.Dispose(); } catch (ObjectDisposedException) { }
-            try { _slots.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+            // "await returned ⇒ owned client already disposed". Nested try/finally blocks guarantee
+            // that no observer, logger or client-disposal fault can ever strand Completion or leak
+            // a concurrency slot.
+            try
+            {
+                await DisposeOwnedClientAsync(spec.OwnedClientForDisposal).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                SafeLogWarning(ex, "Failed to dispose sub-agent client for {Id}", entry.Id);
+            }
+            finally
+            {
+                try
+                {
+                    Complete(entry, status, summary, error, usage);
+                }
+                catch (Exception ex)
+                {
+                    SafeLogWarning(ex, "Sub-agent {Id} completion bookkeeping failed", entry.Id);
+                }
+                finally
+                {
+                    entry.Completion.TrySetResult(true);
+                    try { linked?.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose linked CTS for sub-agent {Id}", entry.Id); }
+                    try { timeoutCts?.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose timeout CTS for sub-agent {Id}", entry.Id); }
+                    try { cancelCts.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose cancel CTS for sub-agent {Id}", entry.Id); }
+                    try { _slots.Release(); }
+                    catch (ObjectDisposedException) { }
+                    catch (SemaphoreFullException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to release concurrency slot for sub-agent {Id}", entry.Id); }
+                }
+            }
         }
     }
 
@@ -907,34 +1128,67 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// </summary>
     private void Complete(Entry entry, SubAgentStatus status, string? summary, string? error, UsageDetails? usage)
     {
-        lock (entry)
+        DateTimeOffset completedAt;
+        long? completedTs;
+        try
         {
-            if (entry.Terminal != 0)
-                return;
-
-            // 1. Terminal fields first.
-            entry.Summary = summary;
-            entry.Error = error;
-            entry.InputTokens = usage?.InputTokenCount;
-            entry.OutputTokens = usage?.OutputTokenCount;
-            entry.CompletedAt = DateTimeOffset.UtcNow;
-            entry.Status = (int)status;
-
-            // 2. Terminal flag (guarded transition).
-            Interlocked.Exchange(ref entry.Terminal, 1);
+            completedAt = _timeProvider.GetUtcNow();
+            completedTs = _timeProvider.GetTimestamp();
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "TimeProvider failed during completion of sub-agent {Id}", entry.Id);
+            completedAt = DateTimeOffset.UtcNow;
+            completedTs = null;
         }
 
-        // 3. Enforce the history cap before waking waiters.
-        EvictHistory();
+        var transitioned = false;
+        lock (entry)
+        {
+            if (entry.Terminal == 0)
+            {
+                // 1. Terminal fields first.
+                entry.Summary = summary;
+                entry.Error = error;
+                entry.InputTokens = usage?.InputTokenCount;
+                entry.OutputTokens = usage?.OutputTokenCount;
+                entry.CompletedAt = completedAt;
+                entry.CompletedTimestamp = completedTs;
+                entry.Status = (int)status;
 
-        // 4. Signal AwaitAsync waiters.
-        entry.Completion.TrySetResult(true);
+                // 2. Terminal flag (guarded transition).
+                Interlocked.Exchange(ref entry.Terminal, 1);
+                transitioned = true;
+            }
+        }
 
-        // 5. Fire the terminal event outside the lock, after waiters are signalled.
-        // Only reaches here when the transition actually happened (early-return above
-        // guards against double-Complete).
-        var terminalSnapshot = entry.Snapshot();
-        RaiseSubAgentChanged(terminalSnapshot);
+        if (!transitioned)
+        {
+            // Guarantee waiters wake even if a prior completion attempt somehow faulted after
+            // setting the terminal bit.
+            entry.Completion.TrySetResult(true);
+            return;
+        }
+
+        try
+        {
+            // 3. Fire the terminal notification BEFORE waking waiters. A host may persist
+            // usage/events in this callback; AwaitAsync/CancelAllAsync returning must mean that
+            // notification has finished, not merely that the runner reached a terminal status.
+            var terminalSnapshot = entry.Snapshot();
+            RaiseSubAgentChanged(terminalSnapshot);
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "Sub-agent {Id} terminal notification failed", entry.Id);
+        }
+        finally
+        {
+            // 4. Always enforce the history cap and wake AwaitAsync/CancelAllAsync waiters, even
+            // when a handler or logger threw.
+            try { EvictHistory(); } catch { }
+            entry.Completion.TrySetResult(true);
+        }
     }
 
     private void EvictHistory()
@@ -1019,6 +1273,78 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Cancels one tracked sub-agent and waits for it to reach a terminal status. Unknown or blank
+    /// ids return <see langword="null"/>. Cancelling a sub-agent that already completed is a no-op
+    /// that returns its final snapshot.
+    /// </summary>
+    /// <param name="id">The sub-agent id to cancel.</param>
+    /// <param name="ct">Cancels this wait without cancelling the sub-agent.</param>
+    /// <returns>The sub-agent's final snapshot, or <see langword="null"/> when the id is unknown.</returns>
+    public async Task<SubAgentInfo?> CancelAsync(string? id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        if (!_entries.TryGetValue(id, out var entry)) return null;
+
+        if (Volatile.Read(ref entry.Terminal) == 0)
+        {
+            try { entry.CancelCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+        }
+
+        await WaitForAsync(entry, ct).ConfigureAwait(false);
+        return entry.Snapshot();
+    }
+
+    /// <summary>
+    /// Cancels the sub-agent with the given process-unique <see cref="SubAgentInfo.RunKey"/>.
+    /// Unlike <see cref="CancelAsync(string?, CancellationToken)"/>, this cannot be ambiguous when
+    /// more than one manager generation has used the same short id (for example <c>sub-1</c>).
+    /// </summary>
+    /// <param name="runKey">The run key shown by a host for the run to cancel.</param>
+    /// <param name="ct">Cancels this wait without cancelling the sub-agent.</param>
+    /// <returns>The final snapshot, or <c>null</c> when no tracked run has that key.</returns>
+    public async Task<SubAgentInfo?> CancelByRunKeyAsync(string? runKey, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(runKey)) return null;
+
+        Entry? match = null;
+        var matchedPrefix = false;
+        foreach (var entry in _entries.Values)
+        {
+            if (string.Equals(entry.RunKey, runKey, StringComparison.Ordinal))
+            {
+                match = entry;
+                matchedPrefix = false;
+                break;
+            }
+
+            if (entry.RunKey.StartsWith(runKey, StringComparison.Ordinal))
+            {
+                // A prefix is convenient because the CLI shows a short run handle, but it is
+                // only safe when exactly one live run matches it.
+                if (matchedPrefix)
+                    return null;
+                match = entry;
+                matchedPrefix = true;
+            }
+        }
+
+        if (match is null)
+            return null;
+
+        if (Volatile.Read(ref match.Terminal) == 0)
+        {
+            try { match.CancelCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", match.Id); }
+        }
+
+        await WaitForAsync(match, ct).ConfigureAwait(false);
+        return match.Snapshot();
+    }
+
     /// <summary>Cancels all running sub-agents and waits until each has reached a terminal status.</summary>
     public Task CancelAllAsync() => CancelAllCoreAsync();
 
@@ -1031,7 +1357,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             if (Volatile.Read(ref entry.Terminal) == 1) continue;
             try { entry.CancelCts?.Cancel(); }
             catch (ObjectDisposedException) { }
-            catch (Exception ex) { _logger.LogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
         }
 
         foreach (var entry in snapshot)
@@ -1042,7 +1368,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 try { await runner.ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    _logger.LogDebug(ex, "Sub-agent {Id} ended with an exception", entry.Id);
+                    SafeLogDebug(ex, "Sub-agent {Id} ended with an exception", entry.Id);
 
                     // The runner Task itself faulted, so its own completion handler never
                     // ran and the entry would otherwise never reach a terminal status —
@@ -1052,39 +1378,97 @@ public sealed class SubAgentManager : IAsyncDisposable
             }
 
             try { await entry.Completion.Task.ConfigureAwait(false); }
-            catch (Exception ex) { _logger.LogDebug(ex, "Sub-agent {Id} completion faulted", entry.Id); }
+            catch (Exception ex) { SafeLogDebug(ex, "Sub-agent {Id} completion faulted", entry.Id); }
+        }
+
+        // Synchronize reading _entries and _runnerTasks with StartAsync publication so no
+        // newly launched runner can slip past the empty check without being cancelled and joined.
+        while (true)
+        {
+            Entry[] entriesNow;
+            KeyValuePair<Task, Entry>[] activeRunners;
+            lock (_lifecycleSync)
+            {
+                entriesNow = _entries.Values.ToArray();
+                activeRunners = _runnerTasks.ToArray();
+            }
+
+            foreach (var entry in entriesNow)
+            {
+                if (Volatile.Read(ref entry.Terminal) == 1) continue;
+                try { entry.CancelCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            }
+
+            if (activeRunners.Length == 0)
+                break;
+
+            foreach (var (_, entry) in activeRunners)
+            {
+                if (Volatile.Read(ref entry.Terminal) == 1) continue;
+                try { entry.CancelCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex) { SafeLogWarning(ex, "Failed to cancel sub-agent {Id}", entry.Id); }
+            }
+
+            try { await Task.WhenAll(activeRunners.Select(kv => kv.Key)).ConfigureAwait(false); }
+            catch (Exception ex) { SafeLogDebug(ex, "A sub-agent runner faulted during cancellation"); }
         }
     }
 
     private void RaiseSubAgentChanged(SubAgentInfo info)
     {
-        var handlers = SubAgentChanged?.GetInvocationList();
+        Delegate[]? handlers;
+        try
+        {
+            handlers = SubAgentChanged?.GetInvocationList();
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "Failed to enumerate SubAgentChanged handlers.");
+            return;
+        }
         if (handlers is null || handlers.Length == 0) return;
         foreach (var handler in handlers)
         {
-            var fresh = new SubAgentInfo
-            {
-                Id = info.Id,
-                Task = info.Task,
-                Status = info.Status,
-                StartedAt = info.StartedAt,
-                CompletedAt = info.CompletedAt,
-                Model = info.Model,
-                Summary = info.Summary,
-                Error = info.Error,
-                InputTokens = info.InputTokens,
-                OutputTokens = info.OutputTokens,
-                Usage = info.Usage?.Clone()
-            };
             try
             {
+                var fresh = new SubAgentInfo
+                {
+                    Id = info.Id,
+                    RunKey = info.RunKey,
+                    Task = info.Task,
+                    Status = info.Status,
+                    StartedAt = info.StartedAt,
+                    CompletedAt = info.CompletedAt,
+                    Elapsed = info.Elapsed,
+                    Model = info.Model,
+                    Summary = info.Summary,
+                    Error = info.Error,
+                    InputTokens = info.InputTokens,
+                    OutputTokens = info.OutputTokens,
+                    Usage = info.Usage?.Clone()
+                };
                 ((Action<SubAgentInfo>)handler)(fresh);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "SubAgentChanged handler threw an exception.");
+                SafeLogWarning(ex, "SubAgentChanged handler threw an exception.");
             }
         }
+    }
+
+    private void SafeLogWarning(Exception ex, string message, params object?[] args)
+    {
+        try { _logger.LogWarning(ex, message, args); }
+        catch { /* Diagnostics must never break lifecycle bookkeeping or slot release. */ }
+    }
+
+    private void SafeLogDebug(Exception ex, string message, params object?[] args)
+    {
+        try { _logger.LogDebug(ex, message, args); }
+        catch { /* Diagnostics must never break lifecycle bookkeeping or slot release. */ }
     }
 
     /// <summary>Cancels running sub-agents and releases resources.</summary>
@@ -1109,7 +1493,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Error while cancelling sub-agents during dispose");
+            SafeLogDebug(ex, "Error while cancelling sub-agents during dispose");
         }
 
         _slots.Dispose();

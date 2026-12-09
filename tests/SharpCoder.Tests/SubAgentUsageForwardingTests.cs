@@ -211,10 +211,20 @@ public class SubAgentUsageForwardingTests
                 : Task.FromResult(TextChildResponse("child done", 0, 0));
         }
 
-        /// <summary>The child runs through <see cref="CodingAgent.ExecuteAsync"/>, which never streams.</summary>
-        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
-            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-            => throw new NotSupportedException("A sub-agent run never streams.");
+        /// <summary>
+        /// The child now runs through the streaming tool loop, so its scripted non-streaming
+        /// response is replayed as stream updates (including the single usage update).
+        /// </summary>
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var response = await GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            foreach (var update in response.ToChatResponseUpdates())
+            {
+                yield return update;
+            }
+        }
 
         public object? GetService(Type serviceType, object? serviceKey = null)
             => serviceType == typeof(ChatClientMetadata)

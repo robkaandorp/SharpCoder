@@ -196,6 +196,16 @@ public class CodingAgentImageTests
         Assert.Equal(expectedImageCount, dataContents.Count);
     }
 
+    private static void AssertProjectedUserMessageHasTextAndImages(
+        ChatMessage userMsg, string expectedText, int expectedImageCount)
+    {
+        var text = userMsg.Contents.OfType<TextContent>().Select(c => c.Text).SingleOrDefault();
+        RuntimeContextTestAssertions.AssertProjectedUserText(text, expectedText);
+
+        var dataContents = userMsg.Contents.OfType<DataContent>().ToList();
+        Assert.Equal(expectedImageCount, dataContents.Count);
+    }
+
     // ── 1. ExecuteAsync (non-streaming) with images ──
 
     [Fact]
@@ -211,7 +221,7 @@ public class CodingAgentImageTests
         Assert.Single(client.ReceivedMessages);
         var received = client.ReceivedMessages[0];
         var userMsg = LastUserMessage(received);
-        AssertUserMessageHasTextAndImages(userMsg, "describe this", 2);
+        AssertProjectedUserMessageHasTextAndImages(userMsg, "describe this", 2);
 
         var dataContents = userMsg.Contents.OfType<DataContent>().ToList();
         Assert.Equal("image/png", dataContents[0].MediaType);
@@ -232,7 +242,7 @@ public class CodingAgentImageTests
         Assert.Single(client.ReceivedMessages);
         var received = client.ReceivedMessages[0];
         var userMsg = LastUserMessage(received);
-        AssertUserMessageHasTextAndImages(userMsg, "describe this", 2);
+        AssertProjectedUserMessageHasTextAndImages(userMsg, "describe this", 2);
 
         var dataContents = userMsg.Contents.OfType<DataContent>().ToList();
         Assert.Equal("image/png", dataContents[0].MediaType);
@@ -254,7 +264,7 @@ public class CodingAgentImageTests
         Assert.NotEmpty(client.ReceivedMessages);
         var initialMessages = client.ReceivedMessages[0];
         var userMsg = LastUserMessage(initialMessages);
-        AssertUserMessageHasTextAndImages(userMsg, "describe this", 2);
+        AssertProjectedUserMessageHasTextAndImages(userMsg, "describe this", 2);
 
         var dataContents = userMsg.Contents.OfType<DataContent>().ToList();
         Assert.Equal("image/png", dataContents[0].MediaType);
@@ -277,12 +287,12 @@ public class CodingAgentImageTests
         var session = AgentSession.Create("img-overflow");
         var ct = TestContext.Current.CancellationToken;
 
-        // Seed enough history so ForceCompactAsync can compact (needs more messages than
-        // the retained floor of 1).
-        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "previous question"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "previous answer"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "another question"));
-        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "another answer"));
+        // Seed enough history so overflow compaction reduces the prompt size (older messages
+        // must outweigh the compacted summary banner).
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "previous question " + new string('q', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "previous answer " + new string('a', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.User, "another question " + new string('q', 200)));
+        session.MessageHistory.Add(new ChatMessage(ChatRole.Assistant, "another answer " + new string('a', 200)));
 
         await foreach (var _ in agent.ExecuteStreamingAsync(session, "analyze this image", OneImage(), ct)) { }
 
@@ -292,7 +302,7 @@ public class CodingAgentImageTests
         // The retry's messages must still contain the task text AND the image.
         var retryMessages = client.StreamingReceivedMessages[1];
         var retryUserMsg = LastUserMessage(retryMessages);
-        AssertUserMessageHasTextAndImages(retryUserMsg, "analyze this image", 1);
+        AssertProjectedUserMessageHasTextAndImages(retryUserMsg, "analyze this image", 1);
 
         var dataContent = retryUserMsg.Contents.OfType<DataContent>().Single();
         Assert.Equal("image/png", dataContent.MediaType);
@@ -312,7 +322,7 @@ public class CodingAgentImageTests
 
         Assert.Single(client.ReceivedMessages);
         var userMsg = LastUserMessage(client.ReceivedMessages[0]);
-        Assert.Equal("hello", userMsg.Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(userMsg.Text, "hello");
         Assert.Empty(userMsg.Contents.OfType<DataContent>());
         Assert.Single(userMsg.Contents.OfType<TextContent>());
     }
@@ -328,7 +338,7 @@ public class CodingAgentImageTests
 
         Assert.Single(client.ReceivedMessages);
         var userMsg = LastUserMessage(client.ReceivedMessages[0]);
-        Assert.Equal("hello", userMsg.Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(userMsg.Text, "hello");
         Assert.Empty(userMsg.Contents.OfType<DataContent>());
         Assert.Single(userMsg.Contents.OfType<TextContent>());
     }

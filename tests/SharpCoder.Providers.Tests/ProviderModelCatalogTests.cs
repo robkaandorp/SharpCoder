@@ -219,13 +219,14 @@ public sealed class ProviderModelCatalogTests : IDisposable
     // ── Providers and credentials ───────────────────────────────────────────
 
     [Fact]
-    public async Task UnknownProvider_MissingCredentials_AndRetiredGithub_ThrowTheDocumentedMessages()
+    public async Task UnknownProvider_MissingCredentials_AndRemovedGithub_ThrowTheDocumentedMessages()
     {
         var unknown = await Assert.ThrowsAsync<InvalidOperationException>(() => ChatClientFactory.ListModelsAsync("nope", cancellationToken: Ct));
         Assert.Equal("Unknown LLM provider: 'nope'", unknown.Message);
 
+        // The retired GitHub Models provider was removed: it is simply an unknown provider now.
         var github = await Assert.ThrowsAsync<InvalidOperationException>(() => ChatClientFactory.ListModelsAsync("github", cancellationToken: Ct));
-        Assert.Contains("retired on 2026-07-30", github.Message);
+        Assert.Equal("Unknown LLM provider: 'github'", github.Message);
         Assert.False(ChatClientFactory.CanListModels("github"));
 
         var cloud = await Assert.ThrowsAsync<InvalidOperationException>(() => ChatClientFactory.ListModelsAsync("ollama-cloud", cancellationToken: Ct));

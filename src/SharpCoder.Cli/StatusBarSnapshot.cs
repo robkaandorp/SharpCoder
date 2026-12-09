@@ -21,7 +21,8 @@ internal sealed record StatusBarSnapshot(
     double CompactionThreshold,
     SandboxMode Sandbox = SandboxMode.Off,
     string Activity = "idle",
-    TimeSpan? ActivityElapsed = null)
+    TimeSpan? ActivityElapsed = null,
+    int RunningSubAgents = 0)
 {
     /// <summary>Returns a copy with the current live activity and optional elapsed time.</summary>
     public StatusBarSnapshot WithActivity(string activity, TimeSpan? elapsed = null) =>
@@ -43,6 +44,17 @@ internal sealed class StatusBarSnapshotCache
 
     private volatile Entry? _entry;
     private volatile bool _dirty = true;
+    private Func<int>? _runningSubAgents;
+
+    /// <summary>
+    /// Live sub-agent count folded into <see cref="Current"/> without marking the baseline dirty.
+    /// The count changes independently of sessions, so the heartbeat can read it on every repaint.
+    /// </summary>
+    public Func<int>? RunningSubAgentsProvider
+    {
+        get => _runningSubAgents;
+        set => _runningSubAgents = value;
+    }
 
     /// <summary>Marks the cached baseline stale so the next eligible boundary recomputes it.</summary>
     public void MarkDirty() => _dirty = true;
@@ -123,8 +135,12 @@ internal sealed class StatusBarSnapshotCache
 
         var lastKnown = entry.Session?.LastKnownContextTokens ?? 0;
         var contextTokens = Math.Max(lastKnown, entry.BaselineEstimatedTokens);
-        return contextTokens == entry.Baseline.ContextTokens
+        var snapshot = contextTokens == entry.Baseline.ContextTokens
             ? entry.Baseline
             : entry.Baseline with { ContextTokens = contextTokens };
+        var runningSubAgents = _runningSubAgents?.Invoke() ?? 0;
+        return runningSubAgents == snapshot.RunningSubAgents
+            ? snapshot
+            : snapshot with { RunningSubAgents = runningSubAgents };
     }
 }
