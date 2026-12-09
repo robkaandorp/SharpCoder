@@ -45,6 +45,7 @@ public sealed class CodingAgent : IAsyncDisposable
     private readonly AgentOptions _options;
     private readonly ILogger _logger;
     private readonly ContextCompactor _compactor;
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// The host tool-authorization pair captured ONCE at construction, or <c>null</c> when the agent
@@ -153,7 +154,13 @@ public sealed class CodingAgent : IAsyncDisposable
             // host change made after construction (but before the first execution) reach every
             // sub-agent this agent starts. Passing null here means "authorization off for this
             // agent", so a later enable on the live options cannot retro-guard its children either.
-            _subAgentManager = new SubAgentManager(snapshot, _client, _options, _logger, CapturedToolAuthorization);
+            _subAgentManager = new SubAgentManager(
+                snapshot,
+                _client,
+                _options,
+                _logger,
+                CapturedToolAuthorization,
+                _timeProvider);
             _subAgentManager.SubAgentChanged += OnSubAgentChanged;
             Interlocked.Increment(ref _subAgentManagerCreateCount);
             return _subAgentManager;
@@ -209,6 +216,7 @@ public sealed class CodingAgent : IAsyncDisposable
         _client = client;
         _sanitizingClient = new ToolCallNameSanitizingChatClient(client);
         _options = options;
+        _timeProvider = options.TimeProvider ?? TimeProvider.System;
         _logger = options.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         // When no dedicated compaction client is configured, the compactor shares the main client
         // and ALWAYS uses cache-friendly auto-compaction (replay the session verbatim as the
@@ -299,6 +307,7 @@ public sealed class CodingAgent : IAsyncDisposable
                     Status = info.Status,
                     StartedAt = info.StartedAt,
                     CompletedAt = info.CompletedAt,
+                    Elapsed = info.Elapsed,
                     Model = info.Model,
                     Summary = info.Summary,
                     Error = info.Error,
@@ -392,6 +401,10 @@ public sealed class CodingAgent : IAsyncDisposable
             throw new ObjectDisposedException(nameof(CodingAgent));
         _logger.LogInformation("Starting coding agent task in {Dir}", _options.WorkDirectory);
 
+        var turnStartedUtc = _timeProvider.GetUtcNow();
+        var turnStartTimestamp = _timeProvider.GetTimestamp();
+        var turnStartLocalDate = TimeZoneInfo.ConvertTime(turnStartedUtc, _timeProvider.LocalTimeZone).Date;
+
         // Execution-local recording: created before anything can call a model, so the usage of this
         // execution can never mix with a concurrent execution on the same agent.
         var recorder = new UsageRecorder(_options, session, _logger);
@@ -411,9 +424,13 @@ public sealed class CodingAgent : IAsyncDisposable
 
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
-        var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder);
 
         var messages = BuildMessages(session, userMessage, images);
+        var activeUserMessage = messages[messages.Count - 1];
+        StampTurnStartUserMessage(activeUserMessage, session, messages, turnStartedUtc, RuntimeBudgetMode.SdkRounds);
+
+        var attemptState = CreateSdkAttemptState(session, messages, turnStartTimestamp, turnStartLocalDate);
+        var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder, attemptState);
 
         // Capture diagnostics before the LLM call so they're available even on failure
         var diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
@@ -443,9 +460,15 @@ public sealed class CodingAgent : IAsyncDisposable
                             session, _options, recorder, CompactionCheckpointReason.Overflow, ct))
                         throw;
                     messages = BuildMessages(session, userMessage, images);
+                    activeUserMessage = messages[messages.Count - 1];
+                    StampTurnStartUserMessage(activeUserMessage, session, messages, turnStartedUtc, RuntimeBudgetMode.SdkRounds);
+                    attemptState.Reset(initialAnchorTokens: 0, initialAccountedCount: 0);
+                    recordingClient.ResetRoundInputTokens();
                     diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
                 }
             }
+            attemptState.CaptureFinalRoundTokens(recordingClient);
+            ct.ThrowIfCancellationRequested();
             var toolCalls = AgentResult.CountToolCalls(response.Messages);
             var finalText = response.Text ?? "No text response.";
 
@@ -457,15 +480,11 @@ public sealed class CodingAgent : IAsyncDisposable
                     response.Usage.InputTokenCount, response.Usage.OutputTokenCount, response.Usage.TotalTokenCount);
             }
 
-            if (session != null)
-                session.LastKnownContextTokens = recordingClient.LastRoundInputTokens
-                    ?? response.Usage?.InputTokenCount ?? session.LastKnownContextTokens;
-
             // Update session with new messages. Cumulative token counters and session.Usage were
             // already updated by the recorder as each model call ended.
             if (session != null)
             {
-                UpdateSession(session, userMessage, images, response, recordingClient);
+                UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc);
             }
 
             if (response.FinishReason == ChatFinishReason.ToolCalls)
@@ -587,6 +606,10 @@ public sealed class CodingAgent : IAsyncDisposable
             throw new ObjectDisposedException(nameof(CodingAgent));
         _logger.LogInformation("Starting streaming coding agent task in {Dir}", _options.WorkDirectory);
 
+        var turnStartedUtc = _timeProvider.GetUtcNow();
+        var turnStartTimestamp = _timeProvider.GetTimestamp();
+        var turnStartLocalDate = TimeZoneInfo.ConvertTime(turnStartedUtc, _timeProvider.LocalTimeZone).Date;
+
         // Execution-local recording: created before anything can call a model, so the usage of this
         // execution can never mix with a concurrent execution on the same agent.
         var recorder = new UsageRecorder(_options, session, _logger);
@@ -608,15 +631,21 @@ public sealed class CodingAgent : IAsyncDisposable
         if (_options.ShowToolCallsInStream)
         {
             await foreach (var update in StreamWithToolCallsAsync(
-                session, userMessage, images, recorder, chatOptions, useStreaming: true, ct))
+                session, userMessage, images, recorder, chatOptions, useStreaming: true,
+                turnStartedUtc, turnStartTimestamp, turnStartLocalDate, ct))
                 yield return update;
             yield break;
         }
 
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
-        var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder);
+
         var messages = BuildMessages(session, userMessage, images);
+        var activeUserMessage = messages[messages.Count - 1];
+        StampTurnStartUserMessage(activeUserMessage, session, messages, turnStartedUtc, RuntimeBudgetMode.SdkRounds);
+
+        var attemptState = CreateSdkAttemptState(session, messages, turnStartTimestamp, turnStartLocalDate);
+        var (wrappedClient, recordingClient) = BuildWrappedClientWithRecord(recorder, attemptState);
         var diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
 
         var updates = new List<ChatResponseUpdate>();
@@ -688,6 +717,8 @@ public sealed class CodingAgent : IAsyncDisposable
 
         // Build a ChatResponse from the accumulated stream updates for session tracking
         var response = BuildResponseFromUpdates(updates);
+        attemptState.CaptureFinalRoundTokens(recordingClient);
+        ct.ThrowIfCancellationRequested();
         var toolCalls = AgentResult.CountToolCalls(response.Messages);
         var finalText = BuildDisplayText(updates);
         if (string.IsNullOrEmpty(finalText)) finalText = "No text response.";
@@ -701,7 +732,7 @@ public sealed class CodingAgent : IAsyncDisposable
 
         if (session != null)
         {
-            UpdateSession(session, userMessage, images, response, recordingClient);
+            UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc);
         }
 
         if (response.FinishReason == ChatFinishReason.ToolCalls)
@@ -738,6 +769,10 @@ public sealed class CodingAgent : IAsyncDisposable
             throw new ObjectDisposedException(nameof(CodingAgent));
         _logger.LogInformation("Starting legacy non-streaming manual tool loop in {Dir}", _options.WorkDirectory);
 
+        var turnStartedUtc = _timeProvider.GetUtcNow();
+        var turnStartTimestamp = _timeProvider.GetTimestamp();
+        var turnStartLocalDate = TimeZoneInfo.ConvertTime(turnStartedUtc, _timeProvider.LocalTimeZone).Date;
+
         var recorder = new UsageRecorder(_options, session, _logger);
         var chatOptions = BuildChatOptions(recorder, ct);
         if (session != null)
@@ -748,7 +783,8 @@ public sealed class CodingAgent : IAsyncDisposable
 
         AgentResult? completed = null;
         await foreach (var update in StreamWithToolCallsAsync(
-            session, userMessage, images, recorder, chatOptions, useStreaming: false, ct).ConfigureAwait(false))
+            session, userMessage, images, recorder, chatOptions, useStreaming: false,
+            turnStartedUtc, turnStartTimestamp, turnStartLocalDate, ct).ConfigureAwait(false))
         {
             if (update.Kind == StreamingUpdateKind.Completed)
                 completed = update.Result;
@@ -775,21 +811,33 @@ public sealed class CodingAgent : IAsyncDisposable
         UsageRecorder recorder,
         ChatOptions chatOptions,
         bool useStreaming,
+        DateTimeOffset turnStartedUtc,
+        long turnStartTimestamp,
+        DateTime turnStartLocalDate,
         [EnumeratorCancellation] CancellationToken ct)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(CodingAgent));
+
         var messages = BuildMessages(session, userMessage, images);
         var activeUserMessage = messages[messages.Count - 1];
+        StampTurnStartUserMessage(activeUserMessage, session, messages, turnStartedUtc, RuntimeBudgetMode.ManualSteps);
         var diagnostics = BuildDiagnostics(messages, chatOptions, userMessage, session);
 
-        // One recording wrapper for the whole execution: it records every round (all of them are
-        // Agent-source calls) while still passing through the outbound tool-call name sanitizer, so
-        // a malformed name in the request never reaches the provider.
+        long lastReportedInputTokens = session is not null && session.LastKnownContextTokens > 0
+            ? session.LastKnownContextTokens
+            : 0;
+        int accountedMessageCount = lastReportedInputTokens > 0
+            ? RuntimeContextFormatter.ComputeInitialAccountedCount(messages, session)
+            : 0;
+
+        // Outbound stack: RuntimeContextProjectingChatClient -> UsageRecordingChatClient ->
+        // ToolCallNameSanitizingChatClient -> _client.
         var recordingClient = new UsageRecordingChatClient(
             _sanitizingClient,
             recorder,
             ignoreUnsupportedStreaming: useStreaming && _options.RethrowStreamingNotImplemented);
+        var outboundClient = new RuntimeContextProjectingChatClient(recordingClient);
 
         var allResponseMessages = new List<ChatMessage>();
         int totalToolCalls = 0;
@@ -815,9 +863,10 @@ public sealed class CodingAgent : IAsyncDisposable
             // This wrapper is reused across rounds. Do not let a round that reports no usage
             // carry the previous round's exact prompt size forward.
             recordingClient.ResetRoundInputTokens();
+            var sentMessageCount = messages.Count;
             if (useStreaming)
             {
-                var enumerator = recordingClient.GetStreamingResponseAsync(messages, chatOptions, ct)
+                var enumerator = outboundClient.GetStreamingResponseAsync(messages, chatOptions, ct)
                     .GetAsyncEnumerator(ct);
                 try
                 {
@@ -862,7 +911,7 @@ public sealed class CodingAgent : IAsyncDisposable
             {
                 try
                 {
-                    nonStreamResponse = await recordingClient.GetResponseAsync(messages, chatOptions, ct)
+                    nonStreamResponse = await outboundClient.GetResponseAsync(messages, chatOptions, ct)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { throw; }
@@ -889,6 +938,8 @@ public sealed class CodingAgent : IAsyncDisposable
                         if (afterTokens < beforeTokens)
                         {
                             overflowRetriedThisRound = true;
+                            lastReportedInputTokens = 0;
+                            accountedMessageCount = 0;
                             // The live list is authoritative after mid-loop compaction: it holds
                             // the in-flight assistant/tool exchanges that are not in
                             // session.MessageHistory yet. Retrying from a rebuilt session would
@@ -924,11 +975,17 @@ public sealed class CodingAgent : IAsyncDisposable
             if (response.ModelId != null) lastModelId = response.ModelId;
             if (response.Usage != null) lastUsage = response.Usage;
 
-            if (session != null)
+            var roundInputTokens = recordingClient.LastRoundInputTokens ?? response.Usage?.InputTokenCount;
+            if (roundInputTokens is > 0)
             {
-                var roundInputTokens = recordingClient.LastRoundInputTokens ?? response.Usage?.InputTokenCount;
-                if (roundInputTokens != null)
+                lastReportedInputTokens = roundInputTokens.Value;
+                accountedMessageCount = sentMessageCount;
+                if (session != null)
+                {
                     session.LastKnownContextTokens = roundInputTokens.Value;
+                    var sysOffset = messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0;
+                    session.LastKnownContextMessageCount = Math.Max(0, sentMessageCount - sysOffset);
+                }
             }
 
             // Reconstruct the response from streaming updates
@@ -976,6 +1033,7 @@ public sealed class CodingAgent : IAsyncDisposable
             // exchange (each assistant tool call has one matching tool result) when the session is
             // resumed on the next turn.
             var processedInBatch = 0;
+            var executedBatch = new List<(FunctionResultContent Frc, TimeSpan Elapsed, long FinishedTimestamp, DateTimeOffset FinishedUtc)>(functionCalls.Count);
             foreach (var fc in functionCalls)
             {
                 if (steps >= _options.MaxSteps)
@@ -1011,7 +1069,7 @@ public sealed class CodingAgent : IAsyncDisposable
                 var tool = chatOptions.Tools?.OfType<AIFunction>().FirstOrDefault(f => f.Name == fc.Name);
                 object? result = null;
                 var isError = false;
-                var startedAt = structured ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                var toolStartTimestamp = _timeProvider.GetTimestamp();
                 ToolCallFacts? facts = null;
                 if (tool != null)
                 {
@@ -1053,16 +1111,27 @@ public sealed class CodingAgent : IAsyncDisposable
                     isError = true;
                 }
 
+                // Measure immediately after invocation completes — before yielding preview or updates.
+                var finishedTimestamp = _timeProvider.GetTimestamp();
+                var finishedUtc = _timeProvider.GetUtcNow();
+                var toolElapsed = _timeProvider.GetElapsedTime(toolStartTimestamp, finishedTimestamp);
+                if (toolElapsed < TimeSpan.Zero)
+                    toolElapsed = TimeSpan.Zero;
+
+                // Add tool result to conversation for the next round.
+                var frc = new FunctionResultContent(fc.CallId, result);
+                var resultMessage = new ChatMessage(ChatRole.Tool, new AIContent[] { frc });
+                messages.Add(resultMessage);
+                allResponseMessages.Add(resultMessage);
+                executedBatch.Add((frc, toolElapsed, finishedTimestamp, finishedUtc));
+
                 // Yield formatted result (first line, truncated)
-                var resultStr = result?.ToString() ?? "(no result)";
+                var resultStr = SafeResultToString(result);
                 var firstLine = TruncateFirstLine(resultStr, 120);
                 yield return StreamingUpdate.TextDelta($"> {firstLine}\n");
 
                 if (structured)
                 {
-                    var elapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - startedAt;
-                    var elapsed = TimeSpan.FromTicks(
-                        elapsedTicks * TimeSpan.TicksPerSecond / System.Diagnostics.Stopwatch.Frequency);
                     yield return StreamingUpdate.ToolFinished(new ToolCallUpdate
                     {
                         Name = fc.Name,
@@ -1070,16 +1139,52 @@ public sealed class CodingAgent : IAsyncDisposable
                         Arguments = argumentSnapshot,
                         Result = resultStr,
                         IsError = isError,
-                        Elapsed = elapsed,
+                        Elapsed = toolElapsed,
                         Facts = facts,
                     });
                 }
+            }
 
-                // Add tool result to conversation for the next round
-                var resultMessage = new ChatMessage(ChatRole.Tool,
-                    new AIContent[] { new FunctionResultContent(fc.CallId, result) });
-                messages.Add(resultMessage);
-                allResponseMessages.Add(resultMessage);
+            if (executedBatch.Count > 0)
+            {
+                // Place the full footer on the final projectable executed call (unless budgetExhausted
+                // stopped the batch with no subsequent model call) so a trailing POCO does not hide
+                // turn, wall-clock, context pressure, and budget cues from the model.
+                var fullFooterIdx = -1;
+                if (!budgetExhausted)
+                {
+                    fullFooterIdx = executedBatch.Count - 1;
+                    for (var idx = executedBatch.Count - 1; idx >= 0; idx--)
+                    {
+                        if (RuntimeContextProjection.TryExtractProjectableString(executedBatch[idx].Frc.Result, out _))
+                        {
+                            fullFooterIdx = idx;
+                            break;
+                        }
+                    }
+                }
+
+                var batchEnd = executedBatch[executedBatch.Count - 1];
+                for (var idx = 0; idx < executedBatch.Count; idx++)
+                {
+                    var item = executedBatch[idx];
+                    var footer = idx == fullFooterIdx
+                        ? RuntimeContextFormatter.FormatToolFullFooter(
+                            _options,
+                            messages,
+                            lastReportedInputTokens,
+                            accountedMessageCount,
+                            item.Elapsed,
+                            turnStartTimestamp,
+                            turnStartLocalDate,
+                            steps,
+                            RuntimeBudgetMode.ManualSteps,
+                            _timeProvider,
+                            completedTimestamp: batchEnd.FinishedTimestamp,
+                            completedUtc: batchEnd.FinishedUtc)
+                        : RuntimeContextFormatter.FormatToolShortFooter(item.Elapsed);
+                    RuntimeContextMetadata.StampFunctionResult(item.Frc, footer, (long)item.Elapsed.TotalMilliseconds);
+                }
             }
 
             if (budgetExhausted)
@@ -1118,9 +1223,23 @@ public sealed class CodingAgent : IAsyncDisposable
             // The active user message must survive mid-loop summarization: the next provider
             // round is still fulfilling this task, and a prompt containing only a summary and
             // tool messages may cause the provider to return no continuation.
-            await _compactor.CompactIfNeededAsync(
+            var countBeforeCompaction = messages.Count;
+            var firstNonSystemIdx = messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0;
+            var firstNonSystemBefore = firstNonSystemIdx < messages.Count ? messages[firstNonSystemIdx] : null;
+            var compacted = await _compactor.CompactIfNeededAsync(
                 session, messages, _options, recorder, activeUserMessage, chatOptions, ct);
+            var firstNonSystemAfter = firstNonSystemIdx < messages.Count ? messages[firstNonSystemIdx] : null;
+            if (compacted
+                || messages.Count != countBeforeCompaction
+                || !ReferenceEquals(firstNonSystemBefore, firstNonSystemAfter)
+                || (session is not null && session.LastKnownContextTokens == 0))
+            {
+                lastReportedInputTokens = 0;
+                accountedMessageCount = 0;
+            }
         }
+
+        ct.ThrowIfCancellationRequested();
 
         // Update session from the authoritative messages list.
         // messages contains: [system prompt, (compacted summary OR full history), user message, tool calls/results...]
@@ -1131,7 +1250,8 @@ public sealed class CodingAgent : IAsyncDisposable
             session.MessageHistory = new List<ChatMessage>(messages.Skip(startIdx));
 
             session.TotalToolCalls += totalToolCalls;
-            session.LastActivityAt = DateTimeOffset.UtcNow;
+            session.LastTurnStartedAt = turnStartedUtc;
+            session.LastActivityAt = _timeProvider.GetUtcNow();
             // Cumulative token counters and session.Usage were already updated by the recorder as
             // each round ended; no usage is added here any more (that would double-count).
         }
@@ -1295,24 +1415,79 @@ public sealed class CodingAgent : IAsyncDisposable
     }
 
     /// <summary>
-    /// Builds the per-execution client chain: FunctionInvokingChatClient → recording client →
-    /// sanitizer → raw client. The recording client sits above the raw client so every model call
-    /// (each internal tool-call round trip included) is recorded exactly once, and it also exposes
-    /// the latest round's input token count for <see cref="AgentSession.LastKnownContextTokens"/>.
-    /// The sanitizer must sit BELOW function invocation so tool dispatch (and its not-found
-    /// handling) still sees the name the model actually produced.
+    /// Builds the per-execution client chain: FunctionInvokingChatClient →
+    /// <see cref="SdkToolLoopRuntimeStampingClient"/> → <see cref="RuntimeContextProjectingChatClient"/> →
+    /// recording client → sanitizer → raw client.
     /// </summary>
-    private (IChatClient Wrapped, UsageRecordingChatClient Recording) BuildWrappedClientWithRecord(UsageRecorder recorder)
+    private (IChatClient Wrapped, UsageRecordingChatClient Recording) BuildWrappedClientWithRecord(
+        UsageRecorder recorder,
+        SdkToolLoopRuntimeAttemptState attemptState)
     {
         var recording = new UsageRecordingChatClient(_sanitizingClient, recorder);
-        var wrapped = new ChatClientBuilder(recording)
+        var projecting = new RuntimeContextProjectingChatClient(recording);
+        var stamping = new SdkToolLoopRuntimeStampingClient(projecting, attemptState, recording);
+        var wrapped = new ChatClientBuilder(stamping)
             .UseFunctionInvocation(configure: fic =>
             {
                 fic.MaximumIterationsPerRequest = _options.MaxSteps;
                 fic.IncludeDetailedErrors = true;
+                fic.FunctionInvoker = async (context, callCt) =>
+                {
+                    var startedAt = _timeProvider.GetTimestamp();
+                    try
+                    {
+                        var result = await context.Function.InvokeAsync(context.Arguments, callCt).ConfigureAwait(false);
+                        // Clone any tool-returned FunctionResultContent so neither M.E.AI nor SharpCoder
+                        // can mutate or cross-contaminate a tool-owned singleton instance across invocations.
+                        return result is FunctionResultContent returnedFrc
+                            ? SdkToolLoopRuntimeAttemptState.CloneToolReturnedResult(returnedFrc)
+                            : result;
+                    }
+                    finally
+                    {
+                        var elapsed = _timeProvider.GetElapsedTime(startedAt);
+                        attemptState.RecordToolTiming(context.FunctionCallIndex, elapsed);
+                    }
+                };
             })
             .Build();
         return (wrapped, recording);
+    }
+
+    private SdkToolLoopRuntimeAttemptState CreateSdkAttemptState(
+        AgentSession? session,
+        IReadOnlyList<ChatMessage> messages,
+        long turnStartTimestamp,
+        DateTime turnStartLocalDate)
+    {
+        var anchor = session is not null && session.LastKnownContextTokens > 0
+            ? session.LastKnownContextTokens
+            : 0;
+        var accounted = anchor > 0 ? RuntimeContextFormatter.ComputeInitialAccountedCount(messages, session) : 0;
+        return new SdkToolLoopRuntimeAttemptState(
+            _options,
+            _timeProvider,
+            anchor,
+            accounted,
+            turnStartTimestamp,
+            turnStartLocalDate);
+    }
+
+    private void StampTurnStartUserMessage(
+        ChatMessage activeUserMessage,
+        AgentSession? session,
+        IReadOnlyList<ChatMessage> messages,
+        DateTimeOffset turnStartedUtc,
+        RuntimeBudgetMode budgetMode)
+    {
+        var footer = RuntimeContextFormatter.FormatTurnStartFooter(
+            _options,
+            session,
+            messages,
+            turnStartedUtc,
+            _timeProvider,
+            budgetMode);
+        RuntimeContextMetadata.StampMessage(activeUserMessage, footer);
     }
 
     private List<ChatMessage> BuildMessages(AgentSession? session, string userMessage, IReadOnlyList<ImageAttachment>? images = null)
@@ -1351,34 +1526,66 @@ public sealed class CodingAgent : IAsyncDisposable
         return new ChatMessage(ChatRole.User, contents);
     }
 
-    private void UpdateSession(AgentSession session, string userMessage, IReadOnlyList<ImageAttachment>? images,
-        ChatResponse response, UsageRecordingChatClient? recordingClient = null)
+    private void UpdateSession(
+        AgentSession session,
+        ChatMessage activeUserMessage,
+        ChatResponse response,
+        UsageRecordingChatClient? recordingClient,
+        SdkToolLoopRuntimeAttemptState? attemptState,
+        DateTimeOffset turnStartedUtc)
     {
-        // Append the user message and all response messages to the existing history.
-        // response.Messages contains assistant responses (and tool call/result messages
-        // from the function invocation loop) but NOT the input messages we sent.
-        session.MessageHistory.Add(BuildUserMessage(userMessage, images));
-        foreach (var msg in response.Messages)
+        // Append the canonical stamped user message and response messages (with loop-produced
+        // tool results replaced by fresh stamped copies so tool/SDK objects are never mutated).
+        session.MessageHistory.Add(activeUserMessage);
+        if (attemptState is not null)
         {
-            if (msg.Role != ChatRole.System)
+            foreach (var msg in attemptState.BuildCommittedResponseMessages(response.Messages))
                 session.MessageHistory.Add(msg);
+        }
+        else
+        {
+            foreach (var msg in response.Messages)
+            {
+                if (msg.Role != ChatRole.System)
+                    session.MessageHistory.Add(msg);
+            }
         }
 
         session.TotalToolCalls += AgentResult.CountToolCalls(response.Messages);
-        session.LastActivityAt = DateTimeOffset.UtcNow;
+        session.LastTurnStartedAt = turnStartedUtc;
+        session.LastActivityAt = _timeProvider.GetUtcNow();
 
         // Cumulative token counters (InputTokensUsed/OutputTokensUsed) and session.Usage were
         // already updated as each model call ended by the execution's UsageRecorder; adding them
         // here as well would double-count.
-
-        if (recordingClient?.LastRoundInputTokens != null)
-            session.LastKnownContextTokens = recordingClient.LastRoundInputTokens.Value;
-        else if (response.Usage?.InputTokenCount != null)
-            session.LastKnownContextTokens = response.Usage.InputTokenCount.Value;
+        var roundInputTokens = recordingClient?.LastRoundInputTokens is > 0
+            ? recordingClient.LastRoundInputTokens
+            : (attemptState?.LastReportedInputTokens is > 0 ? attemptState.LastReportedInputTokens : (long?)null);
+        if (roundInputTokens.HasValue)
+        {
+            session.LastKnownContextTokens = roundInputTokens.Value;
+            session.LastKnownContextMessageCount = attemptState?.LastReportedNonSystemCount ?? 0;
+        }
 
         _logger.LogDebug(
             "Session {SessionId}: {MessageCount} messages, ~{Tokens} context tokens, {TotalTools} total tool calls",
             session.SessionId, session.MessageHistory.Count, session.EstimatedContextTokens, session.TotalToolCalls);
+    }
+
+    private static string SafeResultToString(object? result)
+    {
+        if (result is null)
+            return "(no result)";
+        if (result is string s)
+            return s;
+        try
+        {
+            return result.ToString() ?? "(no result)";
+        }
+        catch
+        {
+            return $"({result.GetType().Name})";
+        }
     }
 
     private static AgentResult BuildResult(string status, string message, ChatResponse response, int toolCalls,
@@ -1412,6 +1619,7 @@ public sealed class CodingAgent : IAsyncDisposable
             sb.AppendLine("You have access to tools to execute bash commands and manipulate the file system.");
             sb.AppendLine("Execute the user's task by running commands, reading files, and making changes.");
             sb.AppendLine("When you are completely finished, provide a final summary of what you did.");
+            sb.AppendLine("Some user messages and tool results end with a bracketed runtime status snapshot (local wall-clock time, elapsed duration, estimated context usage, and remaining step/timeout budget); treat it as informational timing/budget context and wrap up cleanly before hitting limits.");
         }
 
         if (!string.IsNullOrWhiteSpace(_options.CustomInstructions))
@@ -1681,7 +1889,7 @@ public sealed class CodingAgent : IAsyncDisposable
     /// name; only the bytes sent to the provider are repaired.
     /// </para>
     /// </summary>
-    private sealed class ToolCallNameSanitizingChatClient : DelegatingChatClient
+    internal sealed class ToolCallNameSanitizingChatClient : DelegatingChatClient
     {
         private static readonly Regex InvalidToolNameChars = new Regex("[^a-zA-Z0-9_-]", RegexOptions.Compiled);
 
@@ -1793,7 +2001,14 @@ public sealed class CodingAgent : IAsyncDisposable
                 {
                     // Same call id so the paired FunctionResultContent still matches; the
                     // arguments dictionary is shared (this type never mutates it either).
-                    contents.Add(new FunctionCallContent(call.CallId, SanitizeToolName(call.Name), call.Arguments));
+                    // Preserve semantic metadata and unrelated AdditionalProperties (e.g. Gemini reasoning_opaque).
+                    contents.Add(new FunctionCallContent(call.CallId, SanitizeToolName(call.Name), call.Arguments)
+                    {
+                        InformationalOnly = call.InformationalOnly,
+                        Exception = call.Exception,
+                        Annotations = call.Annotations,
+                        AdditionalProperties = RuntimeContextMetadata.CopyAllAdditionalProperties(call.AdditionalProperties)
+                    });
                 }
                 else
                 {
@@ -1804,7 +2019,9 @@ public sealed class CodingAgent : IAsyncDisposable
             var copy = new ChatMessage(message.Role, contents)
             {
                 AuthorName = message.AuthorName,
-                MessageId = message.MessageId
+                MessageId = message.MessageId,
+                CreatedAt = message.CreatedAt,
+                AdditionalProperties = RuntimeContextMetadata.CopyAllAdditionalProperties(message.AdditionalProperties)
             };
             return copy;
         }

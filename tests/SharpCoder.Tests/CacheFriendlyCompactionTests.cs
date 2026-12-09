@@ -466,7 +466,7 @@ public class CacheFriendlyCompactionTests
         Assert.Equal(ChatRole.Assistant, agentMessages[1].Role);
         Assert.Contains("SUMMARY OF EVERYTHING", agentMessages[1].Text);
         Assert.Equal(ChatRole.User, agentMessages[2].Role);
-        Assert.Equal("new turn", agentMessages[2].Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(agentMessages[2].Text, "new turn");
         Assert.DoesNotContain(agentMessages, m => ReferenceEquals(m, firstUser));
     }
 
@@ -500,7 +500,7 @@ public class CacheFriendlyCompactionTests
         Assert.Equal(ChatRole.Assistant, turnMessages[1].Role);
         Assert.Contains("COMPACTED SUMMARY", turnMessages[1].Text);
         Assert.Equal(ChatRole.User, turnMessages[2].Role);
-        Assert.Equal("Add these to future-ideas.md", turnMessages[2].Text);
+        RuntimeContextTestAssertions.AssertProjectedUserText(turnMessages[2].Text, "Add these to future-ideas.md");
         Assert.DoesNotContain(turnMessages, m => m.Text?.Contains("Start the implementation.") == true);
     }
 

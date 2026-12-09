@@ -28,6 +28,12 @@ public sealed class SubAgentInfo
     /// <summary>When the sub-agent reached a terminal status, if it has.</summary>
     public DateTimeOffset? CompletedAt { get; set; }
 
+    /// <summary>
+    /// Monotonic elapsed duration of this sub-agent run (live while running, final once terminal),
+    /// or <c>null</c> for host-constructed snapshots that did not supply one.
+    /// </summary>
+    public TimeSpan? Elapsed { get; set; }
+
     /// <summary>The model ID used, if any.</summary>
     public string? Model { get; set; }
 

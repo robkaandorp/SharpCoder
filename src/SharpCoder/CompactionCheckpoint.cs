@@ -139,7 +139,9 @@ internal static class CompactionSnapshot
             Usage = source?.Usage.Snapshot() ?? new UsageSummary(),
             CreatedAt = source?.CreatedAt ?? DateTimeOffset.UtcNow,
             LastActivityAt = source?.LastActivityAt ?? DateTimeOffset.UtcNow,
+            LastTurnStartedAt = source?.LastTurnStartedAt,
             LastKnownContextTokens = source?.LastKnownContextTokens ?? 0,
+            LastKnownContextMessageCount = source?.LastKnownContextMessageCount ?? 0,
         };
     }
 }

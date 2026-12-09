@@ -400,7 +400,7 @@ public class UserQuestionPtyTests
                     .GetProperty("content").GetString();
                 Assert.NotNull(toolContent);
                 using var outerDoc = System.Text.Json.JsonDocument.Parse(toolContent!);
-                var answerJson = outerDoc.RootElement.ValueKind switch
+                var answerWire = outerDoc.RootElement.ValueKind switch
                 {
                     System.Text.Json.JsonValueKind.String => outerDoc.RootElement.GetString()!,
                     System.Text.Json.JsonValueKind.Object when outerDoc.RootElement.TryGetProperty("Result", out var res)
@@ -408,6 +408,10 @@ public class UserQuestionPtyTests
                         => res.ValueKind == System.Text.Json.JsonValueKind.String ? res.GetString()! : res.GetRawText(),
                     _ => toolContent!,
                 };
+                var footerIdx = answerWire.LastIndexOf("\n[took ", StringComparison.Ordinal);
+                Assert.True(footerIdx > 0, $"Expected projected runtime footer in tool payload: {answerWire}");
+                Assert.EndsWith("]", answerWire[(footerIdx + 1)..], StringComparison.Ordinal);
+                var answerJson = answerWire[..footerIdx];
                 using var answerDoc = System.Text.Json.JsonDocument.Parse(answerJson);
                 Assert.True(answerDoc.RootElement.TryGetProperty("status", out var statusProp), $"Unexpected tool payload: {toolContent}");
                 Assert.Equal("answered", statusProp.GetString());

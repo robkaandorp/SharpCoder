@@ -27,11 +27,12 @@ internal static class SubAgentTools
 
     private const string AwaitDescription =
         "Block until all (or the specified) sub-agents finish, then return their results as a JSON array. Each item " +
-        "has id, status, summary, error, input_tokens, output_tokens. Never throws for failed or timed-out " +
+        "has id, status, summary, error, input_tokens, output_tokens, elapsed. Never throws for failed or timed-out " +
         "sub-agents. Cancelling the current execution aborts the wait.";
 
     private const string StatusDescription =
-        "Get the status of sub-agents. Always returns a JSON array. With an id, returns a single-item array (or " +
+        "Get the status of sub-agents. Always returns a JSON array (each item includes id, status, started_at, " +
+        "completed_at, elapsed, model, summary). With an id, returns a single-item array (or " +
         "empty [] if unknown). Without an id, returns all tracked sub-agents.";
 
     private const string ModelsDescription =
@@ -162,6 +163,7 @@ internal static class SubAgentTools
                     WriteNullableString(w, "error", info.Error);
                     WriteNullableLong(w, "input_tokens", info.InputTokens);
                     WriteNullableLong(w, "output_tokens", info.OutputTokens);
+                    w.WriteString("elapsed", RuntimeDurationFormatter.FormatDuration(ResolveElapsed(info)));
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
@@ -184,6 +186,7 @@ internal static class SubAgentTools
                         w.WriteString("completed_at", ToIso(info.CompletedAt.Value));
                     else
                         w.WriteNull("completed_at");
+                    w.WriteString("elapsed", RuntimeDurationFormatter.FormatDuration(ResolveElapsed(info)));
                     WriteNullableString(w, "model", info.Model);
                     WriteNullableString(w, "summary", info.Summary);
                     w.WriteEndObject();
@@ -286,6 +289,15 @@ internal static class SubAgentTools
                 "cancel_sub_agent",
                 CancelDescription)
         };
+    }
+
+    private static TimeSpan ResolveElapsed(SubAgentInfo info)
+    {
+        if (info.Elapsed.HasValue)
+            return info.Elapsed.Value < TimeSpan.Zero ? TimeSpan.Zero : info.Elapsed.Value;
+        if (info.CompletedAt.HasValue && info.CompletedAt.Value >= info.StartedAt)
+            return info.CompletedAt.Value - info.StartedAt;
+        return TimeSpan.Zero;
     }
 
     private static string ToIso(DateTimeOffset value) =>

@@ -132,6 +132,7 @@ internal sealed class SubAgentTracker
         Status = info.Status,
         StartedAt = info.StartedAt,
         CompletedAt = info.CompletedAt,
+        Elapsed = info.Elapsed,
         Model = info.Model,
         Summary = info.Summary,
         Error = info.Error,

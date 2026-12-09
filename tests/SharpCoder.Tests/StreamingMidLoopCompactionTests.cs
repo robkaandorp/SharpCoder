@@ -37,12 +37,12 @@ public class StreamingMidLoopCompactionTests
             Assert.Equal(ChatRole.System, afterCompaction[0].Role);
             Assert.Contains(afterCompaction,
                 m => m.Text?.Contains("[CONTEXT SUMMARY", StringComparison.Ordinal) == true);
-            Assert.Single(afterCompaction, m => m.Role == ChatRole.User && m.Text == prompt);
+            Assert.Single(afterCompaction, m => m.Role == ChatRole.User && RuntimeContextTestAssertions.HasProjectedUserPrompt(m.Text, prompt));
             Assert.Contains(afterCompaction, m => m.Contents.OfType<FunctionCallContent>().Any());
             Assert.Contains(afterCompaction, m => m.Role == ChatRole.Tool);
 
             // The summary is prior context, while the active task and its tool tail follow it.
-            var userIndex = afterCompaction.FindIndex(m => m.Role == ChatRole.User && m.Text == prompt);
+            var userIndex = afterCompaction.FindIndex(m => m.Role == ChatRole.User && RuntimeContextTestAssertions.HasProjectedUserPrompt(m.Text, prompt));
             var summaryIndex = afterCompaction.FindIndex(
                 m => m.Text?.Contains("[CONTEXT SUMMARY", StringComparison.Ordinal) == true);
             Assert.True(summaryIndex < userIndex);
@@ -89,10 +89,10 @@ public class StreamingMidLoopCompactionTests
             Assert.Equal(ChatRole.System, afterCompaction[0].Role);
             Assert.Contains(afterCompaction,
                 m => m.Text?.Contains("[CONTEXT SUMMARY", StringComparison.Ordinal) == true);
-            Assert.Single(afterCompaction, m => m.Role == ChatRole.User && m.Text == prompt);
+            Assert.Single(afterCompaction, m => m.Role == ChatRole.User && RuntimeContextTestAssertions.HasProjectedUserPrompt(m.Text, prompt));
             Assert.DoesNotContain(afterCompaction, m => m.Role == ChatRole.Tool);
 
-            var userIndex = afterCompaction.FindIndex(m => m.Role == ChatRole.User && m.Text == prompt);
+            var userIndex = afterCompaction.FindIndex(m => m.Role == ChatRole.User && RuntimeContextTestAssertions.HasProjectedUserPrompt(m.Text, prompt));
             var summaryIndex = afterCompaction.FindIndex(
                 m => m.Text?.Contains("[CONTEXT SUMMARY", StringComparison.Ordinal) == true);
             Assert.True(summaryIndex < userIndex);
@@ -128,7 +128,7 @@ public class StreamingMidLoopCompactionTests
 
             var afterCompaction = main.Requests[1];
             var restoredUser = Assert.Single(afterCompaction,
-                m => m.Role == ChatRole.User && m.Text == prompt);
+                m => m.Role == ChatRole.User && RuntimeContextTestAssertions.HasProjectedUserPrompt(m.Text, prompt));
             Assert.Contains(restoredUser.Contents, c => c is DataContent);
             Assert.Contains(restoredUser.Contents,
                 c => c is DataContent dc && dc.Data.Span.SequenceEqual(image.Data));

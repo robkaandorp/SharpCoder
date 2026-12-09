@@ -35,7 +35,14 @@ public sealed class AgentOptions
         }
     }
 
-    /// <summary>Approximate tool-call budget; enforcement depends on the execution path. The streaming tool path checks the budget between model rounds but processes each round's full tool-call batch, so it can run beyond the configured value. Defaults to 25; reaching the path's limit returns a result with status <c>MaxStepsReached</c>.</summary>
+    /// <summary>
+    /// Tool-call budget for the execution; enforcement depends on the execution path.
+    /// The manual streaming tool loop (<see cref="ShowToolCallsInStream"/>) enforces <c>MaxSteps</c>
+    /// per tool call without executing calls beyond the budget, then allows a final tool-free answer round;
+    /// the <c>FunctionInvokingChatClient</c> path applies <c>MaxSteps</c> as <c>MaximumIterationsPerRequest</c>
+    /// (up to <c>MaxSteps</c> SDK tool rounds plus a final model request).
+    /// Defaults to 25; reaching the path's limit returns a result with status <c>MaxStepsReached</c>.
+    /// </summary>
     public int MaxSteps { get; set; } = 25;
 
     /// <summary>
@@ -237,6 +244,23 @@ public sealed class AgentOptions
 
     /// <summary>Logger used for agent, tool, and compaction diagnostics; defaults to <see cref="NullLogger.Instance"/>.</summary>
     public ILogger Logger { get; set; } = NullLogger.Instance;
+
+    /// <summary>
+    /// Clock and monotonic timestamp source used for runtime context (wall-clock timestamps,
+    /// turn/tool durations, and sub-agent timeout enforcement/timing). Captured once when each
+    /// <see cref="CodingAgent"/> is constructed. Defaults to <see cref="System.TimeProvider.System"/>.
+    /// </summary>
+    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>
+    /// Internal sub-agent execution timeout budget surfaced in the child's runtime context footers.
+    /// </summary>
+    internal TimeSpan? ExecutionTimeout { get; set; }
+
+    /// <summary>
+    /// Internal monotonic timestamp captured when the sub-agent's timeout cancellation source was armed.
+    /// </summary>
+    internal long? ExecutionTimeoutStartTimestamp { get; set; }
 
     /// <summary>
     /// Optional callback invoked exactly once for every model call the agent records, as soon as

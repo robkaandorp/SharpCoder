@@ -79,10 +79,10 @@ internal static class UsageEstimator
                         chars += rc.Text?.Length ?? 0;
                         break;
                     case FunctionCallContent fc:
-                        chars += EstimateCallLength(fc);
+                        chars += SafeEstimateCallLength(fc);
                         break;
                     case FunctionResultContent fr:
-                        chars += EstimateResultLength(fr);
+                        chars += SafeEstimateResultLength(fr);
                         break;
                     case DataContent dc when IsImageOrPdf(dc):
                         imageCount++;
@@ -119,6 +119,30 @@ internal static class UsageEstimator
     /// <summary>Character length of a function call: its name plus <see cref="EstimateArgumentsLength"/>.</summary>
     internal static long EstimateCallLength(FunctionCallContent fc)
         => (fc.Name?.Length ?? 0) + EstimateArgumentsLength(fc);
+
+    private static long SafeEstimateCallLength(FunctionCallContent fc)
+    {
+        try
+        {
+            return EstimateCallLength(fc);
+        }
+        catch
+        {
+            return fc.Name?.Length ?? 0;
+        }
+    }
+
+    private static long SafeEstimateResultLength(FunctionResultContent fr)
+    {
+        try
+        {
+            return EstimateResultLength(fr);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     /// <summary>True when the data content is an image (<c>image/*</c>) or a PDF.</summary>
     internal static bool IsImageOrPdf(DataContent dc)

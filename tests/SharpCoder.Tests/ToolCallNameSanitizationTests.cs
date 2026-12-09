@@ -305,7 +305,9 @@ public class ToolCallNameSanitizationTests
             .Where(r => r.CallId == "call_1")
             .ToList();
         Assert.Single(round2Results);
-        Assert.Equal("Unknown tool: functions.bad", round2Results[0].Result?.ToString());
+        RuntimeContextTestAssertions.AssertProjectedToolResult(
+            round2Results[0].Result?.ToString(),
+            "Unknown tool: functions.bad");
     }
 
     [Fact]

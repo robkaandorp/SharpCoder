@@ -90,6 +90,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         public ICommandExecutor? BashCommandExecutor;
         public string? VirtualWorkDirectory;
         public IReadOnlyList<ImageAttachment>? Images;
+        public TimeProvider TimeProvider = TimeProvider.System;
 
         /// <summary>
         /// The tool-authorization pair this sub-agent was accepted with, copied from the manager's
@@ -110,6 +111,9 @@ public sealed class SubAgentManager : IAsyncDisposable
         public string? Model;
         public DateTimeOffset StartedAt;
         public DateTimeOffset? CompletedAt;
+        public long? StartedTimestamp;
+        public long? CompletedTimestamp;
+        public TimeProvider TimeProvider = TimeProvider.System;
         public int Status; // SubAgentStatus as int
         public int Terminal; // 0 = running, 1 = terminal
         public string? Summary;
@@ -122,9 +126,6 @@ public sealed class SubAgentManager : IAsyncDisposable
         /// been recorded. Mutated only under <c>lock (this)</c>, together with the snapshot reads.
         /// </summary>
         public TokenUsage? Usage;
-
-        /// <summary>Fires when the sub-agent's own timeout elapses.</summary>
-        public CancellationTokenSource? TimeoutCts;
 
         /// <summary>Fires when <see cref="CancelAllAsync"/> or disposal cancels this sub-agent.</summary>
         public CancellationTokenSource? CancelCts;
@@ -163,6 +164,22 @@ public sealed class SubAgentManager : IAsyncDisposable
             lock (this)
             {
                 var usage = Usage;
+                TimeSpan? elapsed = null;
+                if (StartedTimestamp is { } startedTs)
+                {
+                    try
+                    {
+                        elapsed = CompletedTimestamp is { } completedTs
+                            ? TimeProvider.GetElapsedTime(startedTs, completedTs)
+                            : TimeProvider.GetElapsedTime(startedTs);
+                        if (elapsed < TimeSpan.Zero)
+                            elapsed = TimeSpan.Zero;
+                    }
+                    catch
+                    {
+                        elapsed = null;
+                    }
+                }
                 return new SubAgentInfo
                 {
                     Id = Id,
@@ -171,6 +188,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                     Model = Model,
                     StartedAt = StartedAt,
                     CompletedAt = CompletedAt,
+                    Elapsed = elapsed,
                     Status = (SubAgentStatus)Status,
                     Summary = Summary,
                     Error = Error,
@@ -190,6 +208,7 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly IChatClient _defaultClient;
     private readonly AgentOptions _parentOptions;
     private readonly ILogger _logger;
+    private readonly TimeProvider _timeProvider;
     private readonly SemaphoreSlim _slots;
     private readonly object _lifecycleSync = new();
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -344,39 +363,19 @@ public sealed class SubAgentManager : IAsyncDisposable
     {
     }
 
-    /// <summary>
-    /// Creates a new sub-agent manager with the tool-authorization pair fixed explicitly by the
-    /// caller, instead of capturing it from <paramref name="parentOptions"/>.
-    /// <para>
-    /// <see cref="CodingAgent"/> uses this overload to hand over the pair it captured at ITS
-    /// construction, so the lazy creation of the manager cannot pick up a callback the host added to
-    /// the live options afterwards. <paramref name="captureToolAuthorization"/> is used verbatim:
-    /// <c>null</c> means "authorization disabled for this manager", and is never replaced by a
-    /// capture from <paramref name="parentOptions"/>.
-    /// </para>
-    /// </summary>
-    /// <param name="options">Configuration for available models, limits, defaults, and optional image root.</param>
-    /// <param name="defaultClient">Fallback client used when no model-specific client is selected.</param>
-    /// <param name="parentOptions">Parent agent configuration; its capabilities bound those available to sub-agents.</param>
-    /// <param name="logger">Optional logger; null uses the parent logger, then a no-op logger.</param>
-    /// <param name="captureToolAuthorization">
-    /// The already-fixed authorization pair, or <c>null</c> for a manager whose children register
-    /// their tools unguarded.
-    /// </param>
-    /// <exception cref="ArgumentNullException">Thrown when a required argument is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when the model catalog is invalid.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when limits or timeouts are invalid.</exception>
     internal SubAgentManager(
         SubAgentOptions options,
         IChatClient defaultClient,
         AgentOptions parentOptions,
         ILogger? logger,
-        ToolAuthorizationCapture? captureToolAuthorization)
+        ToolAuthorizationCapture? captureToolAuthorization,
+        TimeProvider? timeProvider = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _defaultClient = defaultClient ?? throw new ArgumentNullException(nameof(defaultClient));
         _parentOptions = parentOptions ?? throw new ArgumentNullException(nameof(parentOptions));
         _logger = logger ?? parentOptions.Logger ?? NullLogger.Instance;
+        _timeProvider = timeProvider ?? parentOptions.TimeProvider ?? TimeProvider.System;
 
         _parentEnableBashSnapshot = parentOptions.EnableBash;
         _parentEnableFileOpsSnapshot = parentOptions.EnableFileOps;
@@ -628,6 +627,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashCommandExecutor = _bashCommandExecutorSnapshot,
                 VirtualWorkDirectory = _virtualWorkDirectorySnapshot,
                 Images = SnapshotImages(request.Images),
+                TimeProvider = _timeProvider,
 
                 // Copied from the manager's fixed creation-time pair while the request is being
                 // accepted — BEFORE the concurrency slot is awaited — so this child runs under the
@@ -651,12 +651,10 @@ public sealed class SubAgentManager : IAsyncDisposable
 
                 // Post-slot startup transaction: on any failure release the slot, dispose any
                 // created CTSs and leave no orphaned entry behind.
-                CancellationTokenSource? timeoutCts = null;
                 CancellationTokenSource? cancelCts = null;
                 Entry? entry = null;
                 try
                 {
-                    timeoutCts = new CancellationTokenSource();
                     cancelCts = new CancellationTokenSource();
 
                     OnSlotAcquiredBeforeStart?.Invoke();
@@ -670,10 +668,11 @@ public sealed class SubAgentManager : IAsyncDisposable
                         RunKey = Guid.NewGuid().ToString("N"),
                         Task = SubAgentInfo.Truncate(spec.Task, 200),
                         Model = modelId,
-                        StartedAt = DateTimeOffset.UtcNow,
+                        StartedAt = _timeProvider.GetUtcNow(),
+                        StartedTimestamp = _timeProvider.GetTimestamp(),
+                        TimeProvider = _timeProvider,
                         Status = (int)SubAgentStatus.Running
                     };
-                    entry.TimeoutCts = timeoutCts;
                     entry.CancelCts = cancelCts;
 
                     // Capture the Running snapshot BEFORE the background task can transition it.
@@ -709,7 +708,6 @@ public sealed class SubAgentManager : IAsyncDisposable
                         TaskScheduler.Default);
 
                     // Ownership handed to the runner before raising the start notification.
-                    timeoutCts = null;
                     cancelCts = null;
                     ownedClient = null;
 
@@ -729,7 +727,6 @@ public sealed class SubAgentManager : IAsyncDisposable
                 }
                 catch
                 {
-                    try { timeoutCts?.Dispose(); } catch (ObjectDisposedException) { }
                     try { cancelCts?.Dispose(); } catch (ObjectDisposedException) { }
                     if (entry != null)
                         _entries.TryRemove(entry.Id, out _);
@@ -817,9 +814,9 @@ public sealed class SubAgentManager : IAsyncDisposable
         }
     }
 
-    private static SubAgentInfo ValidationFailure(string message)
+    private SubAgentInfo ValidationFailure(string message)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _timeProvider.GetUtcNow();
         return new SubAgentInfo
         {
             Id = string.Empty,
@@ -828,7 +825,8 @@ public sealed class SubAgentManager : IAsyncDisposable
             Error = message,
             Summary = null,
             StartedAt = now,
-            CompletedAt = now
+            CompletedAt = now,
+            Elapsed = TimeSpan.Zero
         };
     }
 
@@ -852,7 +850,7 @@ public sealed class SubAgentManager : IAsyncDisposable
 
     private async Task RunAsync(Entry entry, RunSpec spec)
     {
-        var timeoutCts = entry.TimeoutCts!;
+        CancellationTokenSource? timeoutCts = null;
         var cancelCts = entry.CancelCts!;
         CancellationTokenSource? linked = null;
         var status = SubAgentStatus.Failed;
@@ -865,9 +863,12 @@ public sealed class SubAgentManager : IAsyncDisposable
             OnSubAgentRunStarting?.Invoke();
 
             // The caller's token is intentionally NOT linked: once started, the sub-agent's
-            // lifetime is governed solely by its own timeout and CancelAllAsync.
+            // lifetime is governed solely by its own TimeProvider-backed timeout and CancelAllAsync.
+            // Sample the monotonic origin immediately before arming the timer so scheduling jitter
+            // never makes the displayed countdown more optimistic than the real deadline.
+            var timeoutStartTimestamp = spec.TimeProvider.GetTimestamp();
+            timeoutCts = new CancellationTokenSource(spec.Timeout, spec.TimeProvider);
             linked = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancelCts.Token);
-            timeoutCts.CancelAfter(spec.Timeout);
 
             var childContext = new SubAgentChildContext
             {
@@ -916,7 +917,10 @@ public sealed class SubAgentManager : IAsyncDisposable
                 BashHomeGuard = spec.BashHomeGuard,
                 BashCommandExecutor = spec.BashCommandExecutor,
                 VirtualWorkDirectory = spec.VirtualWorkDirectory,
-                Logger = _logger
+                Logger = _logger,
+                TimeProvider = spec.TimeProvider,
+                ExecutionTimeout = spec.Timeout,
+                ExecutionTimeoutStartTimestamp = timeoutStartTimestamp
             };
             if (spec.SystemPrompt != null)
                 subOptions.SystemPrompt = spec.SystemPrompt;
@@ -988,7 +992,7 @@ public sealed class SubAgentManager : IAsyncDisposable
             // Determine which source caused the cancellation. Timeout wins when both fired
             // only if the timeout source is the one that is cancelled; otherwise it is a
             // manager-initiated cancellation.
-            if (timeoutCts.IsCancellationRequested)
+            if (timeoutCts?.IsCancellationRequested == true)
             {
                 status = SubAgentStatus.TimedOut;
                 error = "Sub-agent timed out.";
@@ -1036,10 +1040,19 @@ public sealed class SubAgentManager : IAsyncDisposable
                 finally
                 {
                     entry.Completion.TrySetResult(true);
-                    try { linked?.Dispose(); } catch (ObjectDisposedException) { }
-                    try { timeoutCts.Dispose(); } catch (ObjectDisposedException) { }
-                    try { cancelCts.Dispose(); } catch (ObjectDisposedException) { }
-                    try { _slots.Release(); } catch (ObjectDisposedException) { } catch (SemaphoreFullException) { }
+                    try { linked?.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose linked CTS for sub-agent {Id}", entry.Id); }
+                    try { timeoutCts?.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose timeout CTS for sub-agent {Id}", entry.Id); }
+                    try { cancelCts.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to dispose cancel CTS for sub-agent {Id}", entry.Id); }
+                    try { _slots.Release(); }
+                    catch (ObjectDisposedException) { }
+                    catch (SemaphoreFullException) { }
+                    catch (Exception ex) { SafeLogWarning(ex, "Failed to release concurrency slot for sub-agent {Id}", entry.Id); }
                 }
             }
         }
@@ -1115,6 +1128,20 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// </summary>
     private void Complete(Entry entry, SubAgentStatus status, string? summary, string? error, UsageDetails? usage)
     {
+        DateTimeOffset completedAt;
+        long? completedTs;
+        try
+        {
+            completedAt = _timeProvider.GetUtcNow();
+            completedTs = _timeProvider.GetTimestamp();
+        }
+        catch (Exception ex)
+        {
+            SafeLogWarning(ex, "TimeProvider failed during completion of sub-agent {Id}", entry.Id);
+            completedAt = DateTimeOffset.UtcNow;
+            completedTs = null;
+        }
+
         var transitioned = false;
         lock (entry)
         {
@@ -1125,7 +1152,8 @@ public sealed class SubAgentManager : IAsyncDisposable
                 entry.Error = error;
                 entry.InputTokens = usage?.InputTokenCount;
                 entry.OutputTokens = usage?.OutputTokenCount;
-                entry.CompletedAt = DateTimeOffset.UtcNow;
+                entry.CompletedAt = completedAt;
+                entry.CompletedTimestamp = completedTs;
                 entry.Status = (int)status;
 
                 // 2. Terminal flag (guarded transition).
@@ -1414,6 +1442,7 @@ public sealed class SubAgentManager : IAsyncDisposable
                     Status = info.Status,
                     StartedAt = info.StartedAt,
                     CompletedAt = info.CompletedAt,
+                    Elapsed = info.Elapsed,
                     Model = info.Model,
                     Summary = info.Summary,
                     Error = info.Error,

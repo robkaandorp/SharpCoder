@@ -43,6 +43,7 @@ public sealed class ContextCompactor
         "Preserve key decisions and their rationale, important findings, the current state and progress, " +
         "unresolved issues and pending work, and any file paths or code changes mentioned. " +
         "Ignore tool call mechanics (names, arguments, raw results) except where the outcome matters. " +
+        "Omit bracketed runtime status footers from the summary. " +
         "Reply with the summary only — no preamble, no headings, no meta-commentary.";
 
     /// <summary>Creates a compactor that uses the specified chat client for summaries.</summary>
@@ -1032,8 +1033,17 @@ public sealed class ContextCompactor
             await checkpoint.BeginAsync(replay, reason, ct).ConfigureAwait(false);
             options.OnCompacting?.Invoke();
 
-            var response = await CreateRecordingClient(ResolveRecorder(recorder, session, options))
+            // Use the exact same outbound projection -> usage recording -> tool-name sanitization
+            // wrapper order as CodingAgent so provider cache prefixes match byte-for-byte.
+            var sanitizedClient = new CodingAgent.ToolCallNameSanitizingChatClient(_client);
+            var recordingClient = new UsageRecordingChatClient(
+                sanitizedClient,
+                ResolveRecorder(recorder, session, options),
+                UsageSource.Compaction);
+            var cacheClient = new RuntimeContextProjectingChatClient(recordingClient);
+            var response = await cacheClient
                 .GetResponseAsync(request, chatOptions, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
 
             var summary = response.Text;
             if (string.IsNullOrWhiteSpace(summary))
@@ -1380,7 +1390,10 @@ public sealed class ContextCompactor
                         string stub = $"[tool result elided: {name}{(hint is null ? string.Empty : "(" + hint + ")")} - {original} chars - re-run the tool to see the contents]";
                         reclaimed += Math.Max(0, original - stub.Length) / 4;
                         elided++;
-                        (rebuilt ??= new List<AIContent>(msg.Contents))[i] = new FunctionResultContent(fr.CallId ?? string.Empty, stub);
+                        (rebuilt ??= new List<AIContent>(msg.Contents))[i] = new FunctionResultContent(fr.CallId ?? string.Empty, stub)
+                        {
+                            AdditionalProperties = RuntimeContextMetadata.CopyUnreservedAdditionalProperties(fr.AdditionalProperties),
+                        };
                         break;
                     case DataContent dc when !isProtected && UsageEstimator.IsImageOrPdf(dc):
                         reclaimed += AgentSession.ImageTokenEstimate;
@@ -1400,7 +1413,9 @@ public sealed class ContextCompactor
                 result.Add(new ChatMessage(msg.Role, rebuilt)
                 {
                     AuthorName = msg.AuthorName,
+                    MessageId = msg.MessageId,
                     CreatedAt = msg.CreatedAt,
+                    AdditionalProperties = RuntimeContextMetadata.CopyAllAdditionalProperties(msg.AdditionalProperties),
                 });
             }
         }
