@@ -167,6 +167,9 @@ internal sealed class SshConnectionManager : IAsyncDisposable
     /// <summary>Raised outside all manager locks when state transitions or drops occur.</summary>
     public event Action<SshProfileSnapshot>? StateChanged;
 
+    /// <summary>Raised outside all manager locks when an unexpected transport drop is observed.</summary>
+    public event Action<SshDropNotice>? DropObserved;
+
     public bool IsGenerationLive(long generationId)
     {
         lock (_snapshotLock)
@@ -667,13 +670,15 @@ internal sealed class SshConnectionManager : IAsyncDisposable
             lostGen.Session.TransportLost -= OnSessionTransportLost;
             lostGen.CancelAndDisposeOffThread();
 
-            _pendingDrops.Enqueue(new SshDropNotice(
+            var notice = new SshDropNotice(
                 generationId,
                 lostGen.DisplayTarget,
                 TerminalSanitizer.SanitizeSingleLine(reason, 200),
-                published.State == SshConnectionState.LostLocked));
+                published.State == SshConnectionState.LostLocked);
+            _pendingDrops.Enqueue(notice);
 
             _ = Task.Run(() => SafeDisposeSessionAsync(lostGen.Session));
+            NotifyDropObservedSafe(notice);
             NotifyStateChangedSafe(published);
         }
     }
@@ -767,6 +772,24 @@ internal sealed class SshConnectionManager : IAsyncDisposable
             catch
             {
                 // Subscriber faults must never mask committed transitions or crash transport callbacks.
+            }
+        }
+    }
+
+    private void NotifyDropObservedSafe(SshDropNotice notice)
+    {
+        var handler = DropObserved;
+        if (handler is null)
+            return;
+        foreach (Action<SshDropNotice> subscriber in handler.GetInvocationList())
+        {
+            try
+            {
+                subscriber(notice);
+            }
+            catch
+            {
+                // Subscriber faults must never crash transport callbacks.
             }
         }
     }

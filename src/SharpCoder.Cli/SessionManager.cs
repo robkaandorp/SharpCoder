@@ -167,28 +167,48 @@ internal sealed class SessionManager : IDisposable
                 .ConfigureAwait(false);
             if (resumed is not null)
             {
-                registry.Entries[_workDirectoryKey] = new WorkspaceRegistryEntry
+                try
                 {
-                    SessionName = entry.SessionName,
-                    UpdatedAt = _utcNow(),
-                };
-                await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
-                _active = resumed;
-                _lastRecordedMessageCount = resumed.Session.MessageHistory.Count;
-                await RecordLifecycleEventAsync("session_restored", resumed, null, ct).ConfigureAwait(false);
-                await MaybePruneAsync(ct).ConfigureAwait(false);
-                return resumed;
+                    registry.Entries[_workDirectoryKey] = new WorkspaceRegistryEntry
+                    {
+                        SessionName = entry.SessionName,
+                        UpdatedAt = _utcNow(),
+                    };
+                    await WriteRegistryAsync(registry, ct).ConfigureAwait(false);
+                    _active = resumed;
+                    _lastRecordedMessageCount = resumed.Session.MessageHistory.Count;
+                    await RecordLifecycleEventAsync("session_restored", resumed, null, ct).ConfigureAwait(false);
+                    await MaybePruneAsync(ct).ConfigureAwait(false);
+                    return resumed;
+                }
+                catch
+                {
+                    if (ReferenceEquals(_active, resumed))
+                        _active = null;
+                    resumed.Dispose();
+                    throw;
+                }
             }
             warning = resumeWarning;
         }
 
         var created = await CreateSessionAsync(registry, explicitName: null, warning, ct)
             .ConfigureAwait(false);
-        _active = created;
-        _lastRecordedMessageCount = created.Session.MessageHistory.Count;
-        await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
-        await MaybePruneAsync(ct).ConfigureAwait(false);
-        return created;
+        try
+        {
+            _active = created;
+            _lastRecordedMessageCount = created.Session.MessageHistory.Count;
+            await RecordLifecycleEventAsync("session_created", created, null, ct).ConfigureAwait(false);
+            await MaybePruneAsync(ct).ConfigureAwait(false);
+            return created;
+        }
+        catch
+        {
+            if (ReferenceEquals(_active, created))
+                _active = null;
+            created.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Atomically replaces the current transcript and updates the manifest timestamp.</summary>
@@ -598,6 +618,69 @@ internal sealed class SessionManager : IDisposable
                 ? null
                 : SessionEventLog.Sanitize(userInput, SessionEventLog.MaxPreviewChars),
         };
+    }
+
+    /// <summary>
+    /// Appends a bounded, non-fatal SSH lifecycle record to the currently active session's
+    /// <c>events.jsonl</c>. Used by synchronous foreground <c>/ssh</c> commands.
+    /// </summary>
+    public Task RecordSshEventAsync(
+        string kind,
+        string target,
+        string? detail = null,
+        string? reason = null,
+        CancellationToken ct = default)
+    {
+        var active = _active;
+        return active is null
+            ? Task.CompletedTask
+            : RecordSshEventAsync(active, kind, target, detail, reason, ct);
+    }
+
+    /// <summary>
+    /// Appends a bounded, non-fatal SSH lifecycle record (<c>ssh_connected</c>,
+    /// <c>ssh_disconnected</c>, <c>ssh_lost</c>, <c>ssh_mode_changed</c>,
+    /// <c>ssh_sandbox_changed</c>, <c>ssh_workdir_changed</c>) to an explicit <paramref name="origin"/>
+    /// session's <c>events.jsonl</c> (skipping retired/unowned origins and never falling back to
+    /// <see cref="Active"/>).
+    /// </summary>
+    public async Task RecordSshEventAsync(
+        ManagedSession origin,
+        string kind,
+        string target,
+        string? detail = null,
+        string? reason = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        ArgumentException.ThrowIfNullOrWhiteSpace(kind);
+        if (!HistoryEnabled)
+            return;
+
+        if (!CanWriteOriginMetadata(origin))
+            return;
+
+        using var writeLease = await EnterOriginLifecycleWriteAsync(origin, ct).ConfigureAwait(false);
+        if (writeLease is null || !CanWriteOriginMetadata(origin))
+            return;
+
+        var safeTarget = TerminalSanitizer.SanitizeSingleLine(target, 128);
+        var safeDetail = string.IsNullOrWhiteSpace(detail)
+            ? null
+            : SessionEventLog.Sanitize(TerminalSanitizer.SanitizeSingleLine(detail, SessionEventLog.MaxDetailChars), SessionEventLog.MaxDetailChars);
+        var safeReason = string.IsNullOrWhiteSpace(reason)
+            ? null
+            : SessionEventLog.Sanitize(TerminalSanitizer.SanitizeSingleLine(reason, 128), 128);
+
+        await TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = kind,
+            TimestampUtc = _utcNow(),
+            SessionId = origin.Session.SessionId,
+            Name = SessionEventLog.Sanitize(safeTarget, 128),
+            Reason = safeReason,
+            Detail = safeDetail,
+        }, origin.EventsPath).ConfigureAwait(false);
     }
 
     private bool CanWriteOriginMetadata(ManagedSession session) =>

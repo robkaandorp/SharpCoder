@@ -34,6 +34,11 @@ internal static class ToolDisplayLabels
         "get_sub_agent_status" => "Sub-Agent Status",
         "list_sub_agent_models" => "Sub-Agent Models",
         "cancel_sub_agent" => "Sub-Agent Cancel",
+        "ssh_exec" => "SSH Exec",
+        "ssh_read_file" => "SSH Read",
+        "ssh_list_dir" => "SSH List",
+        "ssh_write_file" => "SSH Write",
+        "ssh_edit_file" => "SSH Edit",
         _ => name,
     };
 

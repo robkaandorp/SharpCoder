@@ -95,6 +95,199 @@ internal static class TerminalSanitizer
     }
 
     /// <summary>
+    /// Sanitizes untrusted or model-generated presentation text (including assistant Markdown
+    /// deltas and replay) by removing C0/C1 controls, ANSI escape/control-string sequences,
+    /// Unicode line/paragraph separators, and Unicode bidi-spoofing characters while preserving
+    /// <c>\n</c>, <c>\r</c>, and <c>\t</c>.
+    /// </summary>
+    public static string SanitizePresentationText(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        // Fast path when no control, ESC, or bidi/line-separator characters are present.
+        var needsSanitize = false;
+        foreach (var ch in text)
+        {
+            if (ch == '\x1b' || ch == '\x7f' || (ch < ' ' && ch is not ('\n' or '\r' or '\t')) ||
+                (ch >= '\x80' && ch <= '\x9f') || IsBidiOrLineSeparator(ch))
+            {
+                needsSanitize = true;
+                break;
+            }
+        }
+        if (!needsSanitize)
+            return text;
+
+        var sb = new StringBuilder(text.Length);
+        var i = 0;
+        while (i < text.Length)
+        {
+            var c = text[i];
+            if (c == '\x1b')
+            {
+                i = Skip7BitEscapeSequence(text, i);
+                continue;
+            }
+            if (c == '\x9b')
+            {
+                i = SkipCsiBody(text, i + 1);
+                continue;
+            }
+            if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f')
+            {
+                i = SkipControlStringBody(text, i + 1, allowBelTerminator: c == '\x9d');
+                continue;
+            }
+            if (c is '\n' or '\r' or '\t')
+            {
+                sb.Append(c);
+                i++;
+                continue;
+            }
+            if (c < ' ' || c == '\x7f' || (c >= '\x80' && c <= '\x9f') || IsBidiOrLineSeparator(c))
+            {
+                i++;
+                continue;
+            }
+
+            if (Rune.DecodeFromUtf16(text.AsSpan(i), out _, out var consumed) == OperationStatus.Done)
+            {
+                sb.Append(text, i, consumed);
+                i += consumed;
+            }
+            else
+            {
+                i++;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Stateful delta sanitizer for raw streaming output so escape sequences split across two
+    /// deltas (e.g. <c>\x1b</c> followed by <c>[31m</c>) are stripped cleanly without leaking
+    /// partial fragments or altering normal prose bytes.
+    /// </summary>
+    internal sealed class StreamingPresentationSanitizer
+    {
+        private const int MaxPendingSequenceChars = 256;
+        private readonly StringBuilder _pending = new();
+
+        public string SanitizeChunk(string? chunk)
+        {
+            if (string.IsNullOrEmpty(chunk))
+                return string.Empty;
+
+            var input = _pending.Length > 0 ? _pending.ToString() + chunk : chunk;
+            _pending.Clear();
+
+            var tailStart = FindIncompleteSequenceTailStart(input);
+            if (tailStart >= 0)
+            {
+                var tailLen = input.Length - tailStart;
+                if (tailLen <= MaxPendingSequenceChars)
+                {
+                    _pending.Append(input, tailStart, tailLen);
+                    input = input[..tailStart];
+                }
+            }
+
+            return SanitizePresentationText(input);
+        }
+
+        public string Flush()
+        {
+            if (_pending.Length == 0)
+                return string.Empty;
+            var remaining = _pending.ToString();
+            _pending.Clear();
+            return SanitizePresentationText(remaining);
+        }
+
+        private static int FindIncompleteSequenceTailStart(string s)
+        {
+            // Scan backwards a bounded window for a dangling ESC or C1 introducer whose terminator
+            // has not arrived yet.
+            var startSearch = Math.Max(0, s.Length - MaxPendingSequenceChars);
+            for (var i = s.Length - 1; i >= startSearch; i--)
+            {
+                var c = s[i];
+                if (c == '\x1b')
+                {
+                    var end = Skip7BitEscapeSequence(s, i);
+                    // Incomplete if Skip7BitEscapeSequence ran to end-of-string without seeing a
+                    // valid terminator.
+                    if (end >= s.Length && IsIncomplete7BitEscape(s, i))
+                        return i;
+                    return -1;
+                }
+                if (c == '\x9b')
+                {
+                    if (IsIncompleteCsi(s, i + 1))
+                        return i;
+                    return -1;
+                }
+                if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f')
+                {
+                    if (IsIncompleteControlString(s, i + 1, allowBelTerminator: c == '\x9d'))
+                        return i;
+                    return -1;
+                }
+            }
+            return -1;
+        }
+
+        private static bool IsIncomplete7BitEscape(string s, int escIndex)
+        {
+            var i = escIndex + 1;
+            if (i >= s.Length)
+                return true;
+            var next = s[i];
+            if (next == '[')
+                return IsIncompleteCsi(s, i + 1);
+            if (next is ']' or 'P' or 'X' or '^' or '_')
+                return IsIncompleteControlString(s, i + 1, allowBelTerminator: next == ']');
+            while (i < s.Length && s[i] >= 0x20 && s[i] <= 0x2F)
+                i++;
+            return i >= s.Length;
+        }
+
+        private static bool IsIncompleteCsi(string s, int start)
+        {
+            var i = start;
+            while (i < s.Length && s[i] >= 0x20 && s[i] <= 0x3F)
+                i++;
+            return i >= s.Length;
+        }
+
+        private static bool IsIncompleteControlString(string s, int start, bool allowBelTerminator)
+        {
+            var i = start;
+            while (i < s.Length)
+            {
+                if (allowBelTerminator && s[i] == '\x07')
+                    return false;
+                if (s[i] == '\x9c')
+                    return false;
+                if (s[i] == '\x1b')
+                {
+                    if (i + 1 >= s.Length)
+                        return true;
+                    if (s[i + 1] == '\\')
+                        return false;
+                }
+                i++;
+            }
+            return true;
+        }
+    }
+
+    private static bool IsBidiOrLineSeparator(char c) =>
+        c is '\u061c' or '\u200e' or '\u200f' or '\u2028' or '\u2029' or
+            (>= '\u202a' and <= '\u202e') or (>= '\u2066' and <= '\u2069');
+
+    /// <summary>
     /// Formats a command or argument string for mandatory human approval without silently
     /// stripping control characters. When <paramref name="text"/> contains no controls, line
     /// separators, or invisible format characters, it is returned unchanged with

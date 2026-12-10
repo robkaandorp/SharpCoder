@@ -25,7 +25,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(session, "hello", TestContext.Current.CancellationToken);
 
         Assert.Contains(SessionArtifactTools.ListToolName, fake.ToolNames);
@@ -59,7 +59,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(session, "hello", TestContext.Current.CancellationToken);
 
         Assert.Contains(SessionArtifactTools.ListToolName, fake.ToolNames);
@@ -85,7 +85,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(session, "hello", TestContext.Current.CancellationToken);
 
         Assert.Empty(harness.Artifacts.Tools);
@@ -119,7 +119,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, _) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, _) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(harness.Active.Session, "first", TestContext.Current.CancellationToken);
 
         var branch = await harness.Sessions.NewAsync("branch", TestContext.Current.CancellationToken);
@@ -154,7 +154,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
 
         await agent.ExecuteAsync(session, "write an artifact", TestContext.Current.CancellationToken);
 
@@ -186,7 +186,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
 
         await agent.ExecuteAsync(session, "delete an artifact", TestContext.Current.CancellationToken);
 
@@ -223,7 +223,7 @@ public class AgentFactoryArtifactToolsTests
         {
             ArtifactTools = harness.Artifacts,
         };
-        var (agent, session) = await factory.CreateAsync(harness.Active.Session);
+        var (agent, session) = await factory.CreateAsync(harness.Active.Session, TestContext.Current.CancellationToken);
 
         await agent.ExecuteAsync(session, "edit an artifact", TestContext.Current.CancellationToken);
 

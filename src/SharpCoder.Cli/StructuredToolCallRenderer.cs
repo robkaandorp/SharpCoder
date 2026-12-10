@@ -53,7 +53,7 @@ internal sealed class StructuredToolCallRenderer
 
         if (_mode == ToolDisplayMode.Verbose)
         {
-            SpectreWidgets.WriteMarkupLine(_console, $"[dim]⏳ {Markup.Escape(detail.Name)} — running…[/]");
+            SpectreWidgets.WriteMarkupLine(_console, $"[dim]⏳ {Markup.Escape(TerminalSanitizer.SanitizeSingleLine(detail.Name, 80))} — running…[/]");
             return;
         }
 
@@ -69,6 +69,9 @@ internal sealed class StructuredToolCallRenderer
             "web_search" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
             "web_fetch" => ToolDisplayFormatters.Argument(detail.Arguments, "url"),
             "ask_user" => QuestionSubjectFromArgs(detail.Arguments),
+            "ssh_exec" => TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(detail.Arguments, "command"), 120),
+            "ssh_read_file" or "ssh_list_dir" or "ssh_write_file" or "ssh_edit_file" =>
+                TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(detail.Arguments, "path"), 120),
             _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
                 SubAgentToolDisplay.StartSubject(detail.Name, detail.Arguments).Clip(_width).Plain,
             _ => null,
@@ -76,7 +79,12 @@ internal sealed class StructuredToolCallRenderer
         // Keep the status label as plain text: TurnStatusIndicator writes transient frames raw
         // (and ConsoleUi escapes recorded notices), so Spectre markup here would be shown verbatim.
         // Compact finished lines escape dynamic subjects separately through CompactSubject.
-        var label = string.IsNullOrWhiteSpace(subject) ? detail.Name : $"{detail.Name}: {subject}";
+        var sanitizedSubject = string.IsNullOrWhiteSpace(subject)
+            ? null
+            : TerminalSanitizer.SanitizeSingleLine(subject, 120);
+        var label = string.IsNullOrWhiteSpace(sanitizedSubject)
+            ? detail.Name
+            : $"{detail.Name}: {sanitizedSubject}";
         if (detail.Name == "execute_bash_command")
         {
             var command = ToolDisplayFormatters.Argument(detail.Arguments, "command") ?? string.Empty;
@@ -136,8 +144,13 @@ internal sealed class StructuredToolCallRenderer
             subAgentResult = new SubAgentToolDisplayResult(parsed.Subject, parsed.Metrics, parsed.Failed);
         }
 
+        SshRenderFacts? sshFacts = null;
+        if (SshTools.IsSshToolName(detail.Name))
+            SshRenderFactsStore.TryGet(detail, out sshFacts);
+
+        var sshFailed = IsSshFailure(sshFacts);
         var status = detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true ||
-                     subAgentResult?.Failed == true
+                     subAgentResult?.Failed == true || sshFailed
             ? "[red]✗[/]"
             : "[green]✓[/]";
         var label = Label(detail.Name);
@@ -148,6 +161,12 @@ internal sealed class StructuredToolCallRenderer
         if (detail.Name == "execute_bash_command")
         {
             RenderBash(status, label, facts, args, elapsed);
+            return;
+        }
+
+        if (detail.Name == "ssh_exec")
+        {
+            RenderSshExec(status, label, sshFacts, args, elapsed);
             return;
         }
 
@@ -172,6 +191,10 @@ internal sealed class StructuredToolCallRenderer
             "grep" => GrepParts(args, facts),
             "web_search" => WebSearchParts(args),
             "web_fetch" => WebFetchParts(args),
+            "ssh_read_file" => SshReadParts(args, sshFacts),
+            "ssh_list_dir" => SshListParts(args, sshFacts),
+            "ssh_write_file" => SshWriteParts(args, sshFacts),
+            "ssh_edit_file" => SshEditParts(args, sshFacts),
             UserQuestionTools.AskUserToolName => QuestionParts(args, questionFacts),
             _ when subAgentResult is { } sub => (sub.Subject, sub.Metrics),
             _ => GenericParts(detail),
@@ -439,6 +462,114 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Plain(string.Join(", ", parts)), string.Empty);
     }
 
+    private static bool IsSshFailure(SshRenderFacts? facts) =>
+        facts is not null && (
+            facts.Denied ||
+            facts.Cancelled ||
+            facts.ErrorDiagnostic is not null ||
+            facts.CommandOutcome is SshCommandOutcome.TimedOut or SshCommandOutcome.Cancelled or
+                SshCommandOutcome.TransportLost or SshCommandOutcome.UnknownExitStatus ||
+            (facts.ExitCode is { } ec && ec != 0));
+
+    private void RenderSshExec(string status, string label, SshRenderFacts? facts,
+        IReadOnlyDictionary<string, object?> args, string elapsed)
+    {
+        var (outcomePlain, outcomeMarkup) = FormatSshExecOutcome(facts);
+        var subjectText = !string.IsNullOrWhiteSpace(facts?.Target)
+            ? facts.Target
+            : "ssh";
+        var rightPlain = $"{outcomePlain} · {elapsed}";
+        var rightMarkup = $"{outcomeMarkup} · {Markup.Escape(elapsed)}";
+        RenderColumns(status, label, CompactSubject.Plain(subjectText), rightPlain, rightMarkup);
+
+        var cmd = TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(args, "command"), 400);
+        if (!string.IsNullOrWhiteSpace(cmd))
+        {
+            var commandWidth = Math.Max(20, _width - 14);
+            var clipped = ToolDisplayFormatters.Clip(cmd, commandWidth);
+            SpectreWidgets.WriteMarkupLine(_console, "     [dim]" + clipped + "[/]");
+        }
+    }
+
+    private static (string Plain, string Markup) FormatSshExecOutcome(SshRenderFacts? facts)
+    {
+        if (facts is null)
+            return ("done", "[dim]done[/]");
+        if (facts.Denied)
+            return ("refused", "[yellow]refused[/]");
+        if (facts.Cancelled || facts.CommandOutcome == SshCommandOutcome.Cancelled)
+            return ("cancelled", "[yellow]cancelled[/]");
+        if (facts.CommandOutcome == SshCommandOutcome.TimedOut)
+            return ("timed out", "[red]timed out[/]");
+        if (facts.CommandOutcome == SshCommandOutcome.TransportLost)
+            return ("transport lost", "[red]transport lost[/]");
+        if (facts.CommandOutcome == SshCommandOutcome.UnknownExitStatus)
+            return ("exit ?", "[yellow]exit ?[/]");
+        if (facts.ExitCode is { } code)
+            return code == 0 ? ("exit 0", "[green]exit 0[/]") : ($"exit {code}", $"[red]exit {code}[/]");
+        if (facts.ErrorDiagnostic is not null)
+            return ("error", "[red]error[/]");
+        return ("done", "[dim]done[/]");
+    }
+
+    private static (CompactSubject, string) SshReadParts(
+        IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
+    {
+        var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
+        if (facts?.Denied == true)
+            return (CompactSubject.Path(path), "refused");
+        if (facts?.ErrorDiagnostic is not null)
+            return (CompactSubject.Path(path), "error");
+        if (facts?.StartLine is { } s && facts.EndLine is { } e)
+        {
+            var chars = facts.Chars is { } c ? $" · {c:n0} chars" : string.Empty;
+            return (CompactSubject.Path(path), $"{s}–{e}{chars}");
+        }
+        return (CompactSubject.Path(path), facts?.Chars is { } n ? $"{n:n0} chars" : string.Empty);
+    }
+
+    private static (CompactSubject, string) SshListParts(
+        IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
+    {
+        var path = !string.IsNullOrWhiteSpace(facts?.Subject)
+            ? facts.Subject
+            : ToolDisplayFormatters.Argument(args, "path") ?? ".";
+        if (facts?.Denied == true)
+            return (CompactSubject.Path(path), "refused");
+        if (facts?.ErrorDiagnostic is not null)
+            return (CompactSubject.Path(path), "error");
+        if (facts?.EntryCount is { } n)
+        {
+            var suffix = facts.Truncated ? " (truncated)" : string.Empty;
+            return (CompactSubject.Path(path), $"{n:n0} {(n == 1 ? "entry" : "entries")}{suffix}");
+        }
+        return (CompactSubject.Path(path), string.Empty);
+    }
+
+    private static (CompactSubject, string) SshWriteParts(
+        IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
+    {
+        var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
+        if (facts?.Denied == true)
+            return (CompactSubject.Path(path), "refused");
+        if (facts?.ErrorDiagnostic is not null)
+            return (CompactSubject.Path(path), "error");
+        return (CompactSubject.Path(path), facts?.Chars is { } n ? $"{n:n0} chars" : string.Empty);
+    }
+
+    private static (CompactSubject, string) SshEditParts(
+        IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
+    {
+        var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
+        if (facts?.Denied == true)
+            return (CompactSubject.Path(path), "refused");
+        if (facts?.ErrorDiagnostic is not null)
+            return (CompactSubject.Path(path), "error");
+        if (facts?.RemovedChars is { } r && facts.AddedChars is { } a)
+            return (CompactSubject.Path(path), $"−{r:n0}/+{a:n0} chars");
+        return (CompactSubject.Path(path), string.Empty);
+    }
+
     /// <summary>
     /// Builds the start-time data for a compact non-Bash preview. It reuses the finished
     /// line's friendly label and styled subject, so the in-flight row looks like the result.
@@ -463,6 +594,11 @@ internal sealed class StructuredToolCallRenderer
             "list_skills" => CompactSubject.Plain(string.Empty),
             "web_search" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "query") ?? "?"),
             "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
+            "ssh_exec" => CompactSubject.Plain(TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(args, "command"), 120)),
+            "ssh_read_file" or "ssh_write_file" or "ssh_edit_file" =>
+                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path")),
+            "ssh_list_dir" =>
+                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path") ?? "."),
             UserQuestionTools.AskUserToolName => CompactSubject.Plain(QuestionSubjectFromArgs(args) ?? "?"),
             _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
                 SubAgentToolDisplay.StartSubject(detail.Name, args),
@@ -490,9 +626,17 @@ internal sealed class StructuredToolCallRenderer
         var questionCancelled = detail.Name == UserQuestionTools.AskUserToolName &&
             UserQuestionRenderFactsStore.TryGet(detail, out var qFacts) &&
             qFacts?.Cancelled == true;
-        var status = detail.IsError ? "[red]✗ error[/]"
-            : WasRefused(detail) ? "[yellow]✗ refused[/]"
-            : questionCancelled ? "[yellow]✗ cancelled[/]"
+        SshRenderFacts? sshFacts = null;
+        if (SshTools.IsSshToolName(detail.Name))
+            SshRenderFactsStore.TryGet(detail, out sshFacts);
+
+        var sshRefused = sshFacts?.Denied == true;
+        var sshCancelled = sshFacts?.Cancelled == true || sshFacts?.CommandOutcome == SshCommandOutcome.Cancelled;
+        var sshError = sshFacts is not null && !sshRefused && !sshCancelled && IsSshFailure(sshFacts);
+
+        var status = detail.IsError || sshError ? "[red]✗ error[/]"
+            : WasRefused(detail) || sshRefused ? "[yellow]✗ refused[/]"
+            : questionCancelled || sshCancelled ? "[yellow]✗ cancelled[/]"
             : "[green]✓ ok[/]";
         var elapsed = ToolDisplayFormatters.Duration(detail.Elapsed);
         var grid = new Grid().AddColumn();
@@ -506,10 +650,14 @@ internal sealed class StructuredToolCallRenderer
         {
             foreach (var (key, value) in detail.Arguments)
             {
+                var safeKey = TerminalSanitizer.SanitizeSingleLine(key, 80);
                 var text = ToolDisplayFormatters.FormatValue(value);
                 if (text.Length > 600) text = text[..599] + "…";
                 foreach (var line in text.Replace("\r\n", "\n").Split('\n').Take(8))
-                    grid.AddRow(new Markup($"  [dim]{Markup.Escape(key)}:[/] {Markup.Escape(line)}"));
+                {
+                    var safeLine = TerminalSanitizer.SanitizeForDisplay(line, preserveNewlines: false);
+                    grid.AddRow(new Markup($"  [dim]{Markup.Escape(safeKey)}:[/] {Markup.Escape(safeLine)}"));
+                }
             }
         }
 
@@ -531,12 +679,32 @@ internal sealed class StructuredToolCallRenderer
             if (metrics.Count > 0)
                 grid.AddRow(new Markup($"  [dim]{Markup.Escape(string.Join(" · ", metrics))}[/]"));
         }
+        else if (sshFacts is not null)
+        {
+            var metrics = new List<string>();
+            if (!string.IsNullOrWhiteSpace(sshFacts.Target))
+                metrics.Add($"host {TerminalSanitizer.SanitizeSingleLine(sshFacts.Target, 80)}");
+            if (sshFacts.StartLine is { } s && sshFacts.EndLine is { } e) metrics.Add($"lines {s}–{e}");
+            if (sshFacts.EntryCount is { } entries) metrics.Add($"{entries:n0} entries");
+            if (sshFacts.Chars is { } chars) metrics.Add($"{chars:n0} chars");
+            if (sshFacts.RemovedChars is { } r && sshFacts.AddedChars is { } a) metrics.Add($"−{r:n0}/+{a:n0} chars");
+            if (sshFacts.ExitCode is { } ec) metrics.Add($"exit {ec}");
+            if (sshFacts.Truncated) metrics.Add("truncated");
+            if (sshFacts.Denied) metrics.Add("refused");
+            if (!string.IsNullOrWhiteSpace(sshFacts.ErrorDiagnostic))
+                metrics.Add(TerminalSanitizer.SanitizeSingleLine(sshFacts.ErrorDiagnostic, 120));
+            if (metrics.Count > 0)
+                grid.AddRow(new Markup($"  [dim]{Markup.Escape(string.Join(" · ", metrics))}[/]"));
+        }
 
         grid.AddRow(new Markup("[dim]RESULT[/]"));
         var result = detail.Result ?? "(no result)";
         var resultLines = result.Replace("\r\n", "\n").Split('\n');
         foreach (var line in resultLines.Take(40))
-            grid.AddRow(new Markup("  " + Markup.Escape(line)));
+        {
+            var safeLine = TerminalSanitizer.SanitizeForDisplay(line, preserveNewlines: false);
+            grid.AddRow(new Markup("  " + Markup.Escape(safeLine)));
+        }
         if (resultLines.Length > 40)
             grid.AddRow(new Markup($"  [dim]… {resultLines.Length - 40} more lines[/]"));
 
@@ -544,7 +712,7 @@ internal sealed class StructuredToolCallRenderer
         {
             Header = new PanelHeader($" 🔧 {Label(detail.Name)}  {status}  {Markup.Escape(elapsed)} "),
             Border = BoxBorder.Rounded,
-            BorderStyle = new Style(detail.IsError || WasRefused(detail) ? Color.Red : Color.Cyan1),
+            BorderStyle = new Style(detail.IsError || WasRefused(detail) || sshRefused || sshCancelled || sshError ? Color.Red : Color.Cyan1),
             Expand = true,
         };
         SpectreWidgets.WriteWidget(_console, panel);

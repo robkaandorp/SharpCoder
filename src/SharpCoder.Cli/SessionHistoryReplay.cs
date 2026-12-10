@@ -38,7 +38,8 @@ internal static partial class SessionHistoryReplay
         string Name,
         IReadOnlyDictionary<string, object?> Arguments,
         string? ResultText,
-        bool HasException) : ReplayStep;
+        bool HasException,
+        bool HasUniqueCallIdMatch = false) : ReplayStep;
 
     internal sealed record ReplayTurn(
         string? UserText,
@@ -76,14 +77,21 @@ internal static partial class SessionHistoryReplay
             return [];
 
         var resultsByCallId = new Dictionary<string, ToolResultInfo>(StringComparer.Ordinal);
+        var resultCountsByCallId = new Dictionary<string, int>(StringComparer.Ordinal);
+        var callCountsByCallId = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var message in history)
         {
             if (message is null)
                 continue;
             foreach (var content in message.Contents)
             {
-                if (content is FunctionResultContent result && !string.IsNullOrEmpty(result.CallId))
+                if (content is FunctionCallContent call && !string.IsNullOrEmpty(call.CallId))
                 {
+                    callCountsByCallId[call.CallId] = callCountsByCallId.GetValueOrDefault(call.CallId) + 1;
+                }
+                else if (content is FunctionResultContent result && !string.IsNullOrEmpty(result.CallId))
+                {
+                    resultCountsByCallId[result.CallId] = resultCountsByCallId.GetValueOrDefault(result.CallId) + 1;
                     resultsByCallId[result.CallId] = new ToolResultInfo(
                         FormatResultPayload(result.Result),
                         result.Exception is not null);
@@ -147,7 +155,7 @@ internal static partial class SessionHistoryReplay
                     continue;
                 }
 
-                var steps = ExtractAssistantSteps(message, resultsByCallId);
+                var steps = ExtractAssistantSteps(message, resultsByCallId, callCountsByCallId, resultCountsByCallId);
                 if (steps.Count == 0)
                     continue;
 
@@ -235,7 +243,8 @@ internal static partial class SessionHistoryReplay
                 for (var j = visibleStart; j < i; j++)
                 {
                     var tool = (ReplayToolStep)turn.Steps[j];
-                    rows += tool.Name == "execute_bash_command" && !string.IsNullOrWhiteSpace(TryGetStringArg(tool.Arguments, "command"))
+                    rows += (tool.Name == "execute_bash_command" || tool.Name == "ssh_exec") &&
+                            !string.IsNullOrWhiteSpace(TryGetStringArg(tool.Arguments, "command"))
                         ? 2
                         : 1;
                 }
@@ -323,6 +332,9 @@ internal static partial class SessionHistoryReplay
 
         if (step.Name == "execute_bash_command")
             return FormatBashToolCall(step, label, effectiveWidth);
+
+        if (SshTools.IsSshToolName(step.Name))
+            return FormatSshToolCall(step, label, effectiveWidth);
 
         if (step.Name == UserQuestionTools.AskUserToolName)
             return FormatQuestionToolCall(step, label);
@@ -733,7 +745,9 @@ internal static partial class SessionHistoryReplay
 
     private static IReadOnlyList<ReplayStep> ExtractAssistantSteps(
         ChatMessage message,
-        IReadOnlyDictionary<string, ToolResultInfo> resultsByCallId)
+        IReadOnlyDictionary<string, ToolResultInfo> resultsByCallId,
+        IReadOnlyDictionary<string, int> callCountsByCallId,
+        IReadOnlyDictionary<string, int> resultCountsByCallId)
     {
         var steps = new List<ReplayStep>();
         var textBuffer = new StringBuilder();
@@ -765,7 +779,11 @@ internal static partial class SessionHistoryReplay
                     break;
                 case FunctionCallContent call:
                     FlushText();
-                    resultsByCallId.TryGetValue(call.CallId ?? string.Empty, out var result);
+                    var callId = call.CallId ?? string.Empty;
+                    var hasUniqueMatch = !string.IsNullOrEmpty(callId) &&
+                        callCountsByCallId.TryGetValue(callId, out var cc) && cc == 1 &&
+                        resultCountsByCallId.TryGetValue(callId, out var rc) && rc == 1;
+                    resultsByCallId.TryGetValue(callId, out var result);
                     var args = call.Arguments is not null
                         ? new Dictionary<string, object?>(call.Arguments, StringComparer.Ordinal)
                         : EmptyArguments;
@@ -773,7 +791,8 @@ internal static partial class SessionHistoryReplay
                         call.Name ?? "tool",
                         args,
                         result.Text,
-                        result.HasException));
+                        result.HasException,
+                        hasUniqueMatch));
                     break;
             }
         }
@@ -912,65 +931,136 @@ internal static partial class SessionHistoryReplay
         return Math.Max(1, total);
     }
 
-    /// <summary>Strips terminal control sequences and C0/C1 controls while preserving newlines.</summary>
+    /// <summary>Strips terminal control sequences, C0/C1 controls, and bidi overrides while preserving newlines.</summary>
     internal static string SanitizeMultiline(string text)
     {
         if (string.IsNullOrEmpty(text))
             return string.Empty;
 
         var normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-        var sb = new StringBuilder(normalized.Length);
-        var i = 0;
-        while (i < normalized.Length)
+        var sanitized = TerminalSanitizer.SanitizePresentationText(normalized);
+        return sanitized.Replace("\t", "    ", StringComparison.Ordinal);
+    }
+
+    private static FormattedToolCall FormatSshToolCall(ReplayToolStep step, string label, int width)
+    {
+        var args = step.Arguments;
+        var host = string.Empty;
+        var outcome = string.Empty;
+        var code = string.Empty;
+        var hasEnvelope = step.HasUniqueCallIdMatch && !step.HasException &&
+            TryParseSshEnvelope(step.ResultText, step.Name, out host, out outcome, out code);
+
+        string glyph;
+        string statusMarkup;
+        string rightPlain;
+        string rightMarkup;
+
+        if (step.HasException)
         {
-            var c = normalized[i];
-            if (c == '\x1b')
-            {
-                // Skip CSI / OSC / single-char ANSI escape sequences defensively.
-                i++;
-                if (i < normalized.Length && normalized[i] == '[')
-                {
-                    i++;
-                    while (i < normalized.Length && (normalized[i] < 0x40 || normalized[i] > 0x7E))
-                        i++;
-                    if (i < normalized.Length)
-                        i++;
-                }
-                else if (i < normalized.Length && normalized[i] == ']')
-                {
-                    i++;
-                    while (i < normalized.Length && normalized[i] != '\x07' && normalized[i] != '\x1b')
-                        i++;
-                    if (i < normalized.Length && normalized[i] == '\x07')
-                        i++;
-                    else if (i + 1 < normalized.Length && normalized[i] == '\x1b' && normalized[i + 1] == '\\')
-                        i += 2;
-                }
-                else if (i < normalized.Length)
-                {
-                    i++;
-                }
-                continue;
-            }
-
-            if (c == '\n')
-            {
-                sb.Append('\n');
-            }
-            else if (c == '\t')
-            {
-                sb.Append("    ");
-            }
-            else if (!char.IsControl(c))
-            {
-                sb.Append(c);
-            }
-
-            i++;
+            glyph = "✗";
+            statusMarkup = "[red]✗[/]";
+            rightPlain = "error";
+            rightMarkup = "[red]error[/]";
+        }
+        else if (!hasEnvelope)
+        {
+            glyph = "?";
+            statusMarkup = "[dim]?[/]";
+            rightPlain = "outcome unknown";
+            rightMarkup = "[dim]outcome unknown[/]";
+        }
+        else
+        {
+            (glyph, statusMarkup, rightPlain, rightMarkup) = MapSshEnvelopeOutcome(outcome, code);
         }
 
-        return sb.ToString();
+        if (step.Name == "ssh_exec")
+        {
+            var command = SanitizeSingleLine(TryGetStringArg(args, "command"));
+            string? secondLineMarkup = null;
+            if (!string.IsNullOrWhiteSpace(command))
+            {
+                var commandWidth = Math.Max(20, width - 14);
+                var clipped = ToolDisplayFormatters.Clip(command, commandWidth);
+                secondLineMarkup = "     [dim]" + clipped + "[/]";
+            }
+
+            var subjectText = hasEnvelope && !string.IsNullOrWhiteSpace(host) ? host : "ssh";
+            return new FormattedToolCall(
+                statusMarkup,
+                glyph,
+                label,
+                CompactSubject.Plain(subjectText),
+                rightPlain,
+                rightMarkup,
+                secondLineMarkup);
+        }
+
+        var pathSubject = step.Name == "ssh_list_dir"
+            ? CompactSubject.Path(SanitizeSingleLine(TryGetStringArg(args, "path")) ?? ".")
+            : CompactSubject.Path(SanitizeSingleLine(TryGetStringArg(args, "path")));
+
+        return new FormattedToolCall(
+            statusMarkup,
+            glyph,
+            label,
+            pathSubject,
+            rightPlain,
+            rightMarkup,
+            SecondLineMarkup: null);
     }
+
+    private static (string Glyph, string StatusMarkup, string RightPlain, string RightMarkup) MapSshEnvelopeOutcome(
+        string outcome, string code)
+    {
+        return outcome switch
+        {
+            "ok" => ("✓", "[green]✓[/]", string.Empty, string.Empty),
+            "created" or "written" or "edited" or "noop" => ("✓", "[green]✓[/]", outcome, $"[green]{Markup.Escape(outcome)}[/]"),
+            "exited" when code == "0" => ("✓", "[green]✓[/]", "exit 0", "[green]exit 0[/]"),
+            "exited" when int.TryParse(code, NumberStyles.Integer, CultureInfo.InvariantCulture, out var exitCode) =>
+                ("✗", "[red]✗[/]", $"exit {exitCode}", $"[red]exit {exitCode}[/]"),
+            "timed_out" => ("✗", "[red]✗[/]", "timed out", "[red]timed out[/]"),
+            "cancelled" => ("✗", "[yellow]✗[/]", "cancelled", "[yellow]cancelled[/]"),
+            "transport_lost" => ("✗", "[red]✗[/]", "transport lost", "[red]transport lost[/]"),
+            "unknown_exit_status" => ("✗", "[yellow]✗[/]", "exit ?", "[yellow]exit ?[/]"),
+            "refused" => ("✗", "[yellow]✗[/]", "refused", "[yellow]refused[/]"),
+            "error" => ("✗", "[red]✗[/]", "error", "[red]error[/]"),
+            _ => ("?", "[dim]?[/]", "outcome unknown", "[dim]outcome unknown[/]"),
+        };
+    }
+
+    private static bool TryParseSshEnvelope(
+        string? resultText,
+        string expectedToolName,
+        out string host,
+        out string outcome,
+        out string code)
+    {
+        host = string.Empty;
+        outcome = string.Empty;
+        code = string.Empty;
+        if (string.IsNullOrWhiteSpace(resultText))
+            return false;
+
+        var firstLine = resultText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n', 2)[0];
+        var match = SshEnvelopePattern().Match(firstLine);
+        if (!match.Success)
+            return false;
+
+        var tool = match.Groups[1].Value;
+        if (!string.Equals(tool, expectedToolName, StringComparison.Ordinal))
+            return false;
+
+        host = TerminalSanitizer.SanitizeSingleLine(match.Groups[2].Value, 96);
+        outcome = TerminalSanitizer.SanitizeSingleLine(match.Groups[3].Value, 32);
+        code = TerminalSanitizer.SanitizeSingleLine(match.Groups[4].Value, 16);
+        return true;
+    }
+
+    [GeneratedRegex(@"^\[SHARPCODER_SSH v1 tool=([^\s\]]+) host=([^\s\]]+) outcome=([^\s\]]+) code=([^\s\]]+)\]$", RegexOptions.CultureInvariant)]
+    private static partial Regex SshEnvelopePattern();
 
     private static string? SanitizeSingleLine(string? text)
     {

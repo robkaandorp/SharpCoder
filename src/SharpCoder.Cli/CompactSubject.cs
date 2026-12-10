@@ -16,26 +16,12 @@ internal readonly struct CompactSubject
     private CompactSubject(string plain, SubjectStyle style)
     {
         // Tool names, model ids and task text are untrusted. Keep the compact line to one row
-        // and never pass terminal-control characters through to Spectre markup or raw ANSI.
-        _plain = SanitizeControls(plain.Replace('\\', '/').Replace("\r\n", "\n").Split('\n')[0]).TrimEnd();
+        // and never pass terminal-control characters, ANSI sequences, or bidi overrides through
+        // to Spectre markup or raw ANSI.
+        var firstLine = plain.Replace('\\', '/').Replace("\r\n", "\n").Split('\n')[0];
+        _plain = TerminalSanitizer.SanitizeForDisplay(firstLine, preserveNewlines: false).TrimEnd();
         _style = style;
     }
-
-    private static string SanitizeControls(string text)
-    {
-        if (text.IndexOfAny(ControlChars) < 0)
-            return text;
-
-        var buffer = new System.Text.StringBuilder(text.Length);
-        foreach (var ch in text)
-            buffer.Append(char.IsControl(ch) ? ' ' : ch);
-        return buffer.ToString();
-    }
-
-    private static readonly char[] ControlChars = Enumerable.Range(0, 32)
-        .Select(value => (char)value)
-        .Concat([(char)127])
-        .ToArray();
 
     public static CompactSubject Path(string? path) => new(path ?? "(no path)", SubjectStyle.Path);
 

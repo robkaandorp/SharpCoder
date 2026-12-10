@@ -269,7 +269,8 @@ public sealed class ConsoleUi
         bool bashHomeGuard = true,
         ContainerSandboxInfo? sandbox = null,
         bool statusBar = true,
-        string? subAgents = null)
+        string? subAgents = null,
+        string? ssh = null)
     {
         // Read the library's real default instead of duplicating a magic 0.8 here. Callers may
         // pass the effective value when they have one (e.g. the factory's AgentOptions instance).
@@ -341,6 +342,8 @@ public sealed class ConsoleUi
             : "[dim]off[/]");
         if (subAgents is not null)
             table.AddRow("Sub-agents", subAgents);
+        if (ssh is not null)
+            table.AddRow("SSH", ssh);
         if (managedSession is not null)
         {
             table.AddRow("Session home",
@@ -750,11 +753,11 @@ public sealed class ConsoleUi
 
     /// <summary>Prints the result of failing to produce a response (before any agent run happened).</summary>
     public void Error(string message) =>
-        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{Bad}]error:[/] {Markup.Escape(message)}");
+        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{Bad}]error:[/] {Markup.Escape(TerminalSanitizer.SanitizeForDisplay(message, preserveNewlines: false))}");
 
     /// <summary>Prints dim informational text.</summary>
     public void Info(string message) =>
-        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[dim]{Markup.Escape(message)}[/]");
+        SpectreWidgets.WriteMarkupLine(RenderConsole, $"[dim]{Markup.Escape(TerminalSanitizer.SanitizeForDisplay(message, preserveNewlines: false))}[/]");
 
     /// <summary>
     /// Reports a non-fatal diagnostic through plain stderr widgets. Used by session-history I/O
@@ -762,8 +765,9 @@ public sealed class ConsoleUi
     /// </summary>
     public void Warning(string message)
     {
+        var safe = TerminalSanitizer.SanitizeForDisplay(message, preserveNewlines: false);
         lock (_turnOutputGate)
-            SpectreWidgets.WriteTextLine(StatusConsole, $"warning: {message}");
+            SpectreWidgets.WriteTextLine(StatusConsole, $"warning: {safe}");
     }
 
     /// <summary>
@@ -885,6 +889,7 @@ public sealed class ConsoleUi
         table.AddRow("/session prune", "Apply configured session retention after confirmation");
         table.AddRow("/subagents", "Show configured sub-agent models and this session's sub-agent runs");
         table.AddRow("/subagents cancel [[handle|all]]", "Cancel one running sub-agent by run handle or all of them");
+        table.AddRow("/ssh [[subcommand]]", "Manage remote SSH connection (connect, status, disconnect, mode, sandbox, workdir, hosts)");
         table.AddRow("/markdown [[mode]]", "Show or set markdown rendering (auto, live, full, raw)");
         table.AddRow("/verbose [[on|off]]", "Show or set tool display: compact one-liners (default) or full panels");
         table.AddRow("/statusbar [[on|off]]", "Show or set the inline status bar (default: on)");

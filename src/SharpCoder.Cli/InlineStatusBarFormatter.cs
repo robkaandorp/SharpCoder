@@ -102,6 +102,9 @@ internal static class InlineStatusBarFormatter
         var session = Clean(snapshot.SessionName, "ephemeral");
         var activity = Clean(snapshot.Activity, "idle");
         var elapsed = Detail(snapshot);
+        var sshLabel = FormatSshLabel(snapshot.Ssh);
+        var hideLocalSandbox = snapshot.Ssh is { State: SshConnectionState.LostLocked } or
+            { State: SshConnectionState.Connected, RemoteOnlyProfile: true };
         var builder = new StringBuilder();
         builder.Append(' ');
         if (level < 4)
@@ -111,7 +114,16 @@ internal static class InlineStatusBarFormatter
                 builder.Append(" (").Append(reasoning).Append(')');
             builder.Append(" │ ");
             if (level < 3)
-                builder.Append(SandboxLabel(snapshot.Sandbox)).Append(" │ ");
+            {
+                if (!hideLocalSandbox)
+                    builder.Append(SandboxLabel(snapshot.Sandbox)).Append(" │ ");
+                if (sshLabel.Length > 0)
+                    builder.Append(sshLabel).Append(" │ ");
+            }
+            else if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            {
+                builder.Append(sshLabel).Append(" │ ");
+            }
             if (level < 2)
                 builder.Append(session).Append(" │ ");
             if (level < 3 && snapshot.RunningSubAgents > 0)
@@ -125,6 +137,8 @@ internal static class InlineStatusBarFormatter
         }
         else
         {
+            if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+                builder.Append(sshLabel).Append(" │ ");
             builder.Append(activity);
         }
         return builder.ToString();
@@ -137,6 +151,9 @@ internal static class InlineStatusBarFormatter
         var session = Clean(snapshot.SessionName, "ephemeral");
         var activity = Clean(snapshot.Activity, "idle");
         var elapsed = Detail(snapshot);
+        var sshLabel = FormatSshLabel(snapshot.Ssh);
+        var hideLocalSandbox = snapshot.Ssh is { State: SshConnectionState.LostLocked } or
+            { State: SshConnectionState.Connected, RemoteOnlyProfile: true };
         var builder = new StringBuilder();
         builder.Append(' ');
         if (level < 4)
@@ -150,8 +167,23 @@ internal static class InlineStatusBarFormatter
             builder.Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             if (level < 3)
             {
-                builder.Append(Foreground(SandboxColor(snapshot.Sandbox), colorSystem))
-                    .Append(SandboxLabel(snapshot.Sandbox))
+                if (!hideLocalSandbox)
+                {
+                    builder.Append(Foreground(SandboxColor(snapshot.Sandbox), colorSystem))
+                        .Append(SandboxLabel(snapshot.Sandbox))
+                        .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+                }
+                if (sshLabel.Length > 0)
+                {
+                    builder.Append(Foreground(SshColor(snapshot.Ssh!), colorSystem))
+                        .Append(sshLabel)
+                        .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+                }
+            }
+            else if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            {
+                builder.Append(Foreground(BarColor.Bad, colorSystem))
+                    .Append(sshLabel)
                     .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             }
             if (level < 2)
@@ -172,10 +204,46 @@ internal static class InlineStatusBarFormatter
         }
         else
         {
+            if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            {
+                builder.Append(Foreground(BarColor.Bad, colorSystem))
+                    .Append(sshLabel)
+                    .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+            }
             builder.Append(Foreground(ActivityColor(activity), colorSystem)).Append(activity);
         }
         return builder.ToString();
     }
+
+    internal static string FormatSshLabel(SshStatusBarInfo? ssh)
+    {
+        if (ssh is null || ssh.State == SshConnectionState.Disconnected)
+            return string.Empty;
+        if (ssh.State == SshConnectionState.LostLocked)
+            return "\u26A0 ssh:lost [locked]";
+
+        var target = TerminalSanitizer.SanitizeSingleLine(ssh.Target, 48);
+        if (target.Length == 0)
+            target = "ssh";
+        var mode = ssh.Mode switch
+        {
+            SshAccessMode.ReadOnly => "read-only",
+            SshAccessMode.Confirm => "confirm",
+            SshAccessMode.Full => "full",
+            _ => "confirm",
+        };
+        return ssh.RemoteOnlyProfile
+            ? $"\u25A3 ssh:{target} [{mode}]"
+            : $"\u21C4 {target} [{mode}]";
+    }
+
+    private static BarColor SshColor(SshStatusBarInfo ssh) => ssh.State switch
+    {
+        SshConnectionState.LostLocked => BarColor.Bad,
+        SshConnectionState.Connected when ssh.Mode == SshAccessMode.Full => BarColor.Warn,
+        SshConnectionState.Connected => BarColor.Accent,
+        _ => BarColor.Dim,
+    };
 
     private static string Detail(StatusBarSnapshot snapshot) =>
         snapshot.ActivityElapsed is { } elapsed

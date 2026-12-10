@@ -21,17 +21,20 @@ internal sealed class SubAgentCommandHandler
     private readonly Func<ResolvedSubAgentsConfig> _configuration;
     private readonly Func<SubAgentTracker> _tracker;
     private readonly Func<SubAgentManager?> _manager;
+    private readonly Func<bool>? _isSuppressedByRemoteOnlySsh;
 
     public SubAgentCommandHandler(
         ConsoleUi ui,
         Func<ResolvedSubAgentsConfig> configuration,
         Func<SubAgentTracker> tracker,
-        Func<SubAgentManager?> manager)
+        Func<SubAgentManager?> manager,
+        Func<bool>? isSuppressedByRemoteOnlySsh = null)
     {
         _ui = ui;
         _configuration = configuration;
         _tracker = tracker;
         _manager = manager;
+        _isSuppressedByRemoteOnlySsh = isSuppressedByRemoteOnlySsh;
     }
 
     /// <summary>Handles <c>/subagents</c> and <c>/subagents cancel &lt;handle|all&gt;</c>.</summary>
@@ -119,10 +122,13 @@ internal sealed class SubAgentCommandHandler
     {
         var config = _configuration();
         var tracker = _tracker();
-        var status = config.Enabled
-            ? $"[green]enabled[/] · {config.Models.Count} model(s) · max {config.MaxConcurrent} concurrent · " +
-              $"{tracker.RunningCount} running"
-            : "[dim]disabled[/]";
+        var suppressed = _isSuppressedByRemoteOnlySsh?.Invoke() == true;
+        var status = !config.Enabled
+            ? "[dim]disabled[/]"
+            : suppressed
+                ? $"[yellow]disabled (remote-only SSH profile)[/] · [dim]configured: {config.Models.Count} model(s), max {config.MaxConcurrent} concurrent[/]"
+                : $"[green]enabled[/] · {config.Models.Count} model(s) · max {config.MaxConcurrent} concurrent · " +
+                  $"{tracker.RunningCount} running";
         SpectreWidgets.WriteMarkupLine(_ui.RenderConsole, $"[bold]Sub-agents[/] {status}");
         SpectreWidgets.WriteBlankLine(_ui.RenderConsole);
 

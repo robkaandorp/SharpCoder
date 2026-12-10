@@ -265,6 +265,36 @@ public sealed class CliOptions
     /// </summary>
     internal SubAgentsConfig? SubAgentsYaml { get; init; }
 
+    /// <summary>Optional startup SSH target (<c>--ssh &lt;target&gt;</c>).</summary>
+    public string? SshTarget { get; init; }
+
+    /// <summary>Optional SSH port override (<c>--ssh-port &lt;n&gt;</c>).</summary>
+    public int? SshPort { get; init; }
+
+    /// <summary>Optional explicit SSH private key paths (<c>--ssh-key &lt;path&gt;</c>).</summary>
+    public IReadOnlyList<string> SshIdentityFiles { get; init; } = Array.Empty<string>();
+
+    /// <summary>Startup SSH access ceiling (<c>--ssh-mode</c>; defaults to <c>confirm</c>, or <c>read-only</c> under <c>--read-only</c>).</summary>
+    internal SshAccessMode SshMode { get; init; } = SshAccessMode.Confirm;
+
+    /// <summary>Optional remote working directory (<c>--ssh-workdir &lt;path&gt;</c>).</summary>
+    public string? SshWorkDirectory { get; init; }
+
+    /// <summary>Shell profile for <c>ssh_exec</c> (<c>--ssh-shell none|posix</c>, default <c>none</c>).</summary>
+    internal SshShellProfile SshShell { get; init; } = SshShellProfile.None;
+
+    /// <summary>When true, skip <c>ssh-agent</c> / Windows OpenSSH Agent authentication (<c>--ssh-no-agent</c>).</summary>
+    public bool SshNoAgent { get; init; }
+
+    /// <summary>When true, hide local workspace tools and prompt for remote-only SSH operation (<c>--ssh-sandbox</c>).</summary>
+    public bool SshSandbox { get; init; }
+
+    /// <summary>
+    /// True ONLY when <c>-y</c>, <c>--yes</c>, or <c>--confirm-tools never</c> was supplied on the
+    /// explicit command line (never from YAML <c>confirm-tools: never</c> or redirected <c>auto</c>).
+    /// </summary>
+    internal bool ConfirmToolsFromExplicitCli { get; init; }
+
     /// <summary>Usage text printed by <c>--help</c>.</summary>
     public const string HelpText =
         """
@@ -376,6 +406,20 @@ public sealed class CliOptions
                 --web-tools           Override a config file's no-web-tools: true.
                 --env-context         Override a config file's no-env-context: true.
                 --hide-cursor         Override a config file's show-cursor: true.
+                --ssh <target>        Connect to a remote SSH host at startup (alias, user@host,
+                                      host:port, or ssh://[user@]host[:port]). Also --ssh=<target>.
+                --ssh-port <n>        Override SSH port (1–65535; conflicts with inline :port).
+                --ssh-key <path>      Explicit SSH private key file (repeatable).
+                --ssh-mode <mode>     read-only | confirm | full (default: confirm, or read-only
+                                      when --read-only is active).
+                --ssh-workdir <path>  Starting remote working directory (default for SFTP paths,
+                                      and ssh_exec when --ssh-shell posix is set).
+                --ssh-shell <profile> none | posix (default: none). Only 'posix' prepends cd for
+                                      ssh_exec using --ssh-workdir.
+                --ssh-no-agent        Disable ssh-agent / Windows OpenSSH Agent authentication.
+                --ssh-sandbox         Remote-only tool profile: hide local Bash/files/skills/
+                                      workspace instructions/host Git/sub-agents while connected.
+                                      Incompatible with container --sandbox.
             -v, --version             Print the version and exit.
             -h, --help                Show this help and exit.
 
@@ -562,7 +606,8 @@ public sealed class CliOptions
         SharpCoderHome? home,
         bool? noSessionHistoryFromEnvironment,
         string? sessionRetentionDaysFromEnvironment = null,
-        string? sessionMaxCheckpointsFromEnvironment = null)
+        string? sessionMaxCheckpointsFromEnvironment = null,
+        int explicitCliArgStartIndex = 0)
     {
         var effectiveHome = home ?? SharpCoderHome.Resolve(args);
         var command = Command.Chat;
@@ -616,12 +661,23 @@ public sealed class CliOptions
         var verboseToolResults = false;
         var noEnvContext = false;
         var confirmTools = ToolConfirmationMode.Auto;
+        var confirmToolsFromExplicitCli = false;
         var showVersion = false;
         var hideCursor = true;
         var showStatusBar = true;
         string? editor = null;
         var noWebTools = false;
         var subAgents = SubAgentConfigParser.Resolve(config?.File?.SubAgents, cliOverride: null);
+        string? sshTarget = null;
+        int? sshPort = null;
+        var sshKeys = new List<string>();
+        var sshMode = SshAccessMode.Confirm;
+        var sshModeExplicit = false;
+        string? sshWorkdir = null;
+        var sshShell = SshShellProfile.None;
+        var sshShellExplicit = false;
+        var sshNoAgent = false;
+        var sshSandbox = false;
         var positionals = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -736,11 +792,38 @@ public sealed class CliOptions
                     noWebTools = false;
                     break;
                 case "--confirm-tools":
+                    var confirmFromCli = i >= explicitCliArgStartIndex;
                     confirmTools = ParseConfirmTools(RequireValue(args, ref i, arg));
+                    confirmToolsFromExplicitCli = confirmFromCli && confirmTools == ToolConfirmationMode.Never;
                     break;
                 case "-y":
                 case "--yes":
                     confirmTools = ToolConfirmationMode.Never;
+                    confirmToolsFromExplicitCli = i >= explicitCliArgStartIndex;
+                    break;
+                case "--ssh":
+                    SetSshTarget(ref sshTarget, RequireValue(args, ref i, arg), arg);
+                    break;
+                case "--ssh-port":
+                    SetSshPort(ref sshPort, RequireValue(args, ref i, arg), arg);
+                    break;
+                case "--ssh-key":
+                    AddSshKey(sshKeys, RequireValue(args, ref i, arg), arg);
+                    break;
+                case "--ssh-mode":
+                    SetSshMode(ref sshMode, ref sshModeExplicit, RequireValue(args, ref i, arg));
+                    break;
+                case "--ssh-workdir":
+                    SetSshWorkdir(ref sshWorkdir, RequireValue(args, ref i, arg), arg);
+                    break;
+                case "--ssh-shell":
+                    SetSshShell(ref sshShell, ref sshShellExplicit, RequireValue(args, ref i, arg));
+                    break;
+                case "--ssh-no-agent":
+                    sshNoAgent = true;
+                    break;
+                case "--ssh-sandbox":
+                    sshSandbox = true;
                     break;
                 case "--show-cursor":
                     hideCursor = false;
@@ -886,6 +969,42 @@ public sealed class CliOptions
                         maxCheckpointsFromCli = true;
                         break;
                     }
+                    if (arg.StartsWith("--confirm-tools=", StringComparison.Ordinal))
+                    {
+                        confirmTools = ParseConfirmTools(arg["--confirm-tools=".Length..]);
+                        confirmToolsFromExplicitCli = i >= explicitCliArgStartIndex && confirmTools == ToolConfirmationMode.Never;
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh=", StringComparison.Ordinal))
+                    {
+                        SetSshTarget(ref sshTarget, arg["--ssh=".Length..], "--ssh=<target>");
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh-port=", StringComparison.Ordinal))
+                    {
+                        SetSshPort(ref sshPort, arg["--ssh-port=".Length..], "--ssh-port=<n>");
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh-key=", StringComparison.Ordinal))
+                    {
+                        AddSshKey(sshKeys, arg["--ssh-key=".Length..], "--ssh-key=<path>");
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh-mode=", StringComparison.Ordinal))
+                    {
+                        SetSshMode(ref sshMode, ref sshModeExplicit, arg["--ssh-mode=".Length..]);
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh-workdir=", StringComparison.Ordinal))
+                    {
+                        SetSshWorkdir(ref sshWorkdir, arg["--ssh-workdir=".Length..], "--ssh-workdir=<path>");
+                        break;
+                    }
+                    if (arg.StartsWith("--ssh-shell=", StringComparison.Ordinal))
+                    {
+                        SetSshShell(ref sshShell, ref sshShellExplicit, arg["--ssh-shell=".Length..]);
+                        break;
+                    }
                     if (arg.StartsWith("--session=", StringComparison.Ordinal) ||
                         arg.StartsWith("--save=", StringComparison.Ordinal))
                     {
@@ -900,6 +1019,27 @@ public sealed class CliOptions
 
         if (showVersion)
             return new CliOptions { ShowVersion = true };
+
+        if (sshTarget is null)
+        {
+            if (sshPort is not null) throw new ArgumentException("--ssh-port requires --ssh <target>.");
+            if (sshKeys.Count > 0) throw new ArgumentException("--ssh-key requires --ssh <target>.");
+            if (sshModeExplicit) throw new ArgumentException("--ssh-mode requires --ssh <target>.");
+            if (sshWorkdir is not null) throw new ArgumentException("--ssh-workdir requires --ssh <target>.");
+            if (sshShellExplicit) throw new ArgumentException("--ssh-shell requires --ssh <target>.");
+            if (sshNoAgent) throw new ArgumentException("--ssh-no-agent requires --ssh <target>.");
+            if (sshSandbox) throw new ArgumentException("--ssh-sandbox requires --ssh <target>.");
+        }
+        else
+        {
+            _ = SshTargetParser.Parse(sshTarget, sshPort);
+            if (sandbox != SandboxMode.Off && sshSandbox)
+                throw new ArgumentException("Cannot combine container --sandbox with --ssh-sandbox.");
+            if (readOnly && sshModeExplicit && sshMode != SshAccessMode.ReadOnly)
+                throw new ArgumentException("Cannot combine --read-only with --ssh-mode confirm or full.");
+            if (readOnly && !sshModeExplicit)
+                sshMode = SshAccessMode.ReadOnly;
+        }
 
         // --new wins over --open by design: starting a fresh session never reads the named one.
         // --fork keeps --open as its source instead.
@@ -945,6 +1085,7 @@ public sealed class CliOptions
             VerboseToolResults = verboseToolResults,
             NoEnvContext = noEnvContext,
             ConfirmTools = confirmTools,
+            ConfirmToolsFromExplicitCli = confirmToolsFromExplicitCli,
             HideCursor = hideCursor,
             ShowStatusBar = showStatusBar,
             Editor = editor,
@@ -970,8 +1111,89 @@ public sealed class CliOptions
             EnvFileSkippedVariables = envFile?.SkippedExistingCount ?? 0,
             SubAgents = subAgents,
             SubAgentsYaml = config?.File?.SubAgents,
+            SshTarget = sshTarget,
+            SshPort = sshPort,
+            SshIdentityFiles = sshKeys.ToArray(),
+            SshMode = sshMode,
+            SshWorkDirectory = sshWorkdir,
+            SshShell = sshShell,
+            SshNoAgent = sshNoAgent,
+            SshSandbox = sshSandbox,
         };
     }
+
+    private static void SetSshTarget(ref string? current, string value, string flag)
+    {
+        if (current is not null)
+            throw new ArgumentException("--ssh may be specified only once.");
+        if (string.IsNullOrWhiteSpace(value))
+            throw new ArgumentException($"{flag} requires a non-empty SSH target.");
+        current = value;
+    }
+
+    private static void SetSshPort(ref int? current, string value, string flag)
+    {
+        if (current is not null)
+            throw new ArgumentException("--ssh-port may be specified only once.");
+        if (!int.TryParse(value.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var port) ||
+            port < 1 || port > 65535)
+        {
+            throw new ArgumentException($"{flag} expects a port between 1 and 65535, got '{TerminalSanitizer.SanitizeSingleLine(value, 32)}'.");
+        }
+        current = port;
+    }
+
+    private static void AddSshKey(List<string> keys, string value, string flag)
+    {
+        if (string.IsNullOrWhiteSpace(value) || TerminalSanitizer.ContainsControlOrBidi(value))
+            throw new ArgumentException($"{flag} requires a valid key path without control characters.");
+        if (keys.Count >= SshConfigParser.MaxIdentityFiles)
+            throw new ArgumentException($"Too many --ssh-key arguments (maximum {SshConfigParser.MaxIdentityFiles}).");
+        keys.Add(value.Trim());
+    }
+
+    private static void SetSshMode(ref SshAccessMode current, ref bool seen, string value)
+    {
+        if (seen)
+            throw new ArgumentException("--ssh-mode may be specified only once.");
+        current = ParseSshMode(value);
+        seen = true;
+    }
+
+    private static void SetSshWorkdir(ref string? current, string value, string flag)
+    {
+        if (current is not null)
+            throw new ArgumentException("--ssh-workdir may be specified only once.");
+        if (string.IsNullOrWhiteSpace(value) || TerminalSanitizer.ContainsControlOrBidi(value))
+            throw new ArgumentException($"{flag} requires a valid directory path without control characters.");
+        current = value.Trim();
+    }
+
+    private static void SetSshShell(ref SshShellProfile current, ref bool seen, string value)
+    {
+        if (seen)
+            throw new ArgumentException("--ssh-shell may be specified only once.");
+        current = ParseSshShell(value);
+        seen = true;
+    }
+
+    internal static SshAccessMode ParseSshMode(string value) =>
+        value.Trim().ToLowerInvariant() switch
+        {
+            "read-only" or "readonly" or "ro" => SshAccessMode.ReadOnly,
+            "confirm" => SshAccessMode.Confirm,
+            "full" => SshAccessMode.Full,
+            _ => throw new ArgumentException($"Unknown SSH mode '{TerminalSanitizer.SanitizeSingleLine(value, 32)}'. Use read-only, confirm, or full."),
+        };
+
+    internal static SshShellProfile ParseSshShell(string value) =>
+        value.Trim().ToLowerInvariant() switch
+        {
+            "none" => SshShellProfile.None,
+            "posix" => SshShellProfile.Posix,
+            _ => throw new ArgumentException($"Unknown SSH shell profile '{TerminalSanitizer.SanitizeSingleLine(value, 32)}'. Use none or posix."),
+        };
 
     private static void SetEnvFilePath(ref string? current, string? candidate, string flag)
     {

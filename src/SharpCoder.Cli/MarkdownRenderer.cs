@@ -30,6 +30,7 @@ internal static class MarkdownRenderer
     /// <summary>Parses <paramref name="markdown"/> and writes every top-level block to <paramref name="console"/>.</summary>
     public static void RenderMarkdown(IAnsiConsole console, string markdown)
     {
+        markdown = TerminalSanitizer.SanitizePresentationText(markdown);
         if (string.IsNullOrWhiteSpace(markdown))
             return;
 
@@ -53,6 +54,7 @@ internal static class MarkdownRenderer
     /// </summary>
     internal static IRenderable ToRenderable(string markdown)
     {
+        markdown = TerminalSanitizer.SanitizePresentationText(markdown);
         if (string.IsNullOrWhiteSpace(markdown))
             return new Text(string.Empty);
 
