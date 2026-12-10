@@ -71,6 +71,15 @@ internal static class StartupErrorHints
         if (Contains(message, "devcontainer.json") || Contains(message, "--sandbox-image"))
             return "Pass --sandbox-image <image>, configure 'sandbox-image' in config.yaml, or fix .devcontainer/devcontainer.json.";
 
+        if (Contains(message, "no usable SSH tools"))
+            return "SFTP is unavailable on the server for read-only mode; reconnect with --ssh-mode confirm or enable the server's SFTP subsystem.";
+
+        if (Contains(message, "ssh_known_hosts") || Contains(message, "StrictHostKeyChecking") || Contains(message, "host key"))
+            return "Verify the remote host's SSH fingerprint in ~/.ssh/known_hosts or <home>/ssh_known_hosts (or connect interactively to review TOFU).";
+
+        if (Contains(message, "SSH") || Contains(message, "--ssh"))
+            return "Check --ssh target, ~/.ssh/config, SSH keys (-i / --ssh-key), or SSH_AUTH_SOCK; run SharpCoder.Cli --help for SSH options.";
+
         return null;
     }
 

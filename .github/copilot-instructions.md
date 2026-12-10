@@ -399,10 +399,32 @@ description in sync; never expose a model-controlled bypass.
   and disable in raw/redirected/non-interactive/non-ANSI/no-color/narrow
   terminals. Never use `DECSTBM` scroll regions or add status-bar hooks to the
   core library.
+- **CLI remote SSH access (`/ssh`) is CLI-only:** `SSH.NET 2026.0.1` belongs strictly in
+  `Directory.Packages.props` and `src/SharpCoder.Cli/SharpCoder.Cli.csproj` (never in
+  `src/SharpCoder/`). Five v1 tools (`ssh_exec`, `ssh_read_file`, `ssh_list_dir`,
+  `ssh_write_file`, `ssh_edit_file`) consume single-use serial leases from `SshTurnStream`/
+  `SshTurnChannel` bound to `(ToolName, GenerationId, ProfileRevision, GenerationToken)` and
+  approval-time target metadata via `SshAuthorizationGate`; sub-agents never receive `ssh_*`
+  tools (`BuildChildCustomTools` omission + `SubAgentId is not null` denial). Capture
+  `SSH_AUTH_SOCK`, OS user profile (`~`), and trusted `SharpCoderHome` **before** `EnvFile.Load`
+  so `.env` cannot redirect `ssh-agent`, OpenSSH config/keys, or `<trusted-home>/ssh_known_hosts`
+  (OpenSSH `known_hosts` stay read-only; `--no-session-history` reads pins and disallows saving).
+  In `AgentFactory`, `--ssh-sandbox` / `/ssh sandbox on` is a remote-only tool profile (not OS
+  isolation) that hides local Bash/files/skills/workspace instructions/digest/host Git/sub-agents
+  and sets a remote-only `SystemPrompt` while retaining `ask_user`, session artifacts, and web
+  tools; `SyncSshProfileAsync` and `PreparedAgentRebind` publish atomically under `_agentPublishLock`
+  → `SshConnectionManager.ReadSnapshotUnderLock` (retiring sub-agents before entering
+  remote-only, keeping `Commit()` infallible, preserving `/reasoning default`, and checking
+  container mount overlap before container startup and on resolved `/ssh connect` configs).
+  Unattended `full`-mode SSH actions require explicit CLI `-y`/`--confirm-tools never`
+  (`ConfirmToolsFromExplicitCli`, never YAML `confirm-tools: never` or redirected `Auto`),
+  `/ssh` commands intercept before `ReplHistory`/model dispatch without echoing or storing
+  `ssh://user:pass@` secrets, and `StreamingPresentationSanitizer`/`MarkdownRenderer`/
+  `StructuredToolCallRenderer`/`SessionHistoryReplay` sanitize all untrusted display boundaries.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
-  The full suite is 2,939 tests (1,054 core, 583 provider, 1,302 CLI).
+  The full suite is 3,187 tests (1,130 core, 587 provider, 1,470 CLI).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in

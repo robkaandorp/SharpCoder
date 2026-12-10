@@ -47,6 +47,7 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     public bool SetStatBeforeWriteObserved { get; private set; }
     public int ReadDirRequestsObserved { get; private set; }
     private bool _seenWriteInSession;
+    private int _disposed;
 
     public LoopbackSshServer()
     {
@@ -802,6 +803,8 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         _cts.Cancel();
         _listener.Stop();
         try { await _acceptTask; } catch { }

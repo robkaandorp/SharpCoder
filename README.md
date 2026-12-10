@@ -697,6 +697,27 @@ This repository's [devcontainer image](.devcontainer/Dockerfile) adds ripgrep (`
 - **Host-side guarded Git tools:** Inside a writable sandboxed Git workspace, the CLI registers `git_commit`, `git_push`, `git_fetch`, and `git_pull` on the host so the agent can create PGP-signed commits (relying on your host `~/.gitconfig`) and sync with remotes without placing GPG/SSH keys or credentials into the container. Every call **always** requires one-time interactive confirmation (`y`/`n`/`s`; `[a]lways`, `-y`/`--confirm-tools never`, and non-interactive runs cannot bypass it), previews `git status` (for `git_commit`) or target branch + commits ahead (for `git_push`), overlays `.git/hooks` and `.git/config` read-only inside the container, audits local `.git/config` for execution-bearing/include keys, disables repo hooks and `core.fsmonitor`, blocks force-push/ref deletion, and returns conflicted files without auto-aborting on `git_pull`.
 - **Host-side read-only NuGet auth proxy & cache mount:** Both `--sandbox-nuget-auth` and `--sandbox-nuget-cache` are strictly host-controlled opt-ins (CLI flags or `config.yaml`, never controllable from `devcontainer.json`). `--sandbox-nuget-auth` merges host user and workspace `NuGet.Config` files (preserving `<packageSourceMapping>`), starts an ephemeral `GET`/`HEAD`-only proxy on the host with a random per-session secret, resolves credentials on the host for Azure DevOps Artifacts (`VSS_NUGET_EXTERNAL_FEED_ENDPOINTS` → `CredentialProvider.Microsoft` reusing Visual Studio / Windows sign-in → `az` → host `NuGet.Config`) and GitHub Packages (`GH_TOKEN`/`GITHUB_TOKEN` → host `NuGet.Config` → `gh auth token`), strips `Authorization` on cross-origin CDN/blob redirects, and mounts only a generated read-only `NuGet.Config` into the container via `RestoreConfigFile`. `--sandbox-nuget-cache` mounts host `~/.nuget/packages` (or `NUGET_PACKAGES`) read-only as a fallback package folder (`RestoreAdditionalProjectFallbackFolders`).
 
+#### Remote SSH access (`/ssh`)
+
+Connect the CLI to a remote host over SSH (`--ssh <target>` at startup or `/ssh connect <target>` in the REPL) without modifying the core `SharpCoder` library:
+
+```bash
+# Connect interactively in default 'confirm' mode alongside local workspace tools
+SharpCoder.Cli --ssh ops@prod.example chat
+
+# Remote-only tool profile (hides local Bash/files/skills/workspace instructions/host Git/sub-agents)
+SharpCoder.Cli --ssh prod --ssh-mode confirm --ssh-sandbox chat
+
+# Unattended non-interactive remote task (requires explicit CLI -y / --confirm-tools never + pre-pinned host key)
+SharpCoder.Cli --ssh prod --ssh-mode full -y run "Check /var/log/app.log"
+```
+
+- **Five v1 remote tools:** `ssh_exec`, `ssh_read_file`, `ssh_list_dir`, `ssh_write_file`, and `ssh_edit_file` (deferred to v1.1: `ssh_upload` / `ssh_download`). Every tool runs over a pinned connection generation, reserves from a 512 KiB per-turn SSH output budget, sanitizes control/ANSI/bidi sequences at display boundaries, and stamps a `[SHARPCODER_SSH v1 ...]` envelope verified by `CallId` during replay.
+- **OpenSSH config, agent & auth:** Reads user-owned `~/.ssh/config` (a documented safe subset, failing closed on unsupported security/routing directives such as `Match`, `ProxyJump`, or `ProxyCommand`), supports `ssh-agent` (`SSH_AUTH_SOCK` captured before `.env` loading) and Windows OpenSSH Agent (`\\.\pipe\openssh-ssh-agent`), unencrypted/passphrase-protected private keys, password auth, and single-connection MFA (`publickey + keyboard-interactive`, all KI prompts masked).
+- **Host-key trust:** Reads system/user OpenSSH `known_hosts` strictly read-only, while verifying and persisting TOFU pins only into app-owned `<trusted-home>/ssh_known_hosts` (pinned-directory atomic updates; `--no-session-history` still reads existing pins and allows `[o]nce` only). Companion SFTP and mid-session rekeys are pinned byte-for-byte to the primary generation key.
+- **Modes & safety boundaries:** Per-connection `/ssh mode <read-only|confirm|full>` (default `confirm`, capped by global `--read-only`). In `confirm`, every remote exec/write/edit requires one-time interactive `y`/`n`/`s` consent with exact command/path previews; in `full`, `[a]lways` is scoped to `(GenerationId, SessionId)` and cleared on session switches/reconnects, while unattended non-interactive mutations require explicit CLI `-y` / `--confirm-tools never` (never YAML `confirm-tools: never` or redirected `auto`). Sub-agents never receive `ssh_*` tools. `--ssh-workdir` sets the starting directory for SFTP paths and `ssh_exec` when `--ssh-shell posix` is set (never a jail). `--ssh-sandbox` / `/ssh sandbox on` is a remote-only tool profile (not OS isolation; retaining `ask_user`, session artifacts, and configured web tools), incompatible with container `--sandbox`, and enters `LostLocked` on unexpected drops until `/ssh disconnect` or `/ssh sandbox off`. Container `--sandbox` also refuses host workspaces overlapping `~/.ssh`, keys, `SSH_AUTH_SOCK`, or SharpCoder home.
+- **REPL `/ssh` commands:** `/ssh [status]`, `/ssh connect <target> [-p|--port <n>] [-i|--key <path>] [--mode <read-only|confirm|full>] [--workdir <path>] [--shell <none|posix>] [--sandbox] [--no-agent]`, `/ssh <target>` shorthand, `/ssh disconnect` (`close`/`off`), `/ssh mode [mode]`, `/ssh sandbox [on|off]`, `/ssh workdir [<path>|--clear]`, `/ssh hosts`, and `/ssh help`. State-changing `/ssh` commands require an interactive terminal, and `ssh://user:pass@` URLs are rejected without echoing or storing passwords.
+
 #### Managed sessions
 
 Sessions are managed automatically per workdir. On startup the CLI reads `<home>/workspaces.json`, maps the canonical current workdir to its latest session, and loads `<home>/sessions/<name>/latest.json` with `AgentSession.LoadAsync`. A first run creates a timestamped session folder (`yyyyMMdd-HHmmss`, with `-2`, `-3`, … suffixes for same-second collisions) and writes the registry entry. Different workdirs never share a latest session. The folder layout is:
@@ -778,6 +799,8 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | `/session artifacts` | List bounded metadata for this session's `.md`/`.txt`/`.json` artifact files |
 | `/session checkpoints` | Show bounded numbered checkpoint and compaction metadata |
 | `/session prune` | Apply configured session retention after a single-key confirmation |
+| `/subagents cancel [handle\|all]` | Cancel a running sub-agent or all running sub-agents |
+| `/ssh [subcommand]` | Manage remote SSH connection (`connect`, `status`, `disconnect`, `mode`, `sandbox`, `workdir`, `hosts`) |
 | `/config` | Show the active config file, effective settings, and their source (`repl`, `cli`, `env`, `config`, `default`) |
 | `/config save [file]` | Save non-default settings to the active file or another YAML file |
 | `/markdown [mode]` | Show or set markdown rendering (`auto`, `live`, `full`, `raw`) |
