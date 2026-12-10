@@ -1,0 +1,133 @@
+namespace SharpCoder.Cli;
+
+/// <summary>Primary SSH authentication mechanism that succeeded for a connection.</summary>
+internal enum SshAuthMethodKind
+{
+    None,
+    SshAgent,
+    PublicKey,
+    MultiFactor,
+    Password,
+    KeyboardInteractive,
+}
+
+/// <summary>Inputs for establishing one SSH + optional companion SFTP connection.</summary>
+internal sealed record SshConnectRequest(
+    SshResolvedConfig ResolvedConfig,
+    IReadOnlyList<string> ExplicitIdentityFiles,
+    ISshAgentClient AgentClient,
+    ISshAuthPrompter Prompter,
+    IKnownHostsStore KnownHostsStore,
+    bool DisableAgent,
+    bool IsInteractive,
+    IReadOnlyList<string>? DefaultIdentityPathsOverride = null);
+
+/// <summary>Outcome of <see cref="ISshTransport.ConnectAsync"/>.</summary>
+internal abstract record SshConnectOutcome
+{
+    public sealed record Succeeded(
+        ISshSession Session,
+        SshAuthMethodKind AuthMethod,
+        bool SftpAvailable,
+        string? SftpNotice,
+        IReadOnlyList<string> Warnings) : SshConnectOutcome;
+
+    public sealed record Failed(
+        string ErrorMessage,
+        bool IsSecurityFailure = false,
+        bool WasCancelled = false,
+        SshHostKeyInfo? SecurityFailureInfo = null) : SshConnectOutcome;
+}
+
+/// <summary>Result of a single non-interactive <c>ssh_exec</c> command execution.</summary>
+internal sealed record SshExecResult(
+    SshCommandOutcome Outcome,
+    int? ExitCode,
+    string Stdout,
+    string Stderr,
+    int StdoutLines,
+    int StderrLines,
+    bool StdoutCapped,
+    bool StderrCapped,
+    bool RawCapTriggered,
+    string? Signal = null);
+
+/// <summary>Sanitized metadata for one remote SFTP entry.</summary>
+internal sealed record SshDirectoryEntry(
+    string Name,
+    bool IsDirectory,
+    bool IsSymbolicLink,
+    long Size,
+    string Permissions,
+    DateTime LastWriteTimeUtc);
+
+/// <summary>Safe, sanitized transport exception whose message never leaks secrets or raw control sequences.</summary>
+internal sealed class SshOperationException : Exception
+{
+    public bool IsTransportLost { get; }
+    public bool IsUnsupportedOperation { get; }
+
+    public SshOperationException(string message, bool isTransportLost = false, bool isUnsupportedOperation = false, Exception? inner = null)
+        : base(TerminalSanitizer.SanitizeSingleLine(message, 400), inner)
+    {
+        IsTransportLost = isTransportLost;
+        IsUnsupportedOperation = isUnsupportedOperation;
+    }
+}
+
+/// <summary>Active authenticated SSH session (and optional companion SFTP session) bound to one generation.</summary>
+internal interface ISshSession : IAsyncDisposable
+{
+    long GenerationId { get; }
+    SshPinnedHostKey PinnedHostKey { get; }
+    SshResolvedConfig Config { get; }
+    SshAuthMethodKind AuthMethod { get; }
+    bool IsConnected { get; }
+    bool SftpAvailable { get; }
+    bool SftpSupportsPosixRename { get; }
+
+    /// <summary>Fired when the underlying SSH transport drops or fails a mid-session rekey.</summary>
+    event Action<long, string>? TransportLost;
+
+    Task<SshExecResult> ExecuteAsync(
+        string command,
+        TimeSpan timeout,
+        int maxCharsPerStream,
+        int maxRawBytesPerStream,
+        CancellationToken ct);
+
+    Task<byte[]> SftpReadBytesAsync(string remotePath, int maxBytes, TimeSpan timeout, CancellationToken ct);
+    Task<SshDirectoryEntry> SftpLStatAsync(string remotePath, TimeSpan timeout, CancellationToken ct);
+    Task<SshDirectoryEntry?> TrySftpLStatAsync(string remotePath, TimeSpan timeout, CancellationToken ct);
+    Task<SshDirectoryEntry> SftpStatAsync(string remotePath, TimeSpan timeout, CancellationToken ct);
+    Task<(IReadOnlyList<SshDirectoryEntry> Entries, bool Truncated)> SftpListDirectoryAsync(
+        string remotePath,
+        int maxRawEntries,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task SftpCreateNewAndRenameAsync(
+        string tempPath,
+        string finalPath,
+        byte[] bytes,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task SftpOverwriteViaPosixRenameAsync(
+        string tempPath,
+        string finalPath,
+        byte[] bytes,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task TrySftpDeleteTempAsync(string tempPath, TimeSpan timeout);
+
+    /// <summary>Immediately closes/aborts the underlying transport on hung cleanup or security fault.</summary>
+    void RevokeAndAbort();
+}
+
+/// <summary>Test-injectable SSH transport factory seam.</summary>
+internal interface ISshTransport
+{
+    Task<SshConnectOutcome> ConnectAsync(SshConnectRequest request, long generationId, CancellationToken ct);
+}

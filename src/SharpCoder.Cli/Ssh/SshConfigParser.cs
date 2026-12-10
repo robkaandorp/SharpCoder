@@ -431,8 +431,11 @@ internal sealed class SshConfigParser
         try
         {
             var fi = new FileInfo(canonicalPath);
-            if (fi.LinkTarget is not null || fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            if (fi.LinkTarget is not null ||
+                (fi.Attributes != (FileAttributes)(-1) && fi.Attributes.HasFlag(FileAttributes.ReparsePoint)))
+            {
                 throw new InvalidOperationException($"Refusing symlink/reparse SSH config file '{SanitizeDiag(canonicalPath)}'.");
+            }
         }
         catch (FileNotFoundException) when (optionalMissing)
         {

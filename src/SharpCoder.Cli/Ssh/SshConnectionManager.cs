@@ -1,0 +1,717 @@
+using System.Collections.Concurrent;
+
+namespace SharpCoder.Cli;
+
+/// <summary>Parameters for establishing an SSH connection through <see cref="SshConnectionManager"/>.</summary>
+internal sealed record SshConnectSpec(
+    string RawTarget,
+    int? PortOverride = null,
+    IReadOnlyList<string>? ExplicitIdentityFiles = null,
+    SshAccessMode RequestedMode = SshAccessMode.Confirm,
+    string? InitialWorkDirectory = null,
+    SshShellProfile ShellProfile = SshShellProfile.None,
+    bool DisableAgent = false,
+    bool RemoteOnlyProfile = false,
+    bool IsInteractive = true,
+    IReadOnlyList<string>? DefaultIdentityPathsOverride = null);
+
+/// <summary>Result of a <see cref="SshConnectionManager"/> connect or transition operation.</summary>
+internal sealed record SshTransitionResult(
+    bool Succeeded,
+    string? ErrorMessage = null,
+    bool IsSecurityFailure = false,
+    bool WasCancelled = false,
+    IReadOnlyList<string>? Warnings = null,
+    string? Notice = null);
+
+/// <summary>One deduplicated unexpected-drop notification awaiting foreground reconciliation.</summary>
+internal sealed record SshDropNotice(
+    long GenerationId,
+    string Target,
+    string Reason,
+    bool LockedOutLocalTools);
+
+/// <summary>Live connection generation bound to one authenticated SSH transport.</summary>
+internal sealed class SshConnectionGeneration
+{
+    private int _revoked;
+
+    public SshConnectionGeneration(
+        long generationId,
+        ISshSession session,
+        string displayTarget,
+        SshResolvedConfig config,
+        SshAuthMethodKind authMethod,
+        DateTimeOffset connectedAtUtc)
+    {
+        GenerationId = generationId;
+        Session = session;
+        DisplayTarget = TerminalSanitizer.SanitizeSingleLine(displayTarget, 128);
+        Config = config;
+        AuthMethod = authMethod;
+        ConnectedAtUtc = connectedAtUtc;
+        PinnedHostKey = session.PinnedHostKey;
+        GenerationCts = new CancellationTokenSource();
+    }
+
+    public long GenerationId { get; }
+    public ISshSession Session { get; }
+    public string DisplayTarget { get; }
+    public SshResolvedConfig Config { get; }
+    public SshAuthMethodKind AuthMethod { get; }
+    public DateTimeOffset ConnectedAtUtc { get; }
+    public SshPinnedHostKey PinnedHostKey { get; }
+    public CancellationTokenSource GenerationCts { get; }
+    public bool IsRevoked => Volatile.Read(ref _revoked) != 0;
+
+    public bool TryRevoke() => Interlocked.CompareExchange(ref _revoked, 1, 0) == 0;
+
+    public void CancelOffThread()
+    {
+        ThreadPool.UnsafeQueueUserWorkItem(static cts =>
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }, GenerationCts, preferLocal: false);
+    }
+}
+
+/// <summary>Immutable snapshot of the active SSH profile state.</summary>
+internal sealed record SshProfileSnapshot(
+    long ProfileRevision,
+    SshConnectionState State,
+    SshConnectionGeneration? Generation,
+    SshAccessMode ConfiguredMode,
+    SshAccessMode EffectiveMode,
+    SshShellProfile ShellProfile,
+    bool RemoteOnlyProfile,
+    string? RemoteWorkDirectory,
+    bool RemoteWorkDirectoryVerified,
+    bool GlobalReadOnly,
+    SshStatusBarInfo? StatusBarInfo);
+
+/// <summary>
+/// Owns the single process-wide SSH connection, monotonic revocable generations,
+/// <see cref="SshConnectionState.LostLocked"/> fail-closed latch, and lock-free status bar info.
+/// Transport loss callbacks only revoke the generation, update the atomic snapshot, queue a notice,
+/// and schedule off-thread cancellation/disposal — never mutating agent options or touching console UI.
+/// </summary>
+internal sealed class SshConnectionManager : IAsyncDisposable
+{
+    private readonly ISshTransport _transport;
+    private readonly SshConfigParser _configParser;
+    private readonly IKnownHostsStore _knownHostsStore;
+    private readonly ISshAgentClient _agentClient;
+    private readonly ISshAuthPrompter _prompter;
+    private readonly SemaphoreSlim _transitionGate = new(1, 1);
+    private readonly object _snapshotLock = new();
+    private readonly ConcurrentQueue<SshDropNotice> _pendingDrops = new();
+
+    private long _nextGenerationId;
+    private long _profileRevision;
+    private SshProfileSnapshot _snapshot;
+    private volatile SshStatusBarInfo? _volatileStatusBar;
+    private int _disposed;
+
+    public SshConnectionManager(
+        ISshTransport transport,
+        SshConfigParser configParser,
+        IKnownHostsStore knownHostsStore,
+        ISshAgentClient agentClient,
+        ISshAuthPrompter prompter,
+        bool globalReadOnly = false)
+    {
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _configParser = configParser ?? throw new ArgumentNullException(nameof(configParser));
+        _knownHostsStore = knownHostsStore ?? throw new ArgumentNullException(nameof(knownHostsStore));
+        _agentClient = agentClient ?? throw new ArgumentNullException(nameof(agentClient));
+        _prompter = prompter ?? throw new ArgumentNullException(nameof(prompter));
+
+        _snapshot = new SshProfileSnapshot(
+            ProfileRevision: 0,
+            State: SshConnectionState.Disconnected,
+            Generation: null,
+            ConfiguredMode: SshAccessMode.Confirm,
+            EffectiveMode: globalReadOnly ? SshAccessMode.ReadOnly : SshAccessMode.Confirm,
+            ShellProfile: SshShellProfile.None,
+            RemoteOnlyProfile: false,
+            RemoteWorkDirectory: null,
+            RemoteWorkDirectoryVerified: false,
+            GlobalReadOnly: globalReadOnly,
+            StatusBarInfo: null);
+    }
+
+    /// <summary>Current atomic SSH profile snapshot (never blocks on I/O).</summary>
+    public SshProfileSnapshot Snapshot
+    {
+        get
+        {
+            lock (_snapshotLock)
+                return _snapshot;
+        }
+    }
+
+    /// <summary>Lock-free status bar overlay safe for 80 ms heartbeat repaints.</summary>
+    public SshStatusBarInfo? CurrentStatusBarInfo => _volatileStatusBar;
+
+    /// <summary>Raised when foreground state changes or an unexpected drop is observed.</summary>
+    public event Action<SshProfileSnapshot>? StateChanged;
+
+    public bool IsGenerationLive(long generationId)
+    {
+        lock (_snapshotLock)
+        {
+            return _snapshot.State == SshConnectionState.Connected &&
+                   _snapshot.Generation is { } gen &&
+                   gen.GenerationId == generationId &&
+                   !gen.IsRevoked &&
+                   gen.Session.IsConnected;
+        }
+    }
+
+    public async Task<SshTransitionResult> ConnectAsync(SshConnectSpec spec, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ct.ThrowIfCancellationRequested();
+
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var current = Snapshot;
+            if (current.State == SshConnectionState.Connected && current.Generation is not null)
+            {
+                return new SshTransitionResult(
+                    Succeeded: false,
+                    ErrorMessage: $"Already connected to '{current.Generation.DisplayTarget}' — run /ssh disconnect first.");
+            }
+
+            if (current.GlobalReadOnly && spec.RequestedMode != SshAccessMode.ReadOnly)
+            {
+                return new SshTransitionResult(
+                    Succeeded: false,
+                    ErrorMessage: "Cannot connect in 'confirm' or 'full' SSH mode while global --read-only is active; use --ssh-mode read-only.");
+            }
+
+            SshTarget parsedTarget;
+            SshResolvedConfig resolvedConfig;
+            try
+            {
+                parsedTarget = SshTargetParser.Parse(spec.RawTarget, spec.PortOverride);
+                resolvedConfig = _configParser.Resolve(parsedTarget, spec.ExplicitIdentityFiles);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                return new SshTransitionResult(Succeeded: false, ErrorMessage: ex.Message);
+            }
+
+            // Validate initial workdir against shell profile BEFORE connecting if no SFTP is guaranteed
+            if (!string.IsNullOrEmpty(spec.InitialWorkDirectory) &&
+                TerminalSanitizer.ContainsControlOrBidi(spec.InitialWorkDirectory))
+            {
+                return new SshTransitionResult(
+                    Succeeded: false,
+                    ErrorMessage: "Remote workdir contains disallowed control or invisible characters.");
+            }
+
+            var genId = Interlocked.Increment(ref _nextGenerationId);
+            var effectiveRemoteOnly = current.RemoteOnlyProfile || spec.RemoteOnlyProfile;
+            var connectReq = new SshConnectRequest(
+                resolvedConfig,
+                spec.ExplicitIdentityFiles ?? Array.Empty<string>(),
+                _agentClient,
+                _prompter,
+                _knownHostsStore,
+                spec.DisableAgent,
+                spec.IsInteractive,
+                spec.DefaultIdentityPathsOverride);
+
+            var outcome = await _transport.ConnectAsync(connectReq, genId, ct).ConfigureAwait(false);
+            if (outcome is SshConnectOutcome.Failed failed)
+            {
+                // On failed reconnect while LostLocked, RemoteOnlyProfile latch stays set!
+                return new SshTransitionResult(
+                    Succeeded: false,
+                    ErrorMessage: failed.ErrorMessage,
+                    IsSecurityFailure: failed.IsSecurityFailure,
+                    WasCancelled: failed.WasCancelled);
+            }
+
+            var ok = (SshConnectOutcome.Succeeded)outcome;
+            var session = ok.Session;
+            var warnings = new List<string>(ok.Warnings);
+            var workdirVerified = false;
+            var initialWorkdir = spec.InitialWorkDirectory?.Trim();
+            if (string.IsNullOrEmpty(initialWorkdir))
+                initialWorkdir = null;
+
+            if (initialWorkdir is not null)
+            {
+                if (session.SftpAvailable)
+                {
+                    try
+                    {
+                        var stat = await session.SftpStatAsync(initialWorkdir, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                        if (!stat.IsDirectory)
+                        {
+                            await SafeDisposeSessionAsync(session).ConfigureAwait(false);
+                            return new SshTransitionResult(
+                                Succeeded: false,
+                                ErrorMessage: $"Remote workdir '{TerminalSanitizer.SanitizeSingleLine(initialWorkdir, 160)}' is not a directory.");
+                        }
+                        workdirVerified = true;
+                    }
+                    catch (Exception ex) when (ex is SshOperationException)
+                    {
+                        await SafeDisposeSessionAsync(session).ConfigureAwait(false);
+                        return new SshTransitionResult(
+                            Succeeded: false,
+                            ErrorMessage: $"Remote workdir '{TerminalSanitizer.SanitizeSingleLine(initialWorkdir, 160)}' could not be verified: {ex.Message}");
+                    }
+                }
+                else if (spec.RequestedMode == SshAccessMode.ReadOnly)
+                {
+                    await SafeDisposeSessionAsync(session).ConfigureAwait(false);
+                    return new SshTransitionResult(
+                        Succeeded: false,
+                        ErrorMessage: "Cannot verify remote workdir in read-only mode when SFTP is unavailable.");
+                }
+                else
+                {
+                    warnings.Add($"Remote workdir '{TerminalSanitizer.SanitizeSingleLine(initialWorkdir, 128)}' is unverified because SFTP is unavailable.");
+                }
+            }
+
+            var displayTarget = FormatDisplayTarget(resolvedConfig);
+            var gen = new SshConnectionGeneration(
+                genId,
+                session,
+                displayTarget,
+                resolvedConfig,
+                ok.AuthMethod,
+                DateTimeOffset.UtcNow);
+
+            session.TransportLost += OnSessionTransportLost;
+
+            var effectiveMode = current.GlobalReadOnly ? SshAccessMode.ReadOnly : spec.RequestedMode;
+            var statusInfo = new SshStatusBarInfo(
+                displayTarget,
+                effectiveMode,
+                effectiveRemoteOnly,
+                SshConnectionState.Connected);
+
+            SshProfileSnapshot published;
+            lock (_snapshotLock)
+            {
+                var rev = ++_profileRevision;
+                published = new SshProfileSnapshot(
+                    ProfileRevision: rev,
+                    State: SshConnectionState.Connected,
+                    Generation: gen,
+                    ConfiguredMode: spec.RequestedMode,
+                    EffectiveMode: effectiveMode,
+                    ShellProfile: spec.ShellProfile,
+                    RemoteOnlyProfile: effectiveRemoteOnly,
+                    RemoteWorkDirectory: initialWorkdir,
+                    RemoteWorkDirectoryVerified: workdirVerified,
+                    GlobalReadOnly: current.GlobalReadOnly,
+                    StatusBarInfo: statusInfo);
+                _snapshot = published;
+                _volatileStatusBar = statusInfo;
+            }
+
+            StateChanged?.Invoke(published);
+            return new SshTransitionResult(
+                Succeeded: true,
+                Warnings: warnings,
+                Notice: ok.SftpNotice);
+        }
+        finally
+        {
+            _transitionGate.Release();
+        }
+    }
+
+    public async Task<SshTransitionResult> DisconnectAsync(string reason = "user", CancellationToken ct = default)
+    {
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            SshConnectionGeneration? oldGen;
+            SshProfileSnapshot published;
+            lock (_snapshotLock)
+            {
+                if (_snapshot.State == SshConnectionState.Disconnected && !_snapshot.RemoteOnlyProfile && _snapshot.Generation is null)
+                {
+                    return new SshTransitionResult(Succeeded: true, Notice: "SSH is not connected.");
+                }
+
+                oldGen = _snapshot.Generation;
+                var rev = ++_profileRevision;
+                published = new SshProfileSnapshot(
+                    ProfileRevision: rev,
+                    State: SshConnectionState.Disconnected,
+                    Generation: null,
+                    ConfiguredMode: SshAccessMode.Confirm,
+                    EffectiveMode: _snapshot.GlobalReadOnly ? SshAccessMode.ReadOnly : SshAccessMode.Confirm,
+                    ShellProfile: SshShellProfile.None,
+                    RemoteOnlyProfile: false,
+                    RemoteWorkDirectory: null,
+                    RemoteWorkDirectoryVerified: false,
+                    GlobalReadOnly: _snapshot.GlobalReadOnly,
+                    StatusBarInfo: null);
+                _snapshot = published;
+                _volatileStatusBar = null;
+            }
+
+            if (oldGen is not null)
+            {
+                oldGen.TryRevoke();
+                oldGen.Session.TransportLost -= OnSessionTransportLost;
+                try { oldGen.GenerationCts.Cancel(); } catch { }
+                await SafeDisposeSessionAsync(oldGen.Session).ConfigureAwait(false);
+                oldGen.GenerationCts.Dispose();
+            }
+
+            _ = reason;
+            StateChanged?.Invoke(published);
+            return new SshTransitionResult(Succeeded: true);
+        }
+        finally
+        {
+            _transitionGate.Release();
+        }
+    }
+
+    public async Task<SshTransitionResult> SetModeAsync(SshAccessMode newMode, CancellationToken ct = default)
+    {
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            SshProfileSnapshot published;
+            lock (_snapshotLock)
+            {
+                if (_snapshot.State != SshConnectionState.Connected || _snapshot.Generation is null)
+                {
+                    return new SshTransitionResult(
+                        Succeeded: false,
+                        ErrorMessage: "Not connected to an SSH host.");
+                }
+
+                if (_snapshot.GlobalReadOnly && newMode != SshAccessMode.ReadOnly)
+                {
+                    return new SshTransitionResult(
+                        Succeeded: false,
+                        ErrorMessage: "Cannot switch SSH mode to 'confirm' or 'full' while global --read-only is active.");
+                }
+
+                var effectiveMode = _snapshot.GlobalReadOnly ? SshAccessMode.ReadOnly : newMode;
+                var statusInfo = new SshStatusBarInfo(
+                    _snapshot.Generation.DisplayTarget,
+                    effectiveMode,
+                    _snapshot.RemoteOnlyProfile,
+                    SshConnectionState.Connected);
+
+                var rev = ++_profileRevision;
+                published = _snapshot with
+                {
+                    ProfileRevision = rev,
+                    ConfiguredMode = newMode,
+                    EffectiveMode = effectiveMode,
+                    StatusBarInfo = statusInfo,
+                };
+                _snapshot = published;
+                _volatileStatusBar = statusInfo;
+            }
+
+            StateChanged?.Invoke(published);
+            return new SshTransitionResult(Succeeded: true);
+        }
+        finally
+        {
+            _transitionGate.Release();
+        }
+    }
+
+    public async Task<SshTransitionResult> SetRemoteOnlyProfileAsync(bool enabled, CancellationToken ct = default)
+    {
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            SshProfileSnapshot published;
+            lock (_snapshotLock)
+            {
+                if (enabled && _snapshot.State != SshConnectionState.Connected)
+                {
+                    return new SshTransitionResult(
+                        Succeeded: false,
+                        ErrorMessage: "Cannot enable remote-only mode while SSH is not connected.");
+                }
+
+                var rev = ++_profileRevision;
+                if (!enabled && _snapshot.State == SshConnectionState.LostLocked)
+                {
+                    published = _snapshot with
+                    {
+                        ProfileRevision = rev,
+                        State = SshConnectionState.Disconnected,
+                        RemoteOnlyProfile = false,
+                        RemoteWorkDirectory = null,
+                        RemoteWorkDirectoryVerified = false,
+                        StatusBarInfo = null,
+                    };
+                    _snapshot = published;
+                    _volatileStatusBar = null;
+                }
+                else
+                {
+                    var statusInfo = _snapshot.Generation is null
+                        ? null
+                        : new SshStatusBarInfo(
+                            _snapshot.Generation.DisplayTarget,
+                            _snapshot.EffectiveMode,
+                            enabled,
+                            _snapshot.State);
+
+                    published = _snapshot with
+                    {
+                        ProfileRevision = rev,
+                        RemoteOnlyProfile = enabled,
+                        StatusBarInfo = statusInfo,
+                    };
+                    _snapshot = published;
+                    _volatileStatusBar = statusInfo;
+                }
+            }
+
+            StateChanged?.Invoke(published);
+            return new SshTransitionResult(Succeeded: true);
+        }
+        finally
+        {
+            _transitionGate.Release();
+        }
+    }
+
+    public async Task<SshTransitionResult> SetRemoteWorkdirAsync(string? path, CancellationToken ct = default)
+    {
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var current = Snapshot;
+            if (current.State != SshConnectionState.Connected || current.Generation is null)
+            {
+                return new SshTransitionResult(Succeeded: false, ErrorMessage: "Not connected to an SSH host.");
+            }
+
+            var cleaned = string.IsNullOrWhiteSpace(path) ? null : path.Trim();
+            if (cleaned is not null && TerminalSanitizer.ContainsControlOrBidi(cleaned))
+            {
+                return new SshTransitionResult(
+                    Succeeded: false,
+                    ErrorMessage: "Remote workdir contains disallowed control or invisible characters.");
+            }
+
+            var verified = false;
+            var warnings = new List<string>();
+            if (cleaned is not null)
+            {
+                if (current.Generation.Session.SftpAvailable)
+                {
+                    try
+                    {
+                        var stat = await current.Generation.Session.SftpStatAsync(cleaned, TimeSpan.FromSeconds(10), ct)
+                            .ConfigureAwait(false);
+                        if (!stat.IsDirectory)
+                        {
+                            return new SshTransitionResult(
+                                Succeeded: false,
+                                ErrorMessage: $"Remote path '{TerminalSanitizer.SanitizeSingleLine(cleaned, 160)}' is not a directory.");
+                        }
+                        verified = true;
+                    }
+                    catch (SshOperationException ex)
+                    {
+                        return new SshTransitionResult(
+                            Succeeded: false,
+                            ErrorMessage: $"Remote workdir check failed: {ex.Message}");
+                    }
+                }
+                else if (current.EffectiveMode == SshAccessMode.ReadOnly)
+                {
+                    return new SshTransitionResult(
+                        Succeeded: false,
+                        ErrorMessage: "Cannot verify remote workdir in read-only mode while SFTP is unavailable.");
+                }
+                else
+                {
+                    warnings.Add("Remote workdir is unverified because SFTP is unavailable.");
+                }
+
+                if (current.ShellProfile == SshShellProfile.None)
+                {
+                    warnings.Add("Shell profile is 'none': remote workdir applies to SFTP tools only, not ssh_exec.");
+                }
+            }
+
+            SshProfileSnapshot published;
+            lock (_snapshotLock)
+            {
+                if (_snapshot.Generation?.GenerationId != current.Generation.GenerationId)
+                    return new SshTransitionResult(Succeeded: false, ErrorMessage: "SSH connection changed while updating workdir.");
+
+                published = _snapshot with
+                {
+                    ProfileRevision = ++_profileRevision,
+                    RemoteWorkDirectory = cleaned,
+                    RemoteWorkDirectoryVerified = verified,
+                };
+                _snapshot = published;
+            }
+
+            StateChanged?.Invoke(published);
+            return new SshTransitionResult(Succeeded: true, Warnings: warnings);
+        }
+        finally
+        {
+            _transitionGate.Release();
+        }
+    }
+
+    /// <summary>Drains deduplicated unexpected-drop notices for foreground UI/event reconciliation.</summary>
+    public IReadOnlyList<SshDropNotice> DrainPendingDropNotices()
+    {
+        var list = new List<SshDropNotice>();
+        while (_pendingDrops.TryDequeue(out var notice))
+            list.Add(notice);
+        return list;
+    }
+
+    private void OnSessionTransportLost(long generationId, string reason)
+    {
+        SshConnectionGeneration? lostGen = null;
+        SshProfileSnapshot? published = null;
+
+        lock (_snapshotLock)
+        {
+            if (_snapshot.Generation is not { } active || active.GenerationId != generationId)
+                return; // Obsolete transport callback must NEVER affect a newer connection!
+
+            if (!active.TryRevoke())
+                return; // Idempotent: at most one loss transition per generation!
+
+            lostGen = active;
+            var lockedOut = _snapshot.RemoteOnlyProfile;
+            var nextState = lockedOut ? SshConnectionState.LostLocked : SshConnectionState.Disconnected;
+            var nextBar = lockedOut
+                ? new SshStatusBarInfo(active.DisplayTarget, _snapshot.EffectiveMode, true, SshConnectionState.LostLocked)
+                : null;
+
+            published = _snapshot with
+            {
+                ProfileRevision = ++_profileRevision,
+                State = nextState,
+                Generation = null,
+                StatusBarInfo = nextBar,
+            };
+            _snapshot = published;
+            _volatileStatusBar = nextBar;
+        }
+
+        if (lostGen is not null && published is not null)
+        {
+            lostGen.Session.TransportLost -= OnSessionTransportLost;
+            lostGen.CancelOffThread();
+
+            _pendingDrops.Enqueue(new SshDropNotice(
+                generationId,
+                lostGen.DisplayTarget,
+                TerminalSanitizer.SanitizeSingleLine(reason, 200),
+                published.State == SshConnectionState.LostLocked));
+
+            // Dispose dead transport off the callback thread.
+            _ = Task.Run(() => SafeDisposeSessionAsync(lostGen.Session));
+            StateChanged?.Invoke(published);
+        }
+    }
+
+    /// <summary>Bounded idempotent synchronous cleanup for <see cref="AppDomain.ProcessExit"/>.</summary>
+    public void DisposeSyncBestEffort()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        SshConnectionGeneration? gen;
+        lock (_snapshotLock)
+        {
+            gen = _snapshot.Generation;
+            _snapshot = _snapshot with
+            {
+                ProfileRevision = ++_profileRevision,
+                State = SshConnectionState.Disconnected,
+                Generation = null,
+                StatusBarInfo = null,
+            };
+            _volatileStatusBar = null;
+        }
+
+        if (gen is not null)
+        {
+            gen.TryRevoke();
+            gen.Session.TransportLost -= OnSessionTransportLost;
+            try { gen.GenerationCts.Cancel(); } catch { }
+            try { gen.Session.RevokeAndAbort(); } catch { }
+            try { gen.GenerationCts.Dispose(); } catch { }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        SshConnectionGeneration? gen;
+        lock (_snapshotLock)
+        {
+            gen = _snapshot.Generation;
+            _snapshot = _snapshot with
+            {
+                ProfileRevision = ++_profileRevision,
+                State = SshConnectionState.Disconnected,
+                Generation = null,
+                RemoteOnlyProfile = false,
+                StatusBarInfo = null,
+            };
+            _volatileStatusBar = null;
+        }
+
+        if (gen is not null)
+        {
+            gen.TryRevoke();
+            gen.Session.TransportLost -= OnSessionTransportLost;
+            try { gen.GenerationCts.Cancel(); } catch { }
+            await SafeDisposeSessionAsync(gen.Session).ConfigureAwait(false);
+            gen.GenerationCts.Dispose();
+        }
+
+        _transitionGate.Dispose();
+    }
+
+    private static string FormatDisplayTarget(SshResolvedConfig cfg)
+    {
+        var hostDisplay = cfg.HostName.Contains(':', StringComparison.Ordinal) ? $"[{cfg.HostName}]" : cfg.HostName;
+        var portSuffix = cfg.Port != 22 ? $":{cfg.Port}" : string.Empty;
+        return $"{cfg.User}@{hostDisplay}{portSuffix}";
+    }
+
+    private static async Task SafeDisposeSessionAsync(ISshSession session)
+    {
+        try
+        {
+            await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch
+        {
+            try { session.RevokeAndAbort(); } catch { }
+        }
+    }
+}
