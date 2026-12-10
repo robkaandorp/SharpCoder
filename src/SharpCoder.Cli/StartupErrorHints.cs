@@ -33,6 +33,45 @@ internal static class StartupErrorHints
         if (Contains(message, "OLLAMA_URL"))
             return "Check OLLAMA_URL in the environment or --env <file> (default: http://localhost:11434).";
 
+        // SSH-specific startup failures and sandbox conflicts must run before generic shell/container
+        // rules so hostnames like 'pwsh.example' or '--ssh-sandbox' conflicts are never misclassified.
+        if (Contains(message, "--ssh-sandbox") ||
+            Contains(message, "Refusing SSH connection while container --sandbox is active"))
+        {
+            return "Container --sandbox cannot be combined with --ssh-sandbox or a workspace overlapping ~/.ssh, SSH keys, known_hosts, SSH_AUTH_SOCK, or SharpCoder home.";
+        }
+
+        if (Contains(message, "no usable SSH tools"))
+        {
+            return "No SSH tools can run under this mode and environment: enable SFTP on the server for --ssh-mode read-only, " +
+                   "use an interactive terminal for --ssh-mode confirm, or pass explicit CLI -y with --ssh-mode full only if unattended remote execution is intended.";
+        }
+
+        if (Contains(message, "ssh_known_hosts") ||
+            Contains(message, "StrictHostKeyChecking") ||
+            (Contains(message, "SSH") && Contains(message, "host key")))
+        {
+            if (Contains(message, "mismatch") || Contains(message, "changed") || Contains(message, "revoked"))
+                return "Remote SSH host key changed or is @revoked — verify the host out of band before updating ~/.ssh/known_hosts or <trusted-home>/ssh_known_hosts (pre-dotenv home).";
+            if (Contains(message, "StrictHostKeyChecking"))
+                return "StrictHostKeyChecking=yes rejects unknown host keys even interactively; add the verified key to ~/.ssh/known_hosts or adjust your SSH config.";
+            if (Contains(message, "store") || Contains(message, "permission") || Contains(message, "unreadable") || Contains(message, "malformed"))
+                return "Check permissions and integrity of ~/.ssh/known_hosts and <trusted-home>/ssh_known_hosts (pre-dotenv home).";
+            return "Connect interactively to verify and pin the server's SHA-256 fingerprint in <trusted-home>/ssh_known_hosts (pre-dotenv home), or pre-populate ~/.ssh/known_hosts.";
+        }
+
+        if (Contains(message, "--ssh") ||
+            Contains(message, "Inline passwords in ssh://") ||
+            Contains(message, "SSH connection") ||
+            Contains(message, "SSH authentication") ||
+            Contains(message, "SSH config") ||
+            Contains(message, "SSH target") ||
+            Contains(message, "SSH mode") ||
+            Contains(message, "SSH shell"))
+        {
+            return "Check --ssh target, ~/.ssh/config, --ssh-key <path>, or SSH_AUTH_SOCK; run SharpCoder.Cli --help for SSH options.";
+        }
+
         // Every shell-resolution failure in BashTools names its preference, pwsh or PowerShell.
         // Matching those (rather than any "bash" mention) avoids false hints for unrelated errors.
         if (Contains(message, "ShellPreference") || Contains(message, "pwsh") ||
@@ -70,15 +109,6 @@ internal static class StartupErrorHints
 
         if (Contains(message, "devcontainer.json") || Contains(message, "--sandbox-image"))
             return "Pass --sandbox-image <image>, configure 'sandbox-image' in config.yaml, or fix .devcontainer/devcontainer.json.";
-
-        if (Contains(message, "no usable SSH tools"))
-            return "SFTP is unavailable on the server for read-only mode; reconnect with --ssh-mode confirm or enable the server's SFTP subsystem.";
-
-        if (Contains(message, "ssh_known_hosts") || Contains(message, "StrictHostKeyChecking") || Contains(message, "host key"))
-            return "Verify the remote host's SSH fingerprint in ~/.ssh/known_hosts or <home>/ssh_known_hosts (or connect interactively to review TOFU).";
-
-        if (Contains(message, "SSH") || Contains(message, "--ssh"))
-            return "Check --ssh target, ~/.ssh/config, SSH keys (-i / --ssh-key), or SSH_AUTH_SOCK; run SharpCoder.Cli --help for SSH options.";
 
         return null;
     }

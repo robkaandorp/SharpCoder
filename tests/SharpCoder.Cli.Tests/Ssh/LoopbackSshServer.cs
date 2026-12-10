@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -17,8 +18,11 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     private readonly ECDsa _hostKey;
     private readonly ECDsa _altHostKey;
     private readonly CancellationTokenSource _cts = new();
-    private readonly List<Task> _clients = [];
+    private readonly ConcurrentBag<Task> _clients = [];
+    private readonly ConcurrentDictionary<TcpClient, byte> _activeSockets = new();
     private readonly Task _acceptTask;
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
     public byte[] HostKeyBlob { get; }
@@ -47,7 +51,6 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     public bool SetStatBeforeWriteObserved { get; private set; }
     public int ReadDirRequestsObserved { get; private set; }
     private bool _seenWriteInSession;
-    private int _disposed;
 
     public LoopbackSshServer()
     {
@@ -83,8 +86,10 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 var tcp = await _listener.AcceptTcpClientAsync(ct);
+                _activeSockets.TryAdd(tcp, 0);
                 var connNum = ++ConnectionsAccepted;
-                _clients.Add(Task.Run(() => HandleClientAsync(tcp, connNum, ct), ct));
+                // Pass CancellationToken.None to Task.Run so the accepted socket ALWAYS enters HandleClientAsync's using scope.
+                _clients.Add(Task.Run(() => HandleClientAsync(tcp, connNum, ct), CancellationToken.None));
             }
         }
         catch { }
@@ -92,9 +97,21 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
 
     private async Task HandleClientAsync(TcpClient tcp, int connectionNumber, CancellationToken ct)
     {
-        using var tcpScope = tcp;
-        using var stream = tcp.GetStream();
+        try
+        {
+            using var tcpScope = tcp;
+            using var stream = tcp.GetStream();
+            await HandleClientCoreAsync(stream, connectionNumber, ct);
+        }
+        finally
+        {
+            _activeSockets.TryRemove(tcp, out _);
+            try { tcp.Dispose(); } catch { }
+        }
+    }
 
+    private async Task HandleClientCoreAsync(NetworkStream stream, int connectionNumber, CancellationToken ct)
+    {
         try
         {
             const string serverVersion = "SSH-2.0-LoopbackTest_1.0";
@@ -801,12 +818,24 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     private static void WriteSshString(Stream s, string v) => WriteSshBytes(s, Encoding.UTF8.GetBytes(v));
     private static void WriteSshBytes(Stream s, byte[] v) { WriteUInt32(s, (uint)v.Length); s.Write(v); }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-        _cts.Cancel();
-        _listener.Stop();
+        lock (_disposeLock)
+        {
+            _disposeTask ??= DisposeCoreAsync();
+            return new ValueTask(_disposeTask);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        try { _cts.Cancel(); } catch { }
+        try { _listener.Stop(); } catch { }
+        foreach (var sock in _activeSockets.Keys)
+        {
+            try { sock.Close(); } catch { }
+            try { sock.Dispose(); } catch { }
+        }
         try { await _acceptTask; } catch { }
         try { await Task.WhenAll(_clients); } catch { }
         _hostKey.Dispose();

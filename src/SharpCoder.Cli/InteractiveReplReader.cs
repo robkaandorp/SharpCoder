@@ -366,6 +366,12 @@ internal sealed class InteractiveReplReader
     private async Task HandleExternalEditorAsync(ReplInputBuffer buffer, CancellationToken cancellationToken)
     {
         var expanded = buffer.Expand();
+        if (SshCommandHandler.IsSshSlashCommand(expanded.TrimStart()) &&
+            SshCommandHandler.ContainsSshUriUserinfoPassword(expanded))
+        {
+            _ui.Warning("Refusing to write an inline ssh:// password to a temporary external-editor file.");
+            return;
+        }
         _ui.EndBracketedPaste();
         _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
         _setTreatControlCAsInput?.Invoke(false);

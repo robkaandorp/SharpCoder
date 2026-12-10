@@ -406,37 +406,39 @@ public sealed class AgentFactory : IAsyncDisposable
                 _factory._sshGate?.ClearBlanketGrant();
 
                 var sshManager = _factory._sshManager;
-                var canSwapDirectly = false;
-                SshProfileSnapshot? liveSnapshot = null;
+                var swapped = false;
 
                 if (sshManager is not null)
                 {
-                    canSwapDirectly = sshManager.ReadSnapshotUnderLock(snap =>
+                    swapped = sshManager.ReadSnapshotUnderLock(liveSnapshot =>
                     {
-                        liveSnapshot = snap;
-                        return snap.ProfileRevision == _expectedProfileRevision &&
-                               _factory._clientVersion == _expectedClientVersion;
+                        if (liveSnapshot.ProfileRevision != _expectedProfileRevision ||
+                            _factory._clientVersion != _expectedClientVersion)
+                        {
+                            return false;
+                        }
+
+                        _factory.SubscribeSubAgentEvents(replacement, origin);
+                        _previous = _factory._agent;
+                        _factory._agent = replacement;
+                        _factory._agentOptions = replacementOptions;
+                        _factory._activeProfile = ResolveCapabilityProfile(liveSnapshot);
+                        _factory._committedProfileRevision = liveSnapshot.ProfileRevision;
+                        _factory.RefreshCustomInstructionsCore(liveSnapshot);
+                        return true;
                     });
                 }
-                else
-                {
-                    canSwapDirectly = _factory._clientVersion == _expectedClientVersion;
-                }
-
-                if (canSwapDirectly)
+                else if (_factory._clientVersion == _expectedClientVersion)
                 {
                     _factory.SubscribeSubAgentEvents(replacement, origin);
                     _previous = _factory._agent;
                     _factory._agent = replacement;
                     _factory._agentOptions = replacementOptions;
-                    if (liveSnapshot is not null)
-                    {
-                        _factory._activeProfile = ResolveCapabilityProfile(liveSnapshot);
-                        _factory._committedProfileRevision = liveSnapshot.ProfileRevision;
-                    }
-                    _factory.RefreshCustomInstructionsCore(liveSnapshot);
+                    _factory.RefreshCustomInstructionsCore(null);
+                    swapped = true;
                 }
-                else
+
+                if (!swapped)
                 {
                     // Either SSH state or the active model client changed after preparation:
                     // keep Commit() 100% infallible and rebuild cleanly in FinishHousekeepingAsync().

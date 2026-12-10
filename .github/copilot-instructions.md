@@ -416,15 +416,18 @@ description in sync; never expose a model-controlled bypass.
   → `SshConnectionManager.ReadSnapshotUnderLock` (retiring sub-agents before entering
   remote-only, keeping `Commit()` infallible, preserving `/reasoning default`, and checking
   container mount overlap before container startup and on resolved `/ssh connect` configs).
-  Unattended `full`-mode SSH actions require explicit CLI `-y`/`--confirm-tools never`
+  Unattended/no-prompt `full`-mode SSH actions require explicit CLI `-y`/`--confirm-tools never`
   (`ConfirmToolsFromExplicitCli`, never YAML `confirm-tools: never` or redirected `Auto`),
-  `/ssh` commands intercept before `ReplHistory`/model dispatch without echoing or storing
-  `ssh://user:pass@` secrets, and `StreamingPresentationSanitizer`/`MarkdownRenderer`/
+  `/ssh` commands intercept before `ReplHistory`/model dispatch (rejected `ssh://user:pass@`
+  submissions are not re-emitted in diagnostics, stored in `ReplHistory`, exported via `Ctrl+E`,
+  or sent to the model), and `StreamingPresentationSanitizer`/`MarkdownRenderer`/
   `StructuredToolCallRenderer`/`SessionHistoryReplay` sanitize all untrusted display boundaries.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
-  The full suite is 3,187 tests (1,130 core, 587 provider, 1,470 CLI).
+  Run `dotnet test --configuration Release` for the live pass count across core,
+  provider, and CLI suites (six-RID release validation cross-publishes all six
+  RIDs and runs native binary smoke tests on `linux-x64`).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in
