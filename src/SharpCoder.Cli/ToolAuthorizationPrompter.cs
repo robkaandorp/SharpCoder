@@ -316,11 +316,17 @@ internal sealed class SpectreToolConfirmationPrompter : IToolConfirmationPrompte
         try
         {
             _pauseStatus?.Invoke();
-            return await AskCoreAsync(context, ct).ConfigureAwait(false);
+            try
+            {
+                return await AskCoreAsync(context, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _resumeStatus?.Invoke();
+            }
         }
         finally
         {
-            _resumeStatus?.Invoke();
             inputLease?.Dispose();
         }
     }

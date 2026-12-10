@@ -11,10 +11,14 @@ internal enum SshAuthorizationOutcome
     Faulted,
 }
 
-/// <summary>Immutable snapshot of an approved SSH tool call bound to a single generation and profile revision.</summary>
+/// <summary>
+/// Immutable snapshot of an approved SSH tool call bound to a single generation, profile revision,
+/// generation cancellation token, and approval-time remote file metadata baseline.
+/// </summary>
 internal sealed record SshPreparedOperation(
     long GenerationId,
     long ProfileRevision,
+    CancellationToken GenerationToken,
     ISshSession PinnedSession,
     string TargetDisplay,
     string? RemoteWorkDirectory,
@@ -26,7 +30,7 @@ internal sealed record SshPreparedOperation(
     SshOperationSideEffect SideEffect,
     SshWriteIntent WriteIntent,
     string? Command,
-    int? TimeoutMs,
+    int EffectiveTimeoutMs,
     string? RemotePath,
     int? Offset,
     int? Limit,
@@ -34,11 +38,14 @@ internal sealed record SshPreparedOperation(
     string? Content,
     string? OldString,
     string? NewString,
-    short? TargetOriginalUnixMode = null);
+    short? TargetOriginalUnixMode = null,
+    long? TargetOriginalSize = null,
+    DateTime? TargetOriginalMtimeUtc = null);
 
 /// <summary>Single-use execution lease issued by <see cref="SshAuthorizationGate"/> and consumed once by <see cref="SshTools"/>.</summary>
 internal sealed record SshApprovedOperationLease(
     long LeaseId,
+    long SlotId,
     string TurnId,
     string? SessionId,
     SshPreparedOperation Operation);
@@ -80,7 +87,8 @@ internal static class SshRenderFactsStore
 /// <summary>
 /// Host-owned serial invocation slot and per-turn SSH output budget for one wrapped agent turn.
 /// Only one SSH tool call may occupy the slot between <see cref="StreamingUpdateKind.ToolCallStarted"/>
-/// and <see cref="StreamingUpdateKind.ToolCallCompleted"/>; overlapping calls or missing slots fail closed.
+/// and <see cref="StreamingUpdateKind.ToolCallCompleted"/>; each slot allows at most one lease
+/// issuance and one consumption, and overlapping calls permanently close the channel fail-closed.
 /// </summary>
 internal sealed class SshTurnChannel
 {
@@ -89,11 +97,16 @@ internal sealed class SshTurnChannel
     private readonly object _slotLock = new();
     private readonly int _maxTurnOutputBytes;
     private long _nextLeaseId;
+    private long _nextSlotId;
     private int _remainingOutputBytes;
+    private int _enumerated;
+
+    private long _activeSlotId;
     private string? _activeCallId;
     private string? _activeToolName;
+    private bool _issuedForSlot;
     private SshApprovedOperationLease? _lease;
-    private bool _overlapFault;
+    private bool _closedFaulted;
     private SshAuthorizationOutcome _authOutcome;
     private string? _authReason;
     private SshRenderFacts? _pendingFacts;
@@ -114,9 +127,11 @@ internal sealed class SshTurnChannel
         get
         {
             lock (_slotLock)
-                return _activeCallId is not null || _lease is not null;
+                return _activeSlotId != 0 || _lease is not null;
         }
     }
+
+    public bool TryMarkEnumerated() => Interlocked.CompareExchange(ref _enumerated, 1, 0) == 0;
 
     public bool TryReserveOutputBytes(int requestedBytes, out int grantedBytes)
     {
@@ -143,48 +158,84 @@ internal sealed class SshTurnChannel
         }
     }
 
+    public void RefundUnusedOutputBytes(int unusedBytes)
+    {
+        if (unusedBytes <= 0)
+            return;
+        while (true)
+        {
+            var current = Volatile.Read(ref _remainingOutputBytes);
+            var next = Math.Min(_maxTurnOutputBytes, current + unusedBytes);
+            if (Interlocked.CompareExchange(ref _remainingOutputBytes, next, current) == current)
+                return;
+        }
+    }
+
     public void BeginToolCall(ToolCallUpdate? detail)
     {
         lock (_slotLock)
         {
-            if (_activeCallId is not null)
+            if (_closedFaulted)
+                return;
+
+            if (_activeSlotId != 0)
             {
-                // Fail closed if two tool calls ever overlap on the same serial slot.
+                // Permanently fault/close channel on overlapping tool calls.
                 _lease = null;
-                _overlapFault = true;
+                _closedFaulted = true;
                 _pendingFacts = null;
                 return;
             }
 
+            _activeSlotId = ++_nextSlotId;
             _activeCallId = !string.IsNullOrEmpty(detail?.CallId)
                 ? detail.CallId
-                : $"__ssh_call_{Interlocked.Increment(ref _nextLeaseId)}";
+                : $"__ssh_call_{_activeSlotId}";
             _activeToolName = detail?.Name;
+            _issuedForSlot = false;
             _lease = null;
-            _overlapFault = false;
             _authOutcome = SshAuthorizationOutcome.None;
             _authReason = null;
             _pendingFacts = null;
         }
     }
 
+    /// <summary>Captures the active slot ID before any async work during authorization.</summary>
+    public bool TryCaptureActiveSlot(string expectedToolName, out long slotId)
+    {
+        lock (_slotLock)
+        {
+            if (_closedFaulted || _activeSlotId == 0 || _issuedForSlot ||
+                !string.Equals(_activeToolName, expectedToolName, StringComparison.Ordinal))
+            {
+                slotId = 0;
+                return false;
+            }
+
+            slotId = _activeSlotId;
+            return true;
+        }
+    }
+
     public bool TryIssueLease(
+        long expectedSlotId,
         string toolName,
         SshPreparedOperation operation,
         out SshApprovedOperationLease? lease)
     {
         lock (_slotLock)
         {
-            if (_overlapFault || _activeCallId is null || !string.Equals(_activeToolName, toolName, StringComparison.Ordinal))
+            if (_closedFaulted || _activeSlotId == 0 || _activeSlotId != expectedSlotId || _issuedForSlot ||
+                !string.Equals(_activeToolName, toolName, StringComparison.Ordinal))
             {
                 lease = null;
-                _authOutcome = SshAuthorizationOutcome.Faulted;
-                _authReason = "SSH invocation slot is not active for this tool call.";
                 return false;
             }
 
+            _issuedForSlot = true;
             lease = new SshApprovedOperationLease(
                 Interlocked.Increment(ref _nextLeaseId),
+                expectedSlotId,
                 TurnId,
                 SessionId,
                 operation);
@@ -195,22 +246,26 @@ internal sealed class SshTurnChannel
         }
     }
 
-    public void RecordDenial(string toolName, SshAuthorizationOutcome outcome, string? reason)
+    public void RecordDenial(long expectedSlotId, string toolName, SshAuthorizationOutcome outcome, string? reason)
     {
         lock (_slotLock)
         {
-            _lease = null;
-            if (_activeCallId is not null && string.Equals(_activeToolName, toolName, StringComparison.Ordinal))
+            if (_activeSlotId == 0 || _activeSlotId != expectedSlotId ||
+                !string.Equals(_activeToolName, toolName, StringComparison.Ordinal))
             {
-                _authOutcome = outcome;
-                _authReason = reason;
+                return;
             }
+
+            _lease = null;
+            _issuedForSlot = true;
+            _authOutcome = outcome;
+            _authReason = reason;
         }
     }
 
     /// <summary>
-    /// Atomically consumes the single-use lease and runs <paramref name="admitCheck"/> as one
-    /// decision against live generation, profile revision, and stop-all policy state.
+    /// Atomically consumes the single-use lease and runs <paramref name="admitCheck"/> under the
+    /// slot lock against live stop-all, generation, and profile revision state.
     /// </summary>
     public bool TryConsumeLease(
         string expectedToolName,
@@ -220,53 +275,54 @@ internal sealed class SshTurnChannel
     {
         ArgumentNullException.ThrowIfNull(admitCheck);
 
-        SshApprovedOperationLease? candidate;
         lock (_slotLock)
         {
-            candidate = _lease;
+            var candidate = _lease;
             _lease = null;
 
-            if (_overlapFault || _activeCallId is null || !string.Equals(_activeToolName, expectedToolName, StringComparison.Ordinal))
+            if (_closedFaulted || _activeSlotId == 0 || !string.Equals(_activeToolName, expectedToolName, StringComparison.Ordinal))
             {
                 lease = null;
                 refusalReason = "Missing or overlapping SSH serial invocation slot.";
                 return false;
             }
-        }
 
-        if (candidate is null)
-        {
-            lease = null;
-            refusalReason = "Missing SSH authorization lease for this invocation.";
-            return false;
-        }
+            if (candidate is null || candidate.SlotId != _activeSlotId)
+            {
+                lease = null;
+                refusalReason = "Missing SSH authorization lease for this invocation.";
+                return false;
+            }
 
-        if (!string.Equals(candidate.TurnId, TurnId, StringComparison.Ordinal) ||
-            !string.Equals(candidate.Operation.ToolName, expectedToolName, StringComparison.Ordinal))
-        {
-            lease = null;
-            refusalReason = "SSH authorization lease does not match this invocation.";
-            return false;
-        }
+            if (!string.Equals(candidate.TurnId, TurnId, StringComparison.Ordinal) ||
+                !string.Equals(candidate.Operation.ToolName, expectedToolName, StringComparison.Ordinal))
+            {
+                lease = null;
+                refusalReason = "SSH authorization lease does not match this invocation.";
+                return false;
+            }
 
-        var (allowed, reason) = admitCheck(candidate);
-        if (!allowed)
-        {
-            lease = null;
-            refusalReason = reason ?? "SSH operation is no longer authorized.";
-            return false;
-        }
+            var (allowed, reason) = admitCheck(candidate);
+            if (!allowed)
+            {
+                lease = null;
+                refusalReason = reason ?? "SSH operation is no longer authorized.";
+                _authOutcome = SshAuthorizationOutcome.Denied;
+                _authReason = refusalReason;
+                return false;
+            }
 
-        lease = candidate;
-        refusalReason = string.Empty;
-        return true;
+            lease = candidate;
+            refusalReason = string.Empty;
+            return true;
+        }
     }
 
     public void PublishFacts(SshRenderFacts facts)
     {
         lock (_slotLock)
         {
-            if (_activeCallId is not null)
+            if (_activeSlotId != 0 && !_closedFaulted)
                 _pendingFacts = facts;
         }
     }
@@ -279,14 +335,25 @@ internal sealed class SshTurnChannel
 
         lock (_slotLock)
         {
+            if (_activeSlotId == 0)
+                return;
+
+            // If an explicit CallId is present and does not match our active slot, do not corrupt or attach facts.
+            if (detail is not null && !string.IsNullOrEmpty(detail.CallId) &&
+                !string.Equals(detail.CallId, _activeCallId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             _lease = null;
             factsToAttach = _pendingFacts;
             authOutcome = _authOutcome;
             authReason = _authReason;
 
+            _activeSlotId = 0;
             _activeCallId = null;
             _activeToolName = null;
-            _overlapFault = false;
+            _issuedForSlot = false;
             _pendingFacts = null;
             _authOutcome = SshAuthorizationOutcome.None;
             _authReason = null;
@@ -309,14 +376,31 @@ internal sealed class SshTurnChannel
             SshRenderFactsStore.Attach(detail, factsToAttach);
     }
 
+    public void FaultAndClose()
+    {
+        lock (_slotLock)
+        {
+            _closedFaulted = true;
+            _lease = null;
+            _activeSlotId = 0;
+            _activeCallId = null;
+            _activeToolName = null;
+            _issuedForSlot = false;
+            _pendingFacts = null;
+            _authOutcome = SshAuthorizationOutcome.None;
+            _authReason = null;
+        }
+    }
+
     public void Reset()
     {
         lock (_slotLock)
         {
             _lease = null;
+            _activeSlotId = 0;
             _activeCallId = null;
             _activeToolName = null;
-            _overlapFault = false;
+            _issuedForSlot = false;
             _pendingFacts = null;
             _authOutcome = SshAuthorizationOutcome.None;
             _authReason = null;
@@ -356,8 +440,8 @@ internal static class SshTurnContext
 /// <summary>
 /// Wraps one <c>CodingAgent.ExecuteStreamingAsync</c> stream so <see cref="SshTurnChannel"/>
 /// stays visible across <see cref="ToolAuthorizationGuard"/> and <see cref="SshTools"/>, opens and
-/// closes the serial invocation slot on <c>ToolCallStarted</c>/<c>ToolCallCompleted</c>, and
-/// invalidates any unconsumed lease on binder errors, cancellation, or stream disposal.
+/// closes the serial invocation slot on <c>ToolCallStarted</c>/<c>ToolCallCompleted</c>, enforces
+/// one enumeration per channel, and permanently closes the channel on stream faults or disposal.
 /// </summary>
 internal static class SshTurnStream
 {
@@ -378,6 +462,9 @@ internal static class SshTurnStream
     {
         public IAsyncEnumerator<StreamingUpdate> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
+            if (!channel.TryMarkEnumerated())
+                throw new InvalidOperationException("SshTurnStream channel may only be enumerated once per turn.");
+
             var effectiveCt = cancellationToken.CanBeCanceled && ct.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken)
                 : null;
@@ -400,6 +487,11 @@ internal static class SshTurnStream
             try
             {
                 hasNext = await inner.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                channel.FaultAndClose();
+                throw;
             }
             finally
             {
@@ -426,7 +518,7 @@ internal static class SshTurnStream
         {
             try
             {
-                channel.Reset();
+                channel.FaultAndClose();
                 await inner.DisposeAsync().ConfigureAwait(false);
             }
             finally

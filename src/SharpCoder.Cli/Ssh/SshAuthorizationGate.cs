@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using SharpCoder;
 using Spectre.Console;
 
@@ -8,14 +9,15 @@ namespace SharpCoder.Cli;
 /// Single SSH-aware <c>AgentOptions.AuthorizeTool</c> gate installed once before any
 /// <see cref="CodingAgent"/> is created. Non-SSH tools pass straight through to
 /// <see cref="ToolAuthorizationPolicy"/> while sharing one synchronized <c>_denyAll</c> stop-all
-/// state; SSH tools are bound to an immutable <see cref="SshPreparedOperation"/>, a live generation
-/// and profile revision, exact untruncated previews, and a single-use serial lease.
+/// state; SSH tools are bound to an immutable <see cref=\"SshPreparedOperation\"/>, a live generation
+/// and profile revision, lossless exact previews, and a single-use serial lease.
 /// </summary>
 internal sealed class SshAuthorizationGate
 {
     public const int MaxExecPreviewChars = 16_384;
     public const int MaxExecPreviewLines = 200;
     public const int MaxWriteContentBytes = 1_048_576;
+    public const int MaxRemotePathChars = 4_096;
 
     private static readonly IReadOnlySet<char> ConfirmKeys = new HashSet<char>(['y', 'n', 's']);
     private static readonly IReadOnlySet<char> FullKeys = new HashSet<char>(['y', 'a', 'n', 's']);
@@ -24,40 +26,44 @@ internal sealed class SshAuthorizationGate
     private readonly SshConnectionManager _sshManager;
     private readonly IAnsiConsole _console;
     private readonly ISshAuthPrompter _prompter;
-    private readonly bool _confirmToolsFromExplicitCli;
+    private readonly bool _allowUnattendedSsh;
     private readonly Func<string?>? _activeSessionIdProvider;
-    private readonly Func<InputOwnershipGate?>? _inputOwnership;
-    private readonly Action? _pauseStatus;
-    private readonly Action? _resumeStatus;
+    private readonly object _grantLock = new();
 
-    private (long GenerationId, string? SessionId)? _sshFullBlanketGrant;
+    private long _grantEpoch;
+    private (long GenerationId, string? SessionId, long Epoch)? _sshFullBlanketGrant;
 
     public SshAuthorizationGate(
         ToolAuthorizationPolicy localPolicy,
         SshConnectionManager sshManager,
         IAnsiConsole console,
         ISshAuthPrompter prompter,
-        bool confirmToolsFromExplicitCli,
-        Func<string?>? activeSessionIdProvider = null,
-        Func<InputOwnershipGate?>? inputOwnership = null,
-        Action? pauseStatus = null,
-        Action? resumeStatus = null)
+        bool allowUnattendedSsh,
+        Func<string?>? activeSessionIdProvider = null)
     {
         _localPolicy = localPolicy ?? throw new ArgumentNullException(nameof(localPolicy));
         _sshManager = sshManager ?? throw new ArgumentNullException(nameof(sshManager));
         _console = console ?? throw new ArgumentNullException(nameof(console));
         _prompter = prompter ?? throw new ArgumentNullException(nameof(prompter));
-        _confirmToolsFromExplicitCli = confirmToolsFromExplicitCli;
+        _allowUnattendedSsh = allowUnattendedSsh;
         _activeSessionIdProvider = activeSessionIdProvider;
-        _inputOwnership = inputOwnership;
-        _pauseStatus = pauseStatus;
-        _resumeStatus = resumeStatus;
     }
 
     public bool IsDenyAll => _localPolicy.IsDenyAll;
 
-    /// <summary>Clears any connection+session-scoped SSH blanket approval.</summary>
-    public void ClearBlanketGrant() => _sshFullBlanketGrant = null;
+    /// <summary>
+    /// Atomically clears any connection+session-scoped SSH blanket approval and advances the grant
+    /// epoch so an in-flight prompt answer cannot reinstate a stale grant across a session switch
+    /// or reconnect.
+    /// </summary>
+    public void ClearBlanketGrant()
+    {
+        lock (_grantLock)
+        {
+            _grantEpoch++;
+            _sshFullBlanketGrant = null;
+        }
+    }
 
     public Task<ToolAuthorizationDecision> AuthorizeAsync(ToolAuthorizationContext context, CancellationToken ct)
     {
@@ -83,24 +89,28 @@ internal sealed class SshAuthorizationGate
     {
         ct.ThrowIfCancellationRequested();
 
+        // 1. Sub-agents are unconditionally denied ANY non-null SubAgentId WITHOUT touching the parent slot!
+        if (subAgentId is not null)
+            return ToolAuthorizationDecision.Deny("SSH tools are not permitted for sub-agents.");
+
         var channel = SshTurnContext.Active;
+        if (channel is null || !channel.TryCaptureActiveSlot(toolName, out var slotId))
+            return ToolAuthorizationDecision.Deny("SSH tools require an active serial CLI turn slot.");
+
         ToolAuthorizationDecision DenyWithSlot(SshAuthorizationOutcome outcome, string reason)
         {
-            channel?.RecordDenial(toolName, outcome, reason);
+            channel.RecordDenial(slotId, toolName, outcome, reason);
             return ToolAuthorizationDecision.Deny(reason);
         }
-
-        // 1. Sub-agents are unconditionally denied all SSH tools even if ever accidentally registered.
-        if (!string.IsNullOrWhiteSpace(subAgentId))
-            return DenyWithSlot(SshAuthorizationOutcome.Denied, "SSH tools are not permitted for sub-agents.");
 
         if (!SshTools.IsSshToolName(toolName))
             return DenyWithSlot(SshAuthorizationOutcome.Faulted, "Unknown SSH tool.");
 
-        if (channel is null)
-            return ToolAuthorizationDecision.Deny("SSH tools require an active CLI turn stream.");
+        // 2. Fail fast on global stop-all BEFORE performing any remote LStat preparation!
+        if (_localPolicy.IsDenyAll)
+            return DenyWithSlot(SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
 
-        // 2. Snapshot manager state ONCE and build an immutable SshPreparedOperation.
+        // 3. Snapshot manager state ONCE and check eligibility before remote preparation.
         var snapshot = _sshManager.Snapshot;
         if (snapshot.State != SshConnectionState.Connected || snapshot.Generation is not { } gen ||
             gen.IsRevoked || !gen.Session.IsConnected)
@@ -117,23 +127,22 @@ internal sealed class SshAuthorizationGate
 
         var buildResult = await PrepareOperationAsync(toolName, arguments, snapshot, gen, ct).ConfigureAwait(false);
         if (buildResult.Error is not null || buildResult.Operation is null)
-        {
             return DenyWithSlot(SshAuthorizationOutcome.Denied, buildResult.Error ?? "SSH operation validation failed.");
-        }
         var operation = buildResult.Operation;
 
-        // 3. Evaluate under the synchronized policy gate shared with local and Host Git tools.
+        // 4. Evaluate under the synchronized policy gate shared with local and Host Git tools.
         return await _localPolicy.ExecuteUnderGateAsync(async () =>
         {
-            // Stop-all ALWAYS takes highest precedence!
             if (_localPolicy.IsDenyAll)
                 return DenyWithSlot(SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
 
-            var activeSessionId = _activeSessionIdProvider?.Invoke();
+            var grantSessionId = channel.SessionId ?? _activeSessionIdProvider?.Invoke();
+            var epochBeforePrompt = ReadGrantEpoch();
+            var pendingGrantRequested = false;
 
             if (operation.SideEffect == SshOperationSideEffect.ReadOnly)
             {
-                return IssueLeaseOrDeny(channel, snapshot, gen, operation);
+                return IssueLeaseOrDeny(channel, slotId, snapshot, gen, operation, grantSessionId, epochBeforePrompt, commitBlanketGrant: false);
             }
 
             if (operation.EffectiveMode == SshAccessMode.ReadOnly)
@@ -145,7 +154,6 @@ internal sealed class SshAuthorizationGate
 
             if (operation.EffectiveMode == SshAccessMode.Confirm)
             {
-                // In confirm mode, -y / Never / prior [a]lways NEVER bypass one-time approval!
                 if (!_prompter.CanPrompt)
                 {
                     return DenyWithSlot(
@@ -168,10 +176,7 @@ internal sealed class SshAuthorizationGate
                 var answer = await PromptSshApprovalAsync(operation, previewLines, allowBlanketGrant: false, ct)
                     .ConfigureAwait(false);
                 if (answer == ToolConfirmationAnswer.Never)
-                {
-                    _localPolicy.SetDenyAllUnderLock();
                     return DenyWithSlot(SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
-                }
                 if (answer != ToolConfirmationAnswer.Yes)
                 {
                     return DenyWithSlot(
@@ -184,8 +189,8 @@ internal sealed class SshAuthorizationGate
                 if (!_prompter.CanPrompt)
                 {
                     // Unattended non-interactive remote execution/mutation requires explicit CLI -y / --confirm-tools never
-                    // (NOT YAML confirm-tools: never and NOT redirected Auto!).
-                    if (!(_confirmToolsFromExplicitCli && _localPolicy.Mode == ToolConfirmationMode.Never))
+                    // (derived strictly from CLI args, NOT YAML never and NOT redirected Auto!).
+                    if (!_allowUnattendedSsh)
                     {
                         return DenyWithSlot(
                             SshAuthorizationOutcome.Denied,
@@ -193,7 +198,7 @@ internal sealed class SshAuthorizationGate
                     }
                 }
                 else if (_localPolicy.Mode != ToolConfirmationMode.Never &&
-                         !HasBlanketGrant(gen.GenerationId, activeSessionId))
+                         !HasBlanketGrant(gen.GenerationId, grantSessionId))
                 {
                     IReadOnlyList<string> previewLines;
                     try
@@ -210,14 +215,9 @@ internal sealed class SshAuthorizationGate
                     var answer = await PromptSshApprovalAsync(operation, previewLines, allowBlanketGrant: true, ct)
                         .ConfigureAwait(false);
                     if (answer == ToolConfirmationAnswer.Never)
-                    {
-                        _localPolicy.SetDenyAllUnderLock();
                         return DenyWithSlot(SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
-                    }
                     if (answer == ToolConfirmationAnswer.Always)
-                    {
-                        _sshFullBlanketGrant = (gen.GenerationId, activeSessionId);
-                    }
+                        pendingGrantRequested = true;
                     else if (answer != ToolConfirmationAnswer.Yes)
                     {
                         return DenyWithSlot(
@@ -227,21 +227,23 @@ internal sealed class SshAuthorizationGate
                 }
             }
 
-            return IssueLeaseOrDeny(channel, snapshot, gen, operation);
+            return IssueLeaseOrDeny(channel, slotId, snapshot, gen, operation, grantSessionId, epochBeforePrompt, pendingGrantRequested);
         }, ct).ConfigureAwait(false);
     }
 
     private ToolAuthorizationDecision IssueLeaseOrDeny(
         SshTurnChannel channel,
+        long slotId,
         SshProfileSnapshot approvedSnapshot,
         SshConnectionGeneration approvedGen,
-        SshPreparedOperation operation)
+        SshPreparedOperation operation,
+        string? grantSessionId,
+        long epochBeforePrompt,
+        bool commitBlanketGrant)
     {
-        // Post-prompt liveness & state-unchanged check: refuse if connection dropped, mode/workdir
-        // changed, or stop-all became active while waiting for the user!
         if (_localPolicy.IsDenyAll)
         {
-            channel.RecordDenial(operation.ToolName, SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
+            channel.RecordDenial(slotId, operation.ToolName, SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
             return ToolAuthorizationDecision.Deny(ToolAuthorizationPolicy.NoFurtherCallsReason);
         }
 
@@ -252,24 +254,46 @@ internal sealed class SshAuthorizationGate
             !_sshManager.IsGenerationLive(approvedGen.GenerationId))
         {
             const string changedReason = "SSH connection state changed during approval; please retry.";
-            channel.RecordDenial(operation.ToolName, SshAuthorizationOutcome.Denied, changedReason);
+            channel.RecordDenial(slotId, operation.ToolName, SshAuthorizationOutcome.Denied, changedReason);
             return ToolAuthorizationDecision.Deny(changedReason);
         }
 
-        if (!channel.TryIssueLease(operation.ToolName, operation, out _))
+        if (!channel.TryIssueLease(slotId, operation.ToolName, operation, out _))
         {
             const string slotReason = "Missing or overlapping SSH serial invocation slot.";
-            channel.RecordDenial(operation.ToolName, SshAuthorizationOutcome.Faulted, slotReason);
+            channel.RecordDenial(slotId, operation.ToolName, SshAuthorizationOutcome.Faulted, slotReason);
             return ToolAuthorizationDecision.Deny(slotReason);
+        }
+
+        // Only commit a blanket grant AFTER final liveness + lease issuance succeed AND epoch hasn't advanced!
+        if (commitBlanketGrant)
+        {
+            lock (_grantLock)
+            {
+                if (_grantEpoch == epochBeforePrompt)
+                    _sshFullBlanketGrant = (approvedGen.GenerationId, grantSessionId, epochBeforePrompt);
+            }
         }
 
         return ToolAuthorizationDecision.Allow;
     }
 
-    private bool HasBlanketGrant(long generationId, string? activeSessionId) =>
-        _sshFullBlanketGrant is { } grant &&
-        grant.GenerationId == generationId &&
-        string.Equals(grant.SessionId, activeSessionId, StringComparison.Ordinal);
+    private long ReadGrantEpoch()
+    {
+        lock (_grantLock)
+            return _grantEpoch;
+    }
+
+    private bool HasBlanketGrant(long generationId, string? activeSessionId)
+    {
+        lock (_grantLock)
+        {
+            return _sshFullBlanketGrant is { } grant &&
+                   grant.Epoch == _grantEpoch &&
+                   grant.GenerationId == generationId &&
+                   string.Equals(grant.SessionId, activeSessionId, StringComparison.Ordinal);
+        }
+    }
 
     private static async Task<(SshPreparedOperation? Operation, string? Error)> PrepareOperationAsync(
         string toolName,
@@ -278,12 +302,22 @@ internal sealed class SshAuthorizationGate
         SshConnectionGeneration gen,
         CancellationToken ct)
     {
+        CancellationToken genToken;
+        try
+        {
+            genToken = gen.GenerationCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return (null, "SSH connection generation has been revoked.");
+        }
+
         switch (toolName)
         {
             case "ssh_exec":
             {
-                if (!TryGetString(args, "command", out var command) || string.IsNullOrEmpty(command))
-                    return (null, "ssh_exec requires a non-empty 'command'.");
+                if (!TryGetStrictString(args, "command", out var command) || string.IsNullOrEmpty(command))
+                    return (null, "ssh_exec requires a non-empty string 'command'.");
                 if (command.Contains('\0', StringComparison.Ordinal))
                     return (null, "ssh_exec command must not contain NUL bytes.");
                 var lineCount = CountLines(command);
@@ -293,18 +327,24 @@ internal sealed class SshAuthorizationGate
                         $"ssh_exec command ({command.Length} chars, {lineCount} lines) exceeds the {MaxExecPreviewChars} char / {MaxExecPreviewLines} line approval limit — split the command or write a script via ssh_write_file.");
                 }
 
-                var timeoutMs = TryGetNullableInt(args, "timeout_ms");
+                if (!TryGetStrictNullableInt(args, "timeout_ms", out var timeoutMs))
+                    return (null, "timeout_ms must be an integer.");
                 if (timeoutMs is <= 0)
                     return (null, "timeout_ms must be greater than zero.");
-                if (timeoutMs is > 600_000)
-                    timeoutMs = 600_000;
+
+                // Normalize effective timeout ONCE so preview and execution match 100%!
+                var effectiveTimeoutMs = timeoutMs ?? SshTools.DefaultExecTimeoutMs;
+                if (effectiveTimeoutMs < SshTools.MinExecTimeoutMs)
+                    effectiveTimeoutMs = SshTools.MinExecTimeoutMs;
+                if (effectiveTimeoutMs > SshTools.MaxExecTimeoutMs)
+                    effectiveTimeoutMs = SshTools.MaxExecTimeoutMs;
 
                 return (new SshPreparedOperation(
-                    gen.GenerationId, snapshot.ProfileRevision, gen.Session, gen.DisplayTarget,
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
                     snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
                     gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
                     toolName, SshOperationSideEffect.RemoteExec, SshWriteIntent.None,
-                    command, timeoutMs, null, null, null, null, null, null, null), null);
+                    command, effectiveTimeoutMs, null, null, null, null, null, null, null), null);
             }
 
             case "ssh_read_file":
@@ -312,56 +352,77 @@ internal sealed class SshAuthorizationGate
                 if (!TryGetValidatedRemotePath(args, out var rawPath, out var pathError))
                     return (null, pathError);
                 var resolved = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawPath!);
-                var offset = TryGetNullableInt(args, "offset");
-                var limit = TryGetNullableInt(args, "limit");
+                if (resolved.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+                if (!TryGetStrictNullableInt(args, "offset", out var offset) ||
+                    !TryGetStrictNullableInt(args, "limit", out var limit))
+                    return (null, "offset and limit must be integers.");
+
                 return (new SshPreparedOperation(
-                    gen.GenerationId, snapshot.ProfileRevision, gen.Session, gen.DisplayTarget,
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
                     snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
                     gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
                     toolName, SshOperationSideEffect.ReadOnly, SshWriteIntent.None,
-                    null, null, resolved, offset, limit, null, null, null, null), null);
+                    null, 0, resolved, offset, limit, null, null, null, null), null);
             }
 
             case "ssh_list_dir":
             {
-                var rawPath = TryGetString(args, "path", out var p) && !string.IsNullOrWhiteSpace(p) ? p! : ".";
+                string rawPath = ".";
+                if (args.TryGetValue("path", out var pathObj) && pathObj is not null)
+                {
+                    if (!TryGetStrictString(args, "path", out var p) || p is null)
+                        return (null, "path must be a string.");
+                    if (!string.IsNullOrWhiteSpace(p))
+                        rawPath = p;
+                }
                 if (rawPath.Contains('\0', StringComparison.Ordinal) || TerminalSanitizer.ContainsControlOrBidi(rawPath))
                     return (null, "Remote path contains disallowed control characters.");
                 var resolved = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawPath);
-                var maxEntries = TryGetNullableInt(args, "max_entries");
+                if (resolved.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+                if (!TryGetStrictNullableInt(args, "max_entries", out var maxEntries))
+                    return (null, "max_entries must be an integer.");
+
                 return (new SshPreparedOperation(
-                    gen.GenerationId, snapshot.ProfileRevision, gen.Session, gen.DisplayTarget,
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
                     snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
                     gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
                     toolName, SshOperationSideEffect.ReadOnly, SshWriteIntent.None,
-                    null, null, resolved, null, null, maxEntries, null, null, null), null);
+                    null, 0, resolved, null, null, maxEntries, null, null, null), null);
             }
 
             case "ssh_write_file":
             {
                 if (!TryGetValidatedRemotePath(args, out var rawPath, out var pathError))
                     return (null, pathError);
-                if (!TryGetString(args, "content", out var content) || content is null)
-                    return (null, "ssh_write_file requires 'content'.");
-                if (System.Text.Encoding.UTF8.GetByteCount(content) > MaxWriteContentBytes)
+                if (!TryGetStrictString(args, "content", out var content) || content is null)
+                    return (null, "ssh_write_file requires string 'content'.");
+                if (content.Contains('\0', StringComparison.Ordinal))
+                    return (null, "ssh_write_file content must not contain NUL bytes.");
+                if (Encoding.UTF8.GetByteCount(content) > MaxWriteContentBytes)
                     return (null, $"ssh_write_file content exceeds {MaxWriteContentBytes} byte limit.");
 
                 var resolved = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawPath!);
+                if (resolved.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+
                 SshDirectoryEntry? existing;
                 try
                 {
-                    existing = await gen.Session.TrySftpLStatAsync(resolved, TimeSpan.FromSeconds(5), ct)
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, genToken);
+                    existing = await gen.Session.TrySftpLStatAsync(resolved, TimeSpan.FromSeconds(5), linked.Token)
                         .ConfigureAwait(false);
                 }
                 catch (SshOperationException ex)
                 {
-                    return (null, $"Unable to inspect remote target '{TerminalSanitizer.SanitizeSingleLine(resolved, 160)}': {ex.Message}");
+                    return (null, $"Unable to inspect remote target: {ex.Message}");
                 }
 
                 if (existing is not null)
                 {
                     if (existing.IsDirectory || existing.IsSymbolicLink)
-                        return (null, $"Refusing to write to remote directory or symlink '{TerminalSanitizer.SanitizeSingleLine(resolved, 160)}'.");
+                        return (null, "Refusing to write to remote directory or symlink.");
                     if (!gen.Session.SftpSupportsPosixRename)
                     {
                         return (null,
@@ -371,39 +432,52 @@ internal sealed class SshAuthorizationGate
 
                 var intent = existing is null ? SshWriteIntent.CreateNew : SshWriteIntent.OverwriteExisting;
                 return (new SshPreparedOperation(
-                    gen.GenerationId, snapshot.ProfileRevision, gen.Session, gen.DisplayTarget,
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
                     snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
                     gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
                     toolName, SshOperationSideEffect.RemoteWrite, intent,
-                    null, null, resolved, null, null, null, content, null, null,
-                    TargetOriginalUnixMode: existing?.RawUnixMode), null);
+                    null, 0, resolved, null, null, null, content, null, null,
+                    TargetOriginalUnixMode: existing?.RawUnixMode,
+                    TargetOriginalSize: existing?.Size,
+                    TargetOriginalMtimeUtc: existing?.LastWriteTimeUtc), null);
             }
 
             case "ssh_edit_file":
             {
                 if (!TryGetValidatedRemotePath(args, out var rawPath, out var pathError))
                     return (null, pathError);
-                if (!TryGetString(args, "oldString", out var oldString) || string.IsNullOrEmpty(oldString))
-                    return (null, "ssh_edit_file requires a non-empty 'oldString'.");
-                if (!TryGetString(args, "newString", out var newString) || newString is null)
-                    return (null, "ssh_edit_file requires 'newString'.");
+                if (!TryGetStrictString(args, "oldString", out var oldString) || string.IsNullOrEmpty(oldString))
+                    return (null, "ssh_edit_file requires a non-empty string 'oldString'.");
+                if (!TryGetStrictString(args, "newString", out var newString) || newString is null)
+                    return (null, "ssh_edit_file requires string 'newString'.");
+                if (oldString.Contains('\0', StringComparison.Ordinal) || newString.Contains('\0', StringComparison.Ordinal))
+                    return (null, "ssh_edit_file strings must not contain NUL bytes.");
+                if (ContainsLoneCr(newString))
+                    return (null, "ssh_edit_file newString must not contain lone CR characters.");
+                if (Encoding.UTF8.GetByteCount(oldString) > MaxWriteContentBytes ||
+                    Encoding.UTF8.GetByteCount(newString) > MaxWriteContentBytes)
+                    return (null, $"ssh_edit_file strings exceed {MaxWriteContentBytes} byte limit.");
 
                 var resolved = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawPath!);
+                if (resolved.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+
                 SshDirectoryEntry? existing;
                 try
                 {
-                    existing = await gen.Session.TrySftpLStatAsync(resolved, TimeSpan.FromSeconds(5), ct)
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, genToken);
+                    existing = await gen.Session.TrySftpLStatAsync(resolved, TimeSpan.FromSeconds(5), linked.Token)
                         .ConfigureAwait(false);
                 }
                 catch (SshOperationException ex)
                 {
-                    return (null, $"Unable to inspect remote target '{TerminalSanitizer.SanitizeSingleLine(resolved, 160)}': {ex.Message}");
+                    return (null, $"Unable to inspect remote target: {ex.Message}");
                 }
 
                 if (existing is null)
-                    return (null, $"Remote file not found: '{TerminalSanitizer.SanitizeSingleLine(resolved, 160)}'.");
+                    return (null, "Remote file not found.");
                 if (existing.IsDirectory || existing.IsSymbolicLink)
-                    return (null, $"Refusing to edit remote directory or symlink '{TerminalSanitizer.SanitizeSingleLine(resolved, 160)}'.");
+                    return (null, "Refusing to edit remote directory or symlink.");
                 if (!gen.Session.SftpSupportsPosixRename)
                 {
                     return (null,
@@ -411,12 +485,14 @@ internal sealed class SshAuthorizationGate
                 }
 
                 return (new SshPreparedOperation(
-                    gen.GenerationId, snapshot.ProfileRevision, gen.Session, gen.DisplayTarget,
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
                     snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
                     gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
                     toolName, SshOperationSideEffect.RemoteWrite, SshWriteIntent.OverwriteExisting,
-                    null, null, resolved, null, null, null, null, oldString, newString,
-                    TargetOriginalUnixMode: existing.RawUnixMode), null);
+                    null, 0, resolved, null, null, null, null, oldString, newString,
+                    TargetOriginalUnixMode: existing.RawUnixMode,
+                    TargetOriginalSize: existing.Size,
+                    TargetOriginalMtimeUtc: existing.LastWriteTimeUtc), null);
             }
 
             default:
@@ -426,15 +502,21 @@ internal sealed class SshAuthorizationGate
 
     internal static IReadOnlyList<string> BuildMandatoryPreviewLines(SshPreparedOperation op)
     {
+        // Show full unclipped target & destination (sanitized for controls without truncating!).
+        var targetSafe = TerminalSanitizer.SanitizeForDisplay(op.TargetDisplay, preserveNewlines: false);
         var lines = new List<string>
         {
-            $"  [dim]target:[/] [bold cyan]{Markup.Escape(TerminalSanitizer.SanitizeSingleLine(op.TargetDisplay, 128))}[/]",
+            $"  [dim]target:[/] [bold cyan]{Markup.Escape(targetSafe)}[/]",
             $"  [dim]ssh mode:[/] {Markup.Escape(op.EffectiveMode.ToString().ToLowerInvariant())}  [dim]shell:[/] {Markup.Escape(op.ShellProfile.ToString().ToLowerInvariant())}",
         };
 
         if (!string.IsNullOrWhiteSpace(op.RemoteWorkDirectory))
         {
-            lines.Add($"  [dim]remote workdir:[/] {Markup.Escape(TerminalSanitizer.SanitizeSingleLine(op.RemoteWorkDirectory, 160))}");
+            var wdSafe = TerminalSanitizer.RenderVisibleEscapes(op.RemoteWorkDirectory, out _);
+            var wdScope = op.ToolName == "ssh_exec" && op.ShellProfile != SshShellProfile.Posix
+                ? " (not applied to ssh_exec; shell=none)"
+                : string.Empty;
+            lines.Add($"  [dim]remote workdir:[/] {Markup.Escape(wdSafe)}{Markup.Escape(wdScope)}");
         }
 
         switch (op.ToolName)
@@ -444,20 +526,17 @@ internal sealed class SshAuthorizationGate
                 if (string.IsNullOrEmpty(op.Command))
                     throw new InvalidOperationException("Missing ssh_exec command.");
 
+                // Render command LOSSLESSLY via RenderVisibleEscapes + Markup.Escape — never pass through
+                // ShellSyntaxHighlighter, which trims/collapses whitespace and could alter visual meaning!
                 var visibleCmd = TerminalSanitizer.RenderVisibleEscapes(op.Command, out var hadControls);
                 if (hadControls)
-                    lines.Add("  [yellow]warning: command contains control/invisible characters (shown visibly as escapes)[/]");
+                    lines.Add("  [yellow]warning: command contains control/invisible characters (shown visibly; backslashes escaped as \\\\)[/]");
 
                 lines.Add("  [dim]command (exact):[/]");
                 foreach (var cmdLine in visibleCmd.Split('\n'))
-                {
-                    lines.Add(hadControls
-                        ? "  " + Markup.Escape(cmdLine)
-                        : "  " + ShellSyntaxHighlighter.Highlight(cmdLine));
-                }
+                    lines.Add("  " + Markup.Escape(cmdLine));
 
-                var timeoutLabel = op.TimeoutMs is { } ms ? $"{ms} ms" : "60000 ms (default)";
-                lines.Add($"  [dim]timeout:[/] {Markup.Escape(timeoutLabel)}");
+                lines.Add($"  [dim]effective timeout:[/] {op.EffectiveTimeoutMs} ms");
                 break;
             }
 
@@ -469,9 +548,10 @@ internal sealed class SshAuthorizationGate
                 var action = op.WriteIntent == SshWriteIntent.OverwriteExisting
                     ? "[yellow]OVERWRITE EXISTING FILE (atomic posix-rename)[/]"
                     : "[green]CREATE NEW FILE[/]";
-                lines.Add($"  [dim]remote path:[/] {Markup.Escape(TerminalSanitizer.SanitizeSingleLine(op.RemotePath, 200))}");
+                var pathVis = TerminalSanitizer.RenderVisibleEscapes(op.RemotePath, out _);
+                lines.Add($"  [dim]remote path:[/] {Markup.Escape(pathVis)}");
                 lines.Add($"  [dim]effect:[/] {action}");
-                lines.Add($"  [dim]bytes:[/] {System.Text.Encoding.UTF8.GetByteCount(op.Content).ToString(CultureInfo.InvariantCulture)}");
+                lines.Add($"  [dim]supplied bytes:[/] {Encoding.UTF8.GetByteCount(op.Content).ToString(CultureInfo.InvariantCulture)} (normalized to file BOM/line endings on write)");
 
                 var preview = TerminalSanitizer.RenderVisibleEscapes(op.Content, out _);
                 var previewLines = preview.Split('\n');
@@ -488,7 +568,8 @@ internal sealed class SshAuthorizationGate
                 if (string.IsNullOrEmpty(op.RemotePath) || op.OldString is null || op.NewString is null)
                     throw new InvalidOperationException("Missing ssh_edit_file arguments.");
 
-                lines.Add($"  [dim]remote path:[/] {Markup.Escape(TerminalSanitizer.SanitizeSingleLine(op.RemotePath, 200))}");
+                var pathVis = TerminalSanitizer.RenderVisibleEscapes(op.RemotePath, out _);
+                lines.Add($"  [dim]remote path:[/] {Markup.Escape(pathVis)}");
                 lines.Add("  [dim]effect:[/] [yellow]OVERWRITE EXISTING FILE VIA EDIT (atomic posix-rename)[/]");
                 lines.Add($"  [dim]replace:[/] -{op.OldString.Length} chars / +{op.NewString.Length} chars");
 
@@ -513,65 +594,63 @@ internal sealed class SshAuthorizationGate
         bool allowBlanketGrant,
         CancellationToken ct)
     {
-        var lease = _inputOwnership?.Invoke()?.EnterForeground(ct);
+        // Render panel cleanly; _prompter.PromptSingleKeyAsync owns InputOwnershipGate + status pause/resume
+        // (avoiding nested double-pause / double-lease acquisition).
+        SpectreWidgets.WriteBlankLine(_console);
+        var friendly = ToolDisplayLabels.Plain(op.ToolName);
+        var panel = new Panel(new Rows(previewLines.Select(l => new Markup(l))))
+        {
+            Header = new PanelHeader(
+                $" \uD83D\uDD27 [yellow][[SSH]][/] [cyan]{Markup.Escape(friendly)}[/]  " +
+                $"[dim]tool authorization: {Markup.Escape(op.ToolName)}[/] ",
+                Justify.Left),
+            Border = BoxBorder.Rounded,
+            BorderStyle = new Style(Color.Yellow),
+            Padding = new Padding(1, 0),
+            Expand = true,
+        };
+        SpectreWidgets.WriteWidget(_console, panel);
+        SpectreWidgets.WriteBlankLine(_console);
+
+        var safeTarget = Markup.Escape(TerminalSanitizer.SanitizeForDisplay(op.TargetDisplay, preserveNewlines: false));
+        var promptMarkup = allowBlanketGrant
+            ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
+            : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
+              "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
+        SpectreWidgets.WriteMarkup(_console, promptMarkup);
+
+        var allowed = allowBlanketGrant ? FullKeys : ConfirmKeys;
+        var key = await _prompter.PromptSingleKeyAsync(allowed, 'n', ct).ConfigureAwait(false);
+
+        var answer = key switch
+        {
+            'y' => ToolConfirmationAnswer.Yes,
+            'a' when allowBlanketGrant => ToolConfirmationAnswer.Always,
+            's' => ToolConfirmationAnswer.Never,
+            _ => ToolConfirmationAnswer.No,
+        };
+
+        // Commit stop-all latch BEFORE best-effort UI output so an output failure cannot lose 's'!
+        if (answer == ToolConfirmationAnswer.Never)
+            _localPolicy.SetDenyAllUnderLock();
+
         try
         {
-            _pauseStatus?.Invoke();
-            try
+            SpectreWidgets.WriteMarkupLine(_console, answer switch
             {
-                SpectreWidgets.WriteBlankLine(_console);
-                var friendly = ToolDisplayLabels.Plain(op.ToolName);
-                var panel = new Panel(new Rows(previewLines.Select(l => new Markup(l))))
-                {
-                    Header = new PanelHeader(
-                        $" \uD83D\uDD27 [yellow][[SSH]][/] [cyan]{Markup.Escape(friendly)}[/]  " +
-                        $"[dim]tool authorization: {Markup.Escape(op.ToolName)}[/] ",
-                        Justify.Left),
-                    Border = BoxBorder.Rounded,
-                    BorderStyle = new Style(Color.Yellow),
-                    Padding = new Padding(1, 0),
-                    Expand = true,
-                };
-                SpectreWidgets.WriteWidget(_console, panel);
-                SpectreWidgets.WriteBlankLine(_console);
-
-                var safeTarget = Markup.Escape(TerminalSanitizer.SanitizeSingleLine(op.TargetDisplay, 64));
-                var promptMarkup = allowBlanketGrant
-                    ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
-                    : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
-                      "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
-                SpectreWidgets.WriteMarkup(_console, promptMarkup);
-
-                var allowed = allowBlanketGrant ? FullKeys : ConfirmKeys;
-                var key = await _prompter.PromptSingleKeyAsync(allowed, 'n', ct).ConfigureAwait(false);
-
-                var answer = key switch
-                {
-                    'y' => ToolConfirmationAnswer.Yes,
-                    'a' when allowBlanketGrant => ToolConfirmationAnswer.Always,
-                    's' => ToolConfirmationAnswer.Never,
-                    _ => ToolConfirmationAnswer.No,
-                };
-
-                SpectreWidgets.WriteMarkupLine(_console, answer switch
-                {
-                    ToolConfirmationAnswer.Yes => "[green]allowed[/]",
-                    ToolConfirmationAnswer.Always => "[green]allowed (this SSH connection)[/]",
-                    ToolConfirmationAnswer.Never => "[red]denied (all further calls)[/]",
-                    _ => "[red]denied[/]",
-                });
-                SpectreWidgets.WriteBlankLine(_console);
-                return answer;
-            }
-            finally
-            {
-                _resumeStatus?.Invoke();
-            }
+                ToolConfirmationAnswer.Yes => "[green]allowed[/]",
+                ToolConfirmationAnswer.Always => "[green]allowed (this SSH connection)[/]",
+                ToolConfirmationAnswer.Never => "[red]denied (all further guarded calls)[/]",
+                _ => "[red]denied[/]",
+            });
+            SpectreWidgets.WriteBlankLine(_console);
         }
-        finally
+        catch
         {
-            lease?.Dispose();
+            // Never let terminal write failures drop a committed authorization decision.
         }
+
+        return answer;
     }
 
     private static bool TryGetValidatedRemotePath(
@@ -581,7 +660,7 @@ internal sealed class SshAuthorizationGate
     {
         path = null;
         error = null;
-        if (!TryGetString(args, "path", out var raw) || string.IsNullOrWhiteSpace(raw))
+        if (!TryGetStrictString(args, "path", out var raw) || string.IsNullOrWhiteSpace(raw))
         {
             error = "Remote path cannot be empty.";
             return false;
@@ -591,11 +670,12 @@ internal sealed class SshAuthorizationGate
             error = "Remote path contains disallowed control or invisible characters.";
             return false;
         }
-        path = raw.Trim();
+        // Preserve POSIX leading/trailing filename spaces (do not .Trim()!).
+        path = raw;
         return true;
     }
 
-    private static bool TryGetString(IReadOnlyDictionary<string, object?> args, string key, out string? value)
+    private static bool TryGetStrictString(IReadOnlyDictionary<string, object?> args, string key, out string? value)
     {
         value = null;
         if (!args.TryGetValue(key, out var obj) || obj is null)
@@ -610,22 +690,40 @@ internal sealed class SshAuthorizationGate
             value = je.GetString();
             return true;
         }
-        value = obj.ToString();
-        return value is not null;
+        return false;
     }
 
-    private static int? TryGetNullableInt(IReadOnlyDictionary<string, object?> args, string key)
+    private static bool TryGetStrictNullableInt(IReadOnlyDictionary<string, object?> args, string key, out int? value)
     {
+        value = null;
         if (!args.TryGetValue(key, out var obj) || obj is null)
-            return null;
-        return obj switch
+            return true;
+        switch (obj)
         {
-            int i => i,
-            long l when l >= int.MinValue && l <= int.MaxValue => (int)l,
-            System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.Number && je.TryGetInt32(out var ji) => ji,
-            string s when int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var si) => si,
-            _ => null,
-        };
+            case int i:
+                value = i;
+                return true;
+            case long l when l >= int.MinValue && l <= int.MaxValue:
+                value = (int)l;
+                return true;
+            case System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.Null:
+                return true;
+            case System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.Number && je.TryGetInt32(out var ji):
+                value = ji;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool ContainsLoneCr(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\r' && (i + 1 >= text.Length || text[i + 1] != '\n'))
+                return true;
+        }
+        return false;
     }
 
     private static int CountLines(string text)

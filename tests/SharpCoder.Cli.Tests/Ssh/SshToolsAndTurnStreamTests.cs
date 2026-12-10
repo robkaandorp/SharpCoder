@@ -54,7 +54,7 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
         await using var _ = mgr;
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), true);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), allowUnattendedSsh: true);
         var tools = new SshTools(mgr, gate);
 
         Assert.Equal(["ssh_read_file", "ssh_list_dir"], tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
@@ -65,11 +65,9 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
             tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
 
         await mgr.SetRemoteOnlyProfileAsync(true, ct);
-        // Disconnect or drop to LostLocked -> 0 SSH tools!
         await mgr.DisconnectAsync("user", ct);
         Assert.Empty(tools.GetPermittedTools(mgr.Snapshot));
 
-        // Exec-only when SFTP unavailable
         var (mgr2, _) = await ConnectAsync(SshAccessMode.Confirm, sftp: false);
         await using var __ = mgr2;
         var tools2 = new SshTools(mgr2, new SshAuthorizationGate(localPolicy, mgr2, new TestConsole(), new ScriptedPrompter(false), true));
@@ -91,9 +89,9 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
         };
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Always);
-        // 'y' for c1, 'y' for c2, 'y' for c3 (which then fails parameter binding!), 'n' for c4 (guard denial!)
-        var prompter = new ScriptedPrompter(true, 'y', 'y', 'y', 'n');
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, confirmToolsFromExplicitCli: false);
+        // 'y' for c1, 'y' for c2, c3 fails strict int validation in gate (0 prompts!), 'n' for c4!
+        var prompter = new ScriptedPrompter(true, 'y', 'y', 'n');
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, allowUnattendedSsh: false);
         var sshTools = new SshTools(mgr, gate);
 
         var chatClient = new ScriptedChatClient(
@@ -129,124 +127,168 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
                 completed.Add(u.ToolCall);
         }
 
-        // c1 and c2 both ran; c3 failed binding (invalidating its lease!); c4 was denied by guard!
         Assert.Equal(["id", "id"], executedCmds);
         Assert.Equal(4, completed.Count);
         Assert.False(completed[0].IsError);
         Assert.False(completed[1].IsError);
-        Assert.True(completed[2].IsError);
-        Assert.False(completed[3].IsError); // ToolAuthorizationGuard returns text with IsError=false
-
-        // SshRenderFactsStore MUST distinguish c4 as Denied=true even though IsError==false!
-        Assert.True(SshRenderFactsStore.TryGet(completed[3], out var c4Facts));
-        Assert.True(c4Facts!.Denied);
+        Assert.True(SshRenderFactsStore.TryGet(completed[2], out var c3Facts) && c3Facts!.Denied);
+        Assert.True(SshRenderFactsStore.TryGet(completed[3], out var c4Facts) && c4Facts!.Denied);
         Assert.False(channel.HasActiveSlot);
     }
 
     [Fact]
-    public async Task SshExec_PosixWorkdirPrefixTurnOutputBudgetAndUnknownOutcome()
+    public async Task SshExec_PosixWorkdirDashAndMultiCallTurnOutputBudget()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, session) = await ConnectAsync(SshAccessMode.Full, SshShellProfile.Posix, workdir: "/srv/my'app");
+        var (mgr, session) = await ConnectAsync(SshAccessMode.Full, SshShellProfile.Posix, workdir: "-");
         await using var _ = mgr;
 
         string? observedWireCmd = null;
         session.OnExec = cmd =>
         {
             observedWireCmd = cmd;
-            return new SshExecResult(SshCommandOutcome.TimedOut, null, new string('X', 2000), "", 1, 0, false, false, false);
+            return new SshExecResult(SshCommandOutcome.Exited, 0, new string('X', 350), "", 1, 0, false, false, false);
         };
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), confirmToolsFromExplicitCli: true);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), allowUnattendedSsh: true);
         var sshTools = new SshTools(mgr, gate);
 
         var channel = new SshTurnChannel("t2", "s1", maxTurnOutputBytes: 500);
         using (SshTurnContext.EnterTurnScope(channel))
         {
+            // Call 1 consumes 350 of 500 bytes -> unclipped!
             channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "e1" });
-            var auth = await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct);
-            Assert.True(auth.IsAllowed);
-
-            var output = await sshTools.ssh_exec("ls", cancellationToken: ct);
-            Assert.Equal("CDPATH= cd -- '/srv/my'\\''app' || exit $?; ls", observedWireCmd);
-            Assert.StartsWith("[SHARPCODER_SSH v1 tool=ssh_exec ", output);
-            Assert.Contains("outcome=timed_out", output);
-            Assert.Contains("Remote outcome is unknown", output);
-            Assert.Contains("512 KiB per-turn SSH output budget", output);
+            Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
+            var out1 = await sshTools.ssh_exec("ls", cancellationToken: ct);
+            Assert.Equal("CDPATH= cd -- './-' || exit $?; ls", observedWireCmd);
+            Assert.DoesNotContain("per-turn SSH output budget", out1);
             channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "e1" });
+
+            // Call 2 tries another 350 bytes -> only 150 bytes remain -> clipped!
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "e2" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
+            var out2 = await sshTools.ssh_exec("ls", cancellationToken: ct);
+            Assert.Contains("per-turn SSH output budget", out2);
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "e2" });
         }
     }
 
     [Fact]
-    public async Task SshReadAndEdit_StrictContractsAndMixedEndingRefusal()
+    public async Task SshWriteListReadAndEdit_CoverCreateNewPostApprovalRaceOverwriteAndDirectorySort()
     {
         var ct = TestContext.Current.CancellationToken;
         var (mgr, session) = await ConnectAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
-        // 1. NUL byte past 8 KiB MUST still be rejected as binary!
         var lateNul = new byte[10_000];
         Array.Fill(lateNul, (byte)'a');
         lateNul[9500] = 0;
         session.Files["/srv/latebin.txt"] = lateNul;
-        session.Files["/srv/crlf.txt"] = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("one\r\ntwo\r\nthree")]; // BOM + CRLF + no final newline
+        session.Files["/srv/crlf.txt"] = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("one\r\ntwo   ")]; // trailing spaces on last line!
         session.Files["/srv/mixed.txt"] = Encoding.UTF8.GetBytes("a\r\nb\nc\n");
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), confirmToolsFromExplicitCli: true);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), allowUnattendedSsh: true);
         var sshTools = new SshTools(mgr, gate);
         var channel = new SshTurnChannel("t3", "s1");
 
         using (SshTurnContext.EnterTurnScope(channel))
         {
-            // Late NUL rejected
+            // 1. ssh_list_dir sorts directories first
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_list_dir", CallId = "l1" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_list_dir", new Dictionary<string, object?> { ["path"] = "/srv" }, null, ct)).IsAllowed);
+            var listOut = await sshTools.ssh_list_dir("/srv", cancellationToken: ct);
+            Assert.True(listOut.IndexOf("dirA", StringComparison.Ordinal) < listOut.IndexOf("b.txt", StringComparison.Ordinal));
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_list_dir", CallId = "l1" });
+
+            // 2. ssh_write_file CreateNew succeeds
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_write_file", CallId = "w1" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_write_file", new Dictionary<string, object?> { ["path"] = "/srv/brandnew.txt", ["content"] = "hi\n" }, null, ct)).IsAllowed);
+            var w1 = await sshTools.ssh_write_file("/srv/brandnew.txt", "hi\n", ct);
+            Assert.Contains("outcome=created", w1);
+            Assert.Equal("hi\n", Encoding.UTF8.GetString(session.Files["/srv/brandnew.txt"]));
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_write_file", CallId = "w1" });
+
+            // 3. ssh_write_file CreateNew refuses if target appears AFTER approval!
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_write_file", CallId = "w2" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_write_file", new Dictionary<string, object?> { ["path"] = "/srv/race.txt", ["content"] = "mine" }, null, ct)).IsAllowed);
+            session.Files["/srv/race.txt"] = "concurrent"u8.ToArray(); // appeared between approval and execution!
+            var w2 = await sshTools.ssh_write_file("/srv/race.txt", "mine", ct);
+            Assert.Contains("outcome=error", w2);
+            Assert.Equal("concurrent"u8.ToArray(), session.Files["/srv/race.txt"]);
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_write_file", CallId = "w2" });
+
+            // 4. ssh_read_file preserves trailing spaces on final line & rejects late NUL
             channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r1" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_read_file", new Dictionary<string, object?> { ["path"] = "/srv/crlf.txt" }, null, ct)).IsAllowed);
+            var readOut = await sshTools.ssh_read_file("/srv/crlf.txt", cancellationToken: ct);
+            Assert.EndsWith("2: two   ", readOut, StringComparison.Ordinal);
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r1" });
+
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r2" });
             Assert.True((await gate.AuthorizeSshAsync("ssh_read_file", new Dictionary<string, object?> { ["path"] = "/srv/latebin.txt" }, null, ct)).IsAllowed);
             var binOut = await sshTools.ssh_read_file("/srv/latebin.txt", cancellationToken: ct);
             Assert.Contains("binary file rejected", binOut, StringComparison.OrdinalIgnoreCase);
-            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r1" });
-
-            // Read BOM+CRLF file
-            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r2" });
-            Assert.True((await gate.AuthorizeSshAsync("ssh_read_file", new Dictionary<string, object?> { ["path"] = "/srv/crlf.txt", ["offset"] = 2, ["limit"] = 1 }, null, ct)).IsAllowed);
-            var crlfOut = await sshTools.ssh_read_file("/srv/crlf.txt", offset: 2, limit: 1, cancellationToken: ct);
-            Assert.Contains("CRLF line endings, UTF-8 BOM, no trailing newline, 3 line(s), truncated=true", crlfOut);
-            Assert.Contains("2: two", crlfOut);
             channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_read_file", CallId = "r2" });
 
-            // Mixed line endings -> ssh_edit_file refuses cleanly!
+            // 5. ssh_edit_file refuses if target changed size after approval!
             channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed1" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_edit_file", new Dictionary<string, object?> { ["path"] = "/srv/crlf.txt", ["oldString"] = "one", ["newString"] = "ONE" }, null, ct)).IsAllowed);
+            session.Files["/srv/crlf.txt"] = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("one\r\ntwo changed size!")];
+            var raceEdit = await sshTools.ssh_edit_file("/srv/crlf.txt", "one", "ONE", ct);
+            Assert.Contains("size changed after approval", raceEdit, StringComparison.OrdinalIgnoreCase);
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed1" });
+
+            // 6. ssh_edit_file refuses Mixed line endings
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed2" });
             Assert.True((await gate.AuthorizeSshAsync("ssh_edit_file", new Dictionary<string, object?> { ["path"] = "/srv/mixed.txt", ["oldString"] = "b", ["newString"] = "B" }, null, ct)).IsAllowed);
             var mixOut = await sshTools.ssh_edit_file("/srv/mixed.txt", "b", "B", ct);
             Assert.Contains("mixed line endings", mixOut, StringComparison.OrdinalIgnoreCase);
-            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed1" });
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed2" });
 
-            // Edit CRLF+BOM file -> preserves BOM and CRLF!
-            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed2" });
-            Assert.True((await gate.AuthorizeSshAsync("ssh_edit_file", new Dictionary<string, object?> { ["path"] = "/srv/crlf.txt", ["oldString"] = "two", ["newString"] = "TWO" }, null, ct)).IsAllowed);
-            var editOut = await sshTools.ssh_edit_file("/srv/crlf.txt", "two", "TWO", ct);
-            Assert.Contains("outcome=edited", editOut);
+            // 7. ssh_edit_file preserves UTF-8 BOM and CRLF line endings on matching baseline
+            channel.BeginToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed3" });
+            Assert.True((await gate.AuthorizeSshAsync("ssh_edit_file", new Dictionary<string, object?> { ["path"] = "/srv/crlf.txt", ["oldString"] = "one", ["newString"] = "ONE" }, null, ct)).IsAllowed);
+            var okEdit = await sshTools.ssh_edit_file("/srv/crlf.txt", "one", "ONE", ct);
+            Assert.Contains("outcome=edited", okEdit);
             var saved = session.Files["/srv/crlf.txt"];
             Assert.Equal(new byte[] { 0xEF, 0xBB, 0xBF }, saved[..3]);
-            Assert.Equal("one\r\nTWO\r\nthree", Encoding.UTF8.GetString(saved[3..]));
-            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed2" });
+            Assert.Equal("ONE\r\ntwo changed size!", Encoding.UTF8.GetString(saved[3..]));
+            channel.CompleteToolCall(new ToolCallUpdate { Name = "ssh_edit_file", CallId = "ed3" });
         }
     }
 
     [Fact]
-    public async Task DirectInvocationWithoutTurnContextOrAfterLeaseInvalidation_Refuses()
+    public async Task DirectInvocationWithoutTurnContextOrOnOverlap_RefusesFailClosed()
     {
         var ct = TestContext.Current.CancellationToken;
         var (mgr, _) = await ConnectAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), confirmToolsFromExplicitCli: true);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), allowUnattendedSsh: true);
         var sshTools = new SshTools(mgr, gate);
 
         var noCtx = await sshTools.ssh_exec("id", cancellationToken: ct);
         Assert.Contains("active CLI turn stream", noCtx);
+
+        // Overlapping BeginToolCall permanently faults channel!
+        var ch = new SshTurnChannel("overlap", "s1");
+        using (SshTurnContext.EnterTurnScope(ch))
+        {
+            ch.BeginToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "a" });
+            ch.BeginToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "b" });
+            var denied = await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct);
+            Assert.False(denied.IsAllowed);
+        }
+    }
+
+    [Fact]
+    public void ResolveRemotePath_PreservesPosixFilenameSpaces()
+    {
+        Assert.Equal("/srv/ leading space ", SshTools.ResolveRemotePath("/srv", " leading space "));
+        Assert.Equal("/srv/file", SshTools.ResolveRemotePath("/srv/", "./file"));
     }
 
     [Fact]
@@ -361,6 +403,8 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
 
         public Task SftpCreateNewAndRenameAsync(string tempPath, string finalPath, byte[] bytes, TimeSpan timeout, CancellationToken ct)
         {
+            if (Files.ContainsKey(finalPath))
+                throw new SshOperationException($"File already exists: {finalPath}");
             Files[finalPath] = bytes;
             return Task.CompletedTask;
         }

@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests.Ssh;
@@ -24,7 +23,7 @@ public sealed class SshAuthorizationGateTests : IDisposable
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    private async Task<(SshConnectionManager Manager, FakeSession Session)> CreateConnectedManagerAsync(
+    private async Task<(SshConnectionManager Manager, FakeTransport Transport, FakeSession Session)> CreateConnectedManagerAsync(
         SshAccessMode mode = SshAccessMode.Confirm,
         bool globalReadOnly = false,
         bool sftpAvailable = true,
@@ -40,7 +39,7 @@ public sealed class SshAuthorizationGateTests : IDisposable
             new SshConnectSpec("rob@prod", RequestedMode: mode),
             TestContext.Current.CancellationToken);
         Assert.True(res.Succeeded, res.ErrorMessage);
-        return (mgr, transport.LastSession!);
+        return (mgr, transport, transport.LastSession!);
     }
 
     private static IDisposable EnterActiveSlot(SshTurnChannel channel, string toolName, string callId = "c1")
@@ -54,16 +53,18 @@ public sealed class SshAuthorizationGateTests : IDisposable
         });
     }
 
-    [Fact]
-    public async Task SubAgentCalls_AreUnconditionallyDeniedWithoutPrompting()
+    [Theory]
+    [InlineData("sub-1")]
+    [InlineData("")]
+    public async Task AnyNonNullSubAgentId_IsDeniedWithoutPromptingOrMutatingParentSlot(string subId)
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
         var sshPrompter = new ScriptedSshPrompter(canPrompt: true, 'y');
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), sshPrompter, confirmToolsFromExplicitCli: true);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), sshPrompter, allowUnattendedSsh: true);
 
         var ch = new SshTurnChannel();
         using var __ = EnterActiveSlot(ch, "ssh_exec");
@@ -71,24 +72,30 @@ public sealed class SshAuthorizationGateTests : IDisposable
         var decision = await gate.AuthorizeSshAsync(
             "ssh_exec",
             new Dictionary<string, object?> { ["command"] = "id" },
-            subAgentId: "sub-1",
+            subAgentId: subId,
             ct);
 
         Assert.False(decision.IsAllowed);
         Assert.Equal(0, sshPrompter.SingleKeyCount);
+        // Parent slot was NOT poisoned by sub-agent denial; real main-agent call still works!
+        var mainDecision = await gate.AuthorizeSshAsync(
+            "ssh_exec",
+            new Dictionary<string, object?> { ["command"] = "id" },
+            subAgentId: null,
+            ct);
+        Assert.True(mainDecision.IsAllowed);
     }
 
     [Fact]
-    public async Task ConfirmMode_AlwaysPromptsEvenWithCliNever_OmitsAlways_AndFailsClosedNonInteractive()
+    public async Task ConfirmMode_AlwaysPromptsEvenWithUnattendedTrue_OmitsAlways_AndFailsClosedNonInteractive()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Confirm);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Confirm);
         await using var _ = mgr;
 
-        // 1. Non-interactive fails closed even under ToolConfirmationMode.Never + explicitCli!
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
         var nonInteractivePrompter = new ScriptedSshPrompter(canPrompt: false, 'y');
-        var nonIntGate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), nonInteractivePrompter, confirmToolsFromExplicitCli: true);
+        var nonIntGate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), nonInteractivePrompter, allowUnattendedSsh: true);
 
         var ch = new SshTurnChannel();
         using (EnterActiveSlot(ch, "ssh_exec"))
@@ -97,113 +104,98 @@ public sealed class SshAuthorizationGateTests : IDisposable
             Assert.False(denied.IsAllowed);
         }
 
-        // 2. Interactive confirm prompts even under ToolConfirmationMode.Never, and pressing 'a' is rejected (default 'n')!
-        var interactivePrompter = new ScriptedSshPrompter(canPrompt: true, 'a', 'y');
+        // Exercise REAL TerminalSshAuthPrompter + InputOwnershipGate: 'a' ignored in ConfirmKeys, then 'y' accepted!
+        var ownership = new InputOwnershipGate();
         var console = new TestConsole();
-        var intGate = new SshAuthorizationGate(localPolicy, mgr, console, interactivePrompter, confirmToolsFromExplicitCli: true);
+        var rawReader = new FakeRawKeyReader(Key('a'), Key('y'));
+        var realPrompter = new TerminalSshAuthPrompter(
+            console, () => true, () => ownership, keyReader: rawReader, useNativeConsoleControl: false);
+        var intGate = new SshAuthorizationGate(localPolicy, mgr, console, realPrompter, allowUnattendedSsh: true);
 
         using (EnterActiveSlot(ch, "ssh_exec", "c2"))
         {
-            // 'a' is not in ConfirmKeys -> treated as 'n' (denied)!
-            var d1 = await intGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct);
-            Assert.False(d1.IsAllowed);
+            var allowed = await intGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct);
+            Assert.True(allowed.IsAllowed);
         }
-        using (EnterActiveSlot(ch, "ssh_exec", "c3"))
-        {
-            var d2 = await intGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct);
-            Assert.True(d2.IsAllowed);
-        }
-        Assert.Equal(2, interactivePrompter.SingleKeyCount);
+        Assert.False(ownership.IsOwned);
     }
 
     [Fact]
-    public async Task FullMode_NonInteractiveRequiresExplicitCliNever_NotYamlNeverOrAuto()
+    public async Task FullMode_NonInteractiveUsesExplicitAllowUnattendedSsh_NotLocalPolicyEffectiveMode()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
         var ch = new SshTurnChannel();
         var nonIntPrompter = new ScriptedSshPrompter(canPrompt: false);
 
-        // YAML confirm-tools: never -> ToolConfirmationMode.Never, confirmToolsFromExplicitCli: false -> MUST FAIL CLOSED!
-        var yamlPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
-        var yamlGate = new SshAuthorizationGate(yamlPolicy, mgr, new TestConsole(), nonIntPrompter, confirmToolsFromExplicitCli: false);
+        // Even when local policy is Never (e.g. redirected Auto or YAML confirm-tools: never),
+        // allowUnattendedSsh=false MUST fail closed!
+        var localNever = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
+        var deniedGate = new SshAuthorizationGate(localNever, mgr, new TestConsole(), nonIntPrompter, allowUnattendedSsh: false);
         using (EnterActiveSlot(ch, "ssh_exec", "c1"))
-        {
-            Assert.False((await yamlGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
-        }
+            Assert.False((await deniedGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
 
-        // Redirected Auto -> fails closed!
-        var autoPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Auto);
-        var autoGate = new SshAuthorizationGate(autoPolicy, mgr, new TestConsole(), nonIntPrompter, confirmToolsFromExplicitCli: false);
+        // Explicit CLI -y -> allowUnattendedSsh=true -> allowed!
+        var allowedGate = new SshAuthorizationGate(localNever, mgr, new TestConsole(), nonIntPrompter, allowUnattendedSsh: true);
         using (EnterActiveSlot(ch, "ssh_exec", "c2"))
-        {
-            Assert.False((await autoGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
-        }
-
-        // Explicit CLI -y -> allowed!
-        var cliGate = new SshAuthorizationGate(yamlPolicy, mgr, new TestConsole(), nonIntPrompter, confirmToolsFromExplicitCli: true);
-        using (EnterActiveSlot(ch, "ssh_exec", "c3"))
-        {
-            Assert.True((await cliGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
-        }
+            Assert.True((await allowedGate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
     }
 
     [Fact]
-    public async Task FullMode_BlanketGrantIsScopedToGenerationAndSession_AndStopAllTakesPrecedence()
+    public async Task FullMode_BlanketGrantScopedToGenerationAndSession_ExpiresOnReconnectAndStopAllWins()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
-        var currentSessionId = "sess-1";
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Always);
-        var prompter = new ScriptedSshPrompter(canPrompt: true, 'a', 's');
-        var gate = new SshAuthorizationGate(
-            localPolicy, mgr, new TestConsole(), prompter,
-            confirmToolsFromExplicitCli: false,
-            activeSessionIdProvider: () => currentSessionId);
+        var prompter = new ScriptedSshPrompter(canPrompt: true, 'a', 'y', 'y', 's');
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, allowUnattendedSsh: false);
 
-        var ch = new SshTurnChannel();
-
-        // First call: 'a' grants blanket approval for (gen1, sess-1)
-        using (EnterActiveSlot(ch, "ssh_exec", "c1"))
+        // 1. Grant 'a' on (gen1, sess-1)
+        var ch1 = new SshTurnChannel("t1", "sess-1");
+        using (EnterActiveSlot(ch1, "ssh_exec", "c1"))
             Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "id" }, null, ct)).IsAllowed);
-
-        // Second call in same generation + session: allowed without prompting!
-        using (EnterActiveSlot(ch, "ssh_exec", "c2"))
+        using (EnterActiveSlot(ch1, "ssh_exec", "c2"))
             Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "pwd" }, null, ct)).IsAllowed);
         Assert.Equal(1, prompter.SingleKeyCount);
 
-        // Switch session -> blanket grant MUST NOT carry over! Next call prompts, and 's' triggers global stop-all!
-        currentSessionId = "sess-2";
-        using (EnterActiveSlot(ch, "ssh_exec", "c3"))
-            Assert.False((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
+        // 2. Different session (sess-2) MUST prompt!
+        var ch2 = new SshTurnChannel("t2", "sess-2");
+        using (EnterActiveSlot(ch2, "ssh_exec", "c3"))
+            Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
         Assert.Equal(2, prompter.SingleKeyCount);
 
-        // Switch back to sess-1 AND test local write_file: stop-all MUST override both!
-        currentSessionId = "sess-1";
-        using (EnterActiveSlot(ch, "ssh_exec", "c4"))
+        // 3. Reconnect (new generation gen2, same sess-1) -> previous gen1 grant MUST NOT carry over!
+        await mgr.DisconnectAsync("user", ct);
+        await mgr.ConnectAsync(new SshConnectSpec("rob@prod", RequestedMode: SshAccessMode.Full), ct);
+        using (EnterActiveSlot(ch1, "ssh_exec", "c4"))
+            Assert.True((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
+        Assert.Equal(3, prompter.SingleKeyCount);
+
+        // 4. 's' triggers global stop-all overriding both SSH and local tools!
+        using (EnterActiveSlot(ch1, "ssh_exec", "c5"))
             Assert.False((await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "ls" }, null, ct)).IsAllowed);
         Assert.False((await localPolicy.AuthorizeWithAnswerAsync("write_file", ToolConfirmationAnswer.Yes, ct)).IsAllowed);
     }
 
     [Fact]
-    public async Task ExecCommandExceedingPreviewCap_IsRefusedWithoutSilentTruncation_AndControlsRenderVisibly()
+    public async Task ExecPreview_PreservesExactWhitespaceShowsEffectiveTimeoutAndRefusesOversized()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Confirm);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Confirm);
         await using var _ = mgr;
 
         var console = new TestConsole();
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Always);
-        var prompter = new ScriptedSshPrompter(canPrompt: true, 'y');
-        var gate = new SshAuthorizationGate(localPolicy, mgr, console, prompter, confirmToolsFromExplicitCli: false);
+        var prompter = new ScriptedSshPrompter(canPrompt: true, 'y', 'y');
+        var gate = new SshAuthorizationGate(localPolicy, mgr, console, prompter, allowUnattendedSsh: false);
 
         var ch = new SshTurnChannel();
 
-        // > 16 KiB command -> refused without prompting!
+        // > 16 KiB command -> refused without prompting
         using (EnterActiveSlot(ch, "ssh_exec", "c1"))
         {
             var oversized = new string('x', SshAuthorizationGate.MaxExecPreviewChars + 1);
@@ -212,8 +204,18 @@ public sealed class SshAuthorizationGateTests : IDisposable
             Assert.Equal(0, prompter.SingleKeyCount);
         }
 
-        // Control chars in command -> rendered visibly in preview panel!
+        // Exact multi-space whitespace + effective clamped timeout (500 -> 1000 ms) preserved verbatim!
         using (EnterActiveSlot(ch, "ssh_exec", "c2"))
+        {
+            var wsCmd = "  echo   'a   b'  ";
+            var ok = await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = wsCmd, ["timeout_ms"] = 500 }, null, ct);
+            Assert.True(ok.IsAllowed);
+            Assert.Contains("  echo   'a   b'  ", console.Output, StringComparison.Ordinal);
+            Assert.Contains("1000 ms", console.Output, StringComparison.Ordinal);
+        }
+
+        // Control chars rendered visibly with escaped backslashes
+        using (EnterActiveSlot(ch, "ssh_exec", "c3"))
         {
             var ctrlCmd = "echo \x1b[31mhi\u202e";
             var ok = await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = ctrlCmd }, null, ct);
@@ -224,22 +226,21 @@ public sealed class SshAuthorizationGateTests : IDisposable
     }
 
     [Fact]
-    public async Task ModeChangedDuringApprovalPrompt_RefusesAtPostPromptLivenessCheck()
+    public async Task ModeChangedDuringApprovalPrompt_RefusesAndDoesNotCommitBlanketGrant()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, _) = await CreateConnectedManagerAsync(SshAccessMode.Confirm);
+        var (mgr, _, _) = await CreateConnectedManagerAsync(SshAccessMode.Full);
         await using var _ = mgr;
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Always);
         var prompter = new CallbackSshPrompter(async () =>
         {
-            // Simulate human switching SSH mode to ReadOnly while prompt was waiting!
             await mgr.SetModeAsync(SshAccessMode.ReadOnly, ct);
-            return 'y';
+            return 'a'; // attempted blanket grant during stale transition!
         });
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, confirmToolsFromExplicitCli: false);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, allowUnattendedSsh: false);
 
-        var ch = new SshTurnChannel();
+        var ch = new SshTurnChannel("t1", "s1");
         using (EnterActiveSlot(ch, "ssh_exec", "c1"))
         {
             var res = await gate.AuthorizeSshAsync("ssh_exec", new Dictionary<string, object?> { ["command"] = "rm -rf /tmp/x" }, null, ct);
@@ -252,13 +253,13 @@ public sealed class SshAuthorizationGateTests : IDisposable
     public async Task WriteFileUnsupportedPosixRenameOnExistingTarget_RefusesBeforePrompting()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (mgr, session) = await CreateConnectedManagerAsync(SshAccessMode.Confirm, supportsPosixRename: false);
+        var (mgr, _, session) = await CreateConnectedManagerAsync(SshAccessMode.Confirm, supportsPosixRename: false);
         await using var _ = mgr;
         session.ExistingFiles["/srv/app.txt"] = new SshDirectoryEntry("app.txt", false, false, 10, "rw-r--r--", DateTime.UtcNow, 644);
 
         var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Always);
         var prompter = new ScriptedSshPrompter(canPrompt: true, 'y');
-        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, confirmToolsFromExplicitCli: false);
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, allowUnattendedSsh: false);
 
         var ch = new SshTurnChannel();
         using (EnterActiveSlot(ch, "ssh_write_file", "c1"))
@@ -274,9 +275,25 @@ public sealed class SshAuthorizationGateTests : IDisposable
         }
     }
 
+    private static ConsoleKeyInfo Key(char ch) =>
+        new(ch, Enum.TryParse<ConsoleKey>(char.ToUpperInvariant(ch).ToString(), out var ck) ? ck : ConsoleKey.NoName, false, false, false);
+
     private sealed class ScopeExit(Action onDispose) : IDisposable
     {
         public void Dispose() => onDispose();
+    }
+
+    private sealed class FakeRawKeyReader(params ConsoleKeyInfo[] keys) : IRawConsoleKeyReader
+    {
+        private readonly Queue<ConsoleKeyInfo> _q = new(keys);
+        public bool KeyAvailable => _q.Count > 0;
+        public bool TryReadKey(out ConsoleKeyInfo key)
+        {
+            if (_q.Count > 0) { key = _q.Dequeue(); return true; }
+            key = default;
+            return false;
+        }
+        public bool WaitForKey(TimeSpan timeout) => _q.Count > 0;
     }
 
     private sealed class DummyLocalPrompter : IToolConfirmationPrompter
