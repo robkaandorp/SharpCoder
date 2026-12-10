@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Renci.SshNet;
 using Renci.SshNet.Common;
@@ -19,7 +20,8 @@ internal sealed record SshAgentIdentity(
 internal sealed record SshAgentQueryResult(
     IReadOnlyList<SshAgentIdentity> Identities,
     bool AgentReachable,
-    bool HasUnsupportedHardwareKeys);
+    bool HasUnsupportedHardwareKeys,
+    string? Diagnostic = null);
 
 /// <summary>Client seam for querying and signing with an OpenSSH authentication agent.</summary>
 internal interface ISshAgentClient
@@ -29,19 +31,22 @@ internal interface ISshAgentClient
     IPrivateKeySource? BuildKeySource(
         IReadOnlyList<SshAgentIdentity> identities,
         bool identitiesOnly,
-        IReadOnlyList<string> configuredIdentityFiles);
+        IReadOnlyList<string> configuredIdentityFiles,
+        CancellationToken operationToken = default);
 }
 
 /// <summary>
-/// Pure managed OpenSSH agent client (<c>draft-miller-ssh-agent</c>) supporting Unix domain
+/// Pure managed OpenSSH agent client (<c>draft-miller-ssh-agent</c>) supporting rooted Unix domain
 /// sockets (<c>SSH_AUTH_SOCK</c> captured before dotenv loading) and the Windows OpenSSH Agent
-/// named pipe (<c>\\.\pipe\openssh-ssh-agent</c>).
+/// named pipe (<c>\\.\pipe\openssh-ssh-agent</c>) with explicit <see cref="TokenImpersonationLevel.Identification"/>.
 /// </summary>
 internal sealed class OpenSshAgentClient : ISshAgentClient
 {
     public const int MaxFrameBytes = 1_048_576;
-    public const int MaxAggregateBytes = 1_048_576;
+    public const int MaxExchangeBytes = 1_048_576;
     public const int MaxIdentities = 64;
+    public const int MaxPublicKeyFileBytes = 64 * 1024;
+    private const int MaxUnixSocketPathUtf8Bytes = 107;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan SignTimeout = TimeSpan.FromSeconds(5);
 
@@ -70,19 +75,30 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         if (!HasConfiguredEndpoint)
             return new SshAgentQueryResult(Array.Empty<SshAgentIdentity>(), AgentReachable: false, HasUnsupportedHardwareKeys: false);
 
-        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadlineCts.CancelAfter(ConnectTimeout);
+        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        connectCts.CancelAfter(ConnectTimeout);
 
         Stream? stream = null;
         try
         {
-            stream = await ConnectAsync(deadlineCts.Token).ConfigureAwait(false);
+            stream = await ConnectAsync(connectCts.Token).ConfigureAwait(false);
             if (stream is null)
                 return new SshAgentQueryResult(Array.Empty<SshAgentIdentity>(), AgentReachable: false, HasUnsupportedHardwareKeys: false);
 
-            await WriteFrameAsync(stream, [SshAgentcRequestIdentities], deadlineCts.Token).ConfigureAwait(false);
-            var response = await ReadFrameAsync(stream, MaxAggregateBytes, deadlineCts.Token).ConfigureAwait(false);
-            if (response.Length < 1 || response[0] != SshAgentIdentitiesAnswer || response.Length < 5)
+            var budget = new ExchangeBudget(MaxExchangeBytes);
+            await WriteFrameAsync(stream, [SshAgentcRequestIdentities], budget, connectCts.Token).ConfigureAwait(false);
+            var response = await ReadFrameAsync(stream, budget, connectCts.Token).ConfigureAwait(false);
+
+            if (response.Length == 1 && response[0] == SshAgentFailure)
+            {
+                return new SshAgentQueryResult(
+                    Array.Empty<SshAgentIdentity>(),
+                    AgentReachable: true,
+                    HasUnsupportedHardwareKeys: false,
+                    Diagnostic: "SSH agent refused identity listing.");
+            }
+
+            if (response.Length < 5 || response[0] != SshAgentIdentitiesAnswer)
                 throw new InvalidDataException("Malformed SSH agent identities response.");
 
             var count = BinaryPrimitives.ReadUInt32BigEndian(response.AsSpan(1, 4));
@@ -99,7 +115,7 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
                 var commentBytes = ReadSshBytes(response, ref offset);
                 var comment = TerminalSanitizer.SanitizeSingleLine(Encoding.UTF8.GetString(commentBytes), 128);
 
-                if (!KnownHostsStoreHelpers.TryExtractKeyType(keyBlob, out var keyType))
+                if (!AppOwnedKnownHostsStore.TryExtractKeyType(keyBlob, out var keyType))
                     continue;
 
                 if (keyType.StartsWith("sk-", StringComparison.Ordinal))
@@ -121,7 +137,15 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         {
             throw;
         }
-        catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or UnauthorizedAccessException or OperationCanceledException)
+        catch (InvalidDataException ex)
+        {
+            return new SshAgentQueryResult(
+                Array.Empty<SshAgentIdentity>(),
+                AgentReachable: true,
+                HasUnsupportedHardwareKeys: false,
+                Diagnostic: TerminalSanitizer.SanitizeSingleLine(ex.Message, 160));
+        }
+        catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or UnauthorizedAccessException or OperationCanceledException or ArgumentException)
         {
             return new SshAgentQueryResult(Array.Empty<SshAgentIdentity>(), AgentReachable: false, HasUnsupportedHardwareKeys: false);
         }
@@ -135,7 +159,8 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
     public IPrivateKeySource? BuildKeySource(
         IReadOnlyList<SshAgentIdentity> identities,
         bool identitiesOnly,
-        IReadOnlyList<string> configuredIdentityFiles)
+        IReadOnlyList<string> configuredIdentityFiles,
+        CancellationToken operationToken = default)
     {
         ArgumentNullException.ThrowIfNull(identities);
         ArgumentNullException.ThrowIfNull(configuredIdentityFiles);
@@ -168,12 +193,18 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
                 case "ecdsa-sha2-nistp256":
                 case "ecdsa-sha2-nistp384":
                 case "ecdsa-sha2-nistp521":
-                    algorithms.Add(new SshAgentHostAlgorithm(id.KeyType, id.PublicKeyBlob, flags: 0, SignViaAgent));
+                    algorithms.Add(new SshAgentHostAlgorithm(
+                        id.KeyType, id.PublicKeyBlob, flags: 0,
+                        (alg, kb, d, fl) => SignViaAgent(alg, kb, d, fl, operationToken)));
                     break;
                 case "ssh-rsa":
                     // Modern SHA-2 RSA signatures only; never enable legacy SHA-1 ssh-rsa fallback by default.
-                    algorithms.Add(new SshAgentHostAlgorithm("rsa-sha2-512", id.PublicKeyBlob, FlagRsaSha2_512, SignViaAgent));
-                    algorithms.Add(new SshAgentHostAlgorithm("rsa-sha2-256", id.PublicKeyBlob, FlagRsaSha2_256, SignViaAgent));
+                    algorithms.Add(new SshAgentHostAlgorithm(
+                        "rsa-sha2-512", id.PublicKeyBlob, FlagRsaSha2_512,
+                        (alg, kb, d, fl) => SignViaAgent(alg, kb, d, fl, operationToken)));
+                    algorithms.Add(new SshAgentHostAlgorithm(
+                        "rsa-sha2-256", id.PublicKeyBlob, FlagRsaSha2_256,
+                        (alg, kb, d, fl) => SignViaAgent(alg, kb, d, fl, operationToken)));
                     break;
             }
         }
@@ -181,10 +212,11 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         return algorithms.Count == 0 ? null : new SshAgentKeySource(algorithms);
     }
 
-    private byte[] SignViaAgent(string algorithmName, byte[] keyBlob, byte[] data, uint flags)
+    private byte[] SignViaAgent(string algorithmName, byte[] keyBlob, byte[] data, uint flags, CancellationToken callerCt)
     {
-        using var cts = new CancellationTokenSource(SignTimeout);
-        return SignViaAgentAsync(algorithmName, keyBlob, data, flags, cts.Token).GetAwaiter().GetResult();
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
+        totalCts.CancelAfter(SignTimeout);
+        return SignViaAgentAsync(algorithmName, keyBlob, data, flags, totalCts.Token).GetAwaiter().GetResult();
     }
 
     private async Task<byte[]> SignViaAgentAsync(
@@ -192,19 +224,28 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         byte[] keyBlob,
         byte[] data,
         uint flags,
-        CancellationToken ct)
+        CancellationToken totalCt)
     {
-        using var stream = await ConnectAsync(ct).ConfigureAwait(false)
+        // Preflight exact request frame size BEFORE allocating or connecting.
+        var payloadLen = 1L + 4L + keyBlob.Length + 4L + data.Length + 4L;
+        if (payloadLen > MaxFrameBytes || payloadLen + 4L > MaxExchangeBytes)
+            throw new SshAuthenticationException("SSH agent sign request exceeds maximum frame/exchange budget.");
+
+        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(totalCt);
+        connectCts.CancelAfter(ConnectTimeout);
+
+        await using var stream = await ConnectAsync(connectCts.Token).ConfigureAwait(false)
             ?? throw new SshAuthenticationException("SSH agent became unavailable during signing.");
 
-        using var req = new MemoryStream();
+        using var req = new MemoryStream((int)payloadLen);
         req.WriteByte(SshAgentcSignRequest);
         WriteSshBytes(req, keyBlob);
         WriteSshBytes(req, data);
         WriteUInt32(req, flags);
 
-        await WriteFrameAsync(stream, req.ToArray(), ct).ConfigureAwait(false);
-        var resp = await ReadFrameAsync(stream, MaxFrameBytes, ct).ConfigureAwait(false);
+        var budget = new ExchangeBudget(MaxExchangeBytes);
+        await WriteFrameAsync(stream, req.ToArray(), budget, totalCt).ConfigureAwait(false);
+        var resp = await ReadFrameAsync(stream, budget, totalCt).ConfigureAwait(false);
         if (resp.Length == 0 || resp[0] == SshAgentFailure)
             throw new SshAuthenticationException($"SSH agent refused signing request for '{algorithmName}'.");
 
@@ -216,7 +257,6 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         if (offset != resp.Length)
             throw new SshAuthenticationException("Malformed SSH agent sign response.");
 
-        // Validate inner SSH SignatureKeyData format (string algorithm + string rawSignature)
         var innerOffset = 0;
         var sigAlgoBytes = ReadSshBytes(signatureBlob, ref innerOffset);
         var sigAlgo = Encoding.ASCII.GetString(sigAlgoBytes);
@@ -259,7 +299,14 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
 
         if (OperatingSystem.IsWindows())
         {
-            var pipe = new NamedPipeClientStream(".", "openssh-ssh-agent", PipeDirection.InOut, PipeOptions.Asynchronous);
+            // Explicitly constrain Windows SQOS to TokenImpersonationLevel.Identification
+            // (never permitting server impersonation or delegation).
+            var pipe = new NamedPipeClientStream(
+                serverName: ".",
+                pipeName: "openssh-ssh-agent",
+                direction: PipeDirection.InOut,
+                options: PipeOptions.Asynchronous,
+                impersonationLevel: TokenImpersonationLevel.Identification);
             try
             {
                 await pipe.ConnectAsync(ct).ConfigureAwait(false);
@@ -275,6 +322,11 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
         return null;
     }
 
+    /// <summary>
+    /// Strictly loads OpenSSH public key blobs from configured <c>IdentityFile</c> <c>.pub</c>
+    /// companions for <c>IdentitiesOnly yes</c>. Enforces a 64 KiB file cap, verifies declared vs
+    /// embedded key type consistency, and rejects malformed <c>.pub</c> files atomically.
+    /// </summary>
     internal static List<byte[]> LoadAllowedPublicKeyBlobs(IReadOnlyList<string> identityFiles)
     {
         var blobs = new List<byte[]>();
@@ -285,39 +337,83 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
             var pubPath = rawPath.EndsWith(".pub", StringComparison.OrdinalIgnoreCase)
                 ? rawPath
                 : rawPath + ".pub";
-            if (!File.Exists(pubPath))
-                continue;
 
-            try
-            {
-                var content = File.ReadAllText(pubPath);
-                foreach (var line in content.Split('\n'))
-                {
-                    var trimmed = line.Trim();
-                    if (trimmed.Length == 0 || trimmed.StartsWith('#'))
-                        continue;
-                    var parts = trimmed.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length < 2)
-                        continue;
-                    var blob = Convert.FromBase64String(parts[1]);
-                    if (blob.Length > 0)
-                        blobs.Add(blob);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
-            {
-                // Ignore unreadable/malformed .pub; fail-closed logic above handles empty result.
-            }
+            if (TryParseSinglePublicKeyFile(pubPath, out var blob) && blob is not null)
+                blobs.Add(blob);
         }
         return blobs;
+    }
+
+    private static bool TryParseSinglePublicKeyFile(string pubPath, out byte[]? keyBlob)
+    {
+        keyBlob = null;
+        try
+        {
+            using var fs = new FileStream(pubPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (fs.SafeFileHandle.Type != FileHandleType.RegularFile)
+                return false;
+
+            using var ms = new MemoryStream();
+            var buf = new byte[4096];
+            var total = 0;
+            int n;
+            while ((n = fs.Read(buf, 0, Math.Min(buf.Length, (MaxPublicKeyFileBytes - total) + 1))) > 0)
+            {
+                total += n;
+                if (total > MaxPublicKeyFileBytes)
+                    return false;
+                ms.Write(buf, 0, n);
+            }
+
+            var content = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(ms.ToArray());
+            byte[]? found = null;
+            foreach (var rawLine in content.Split('\n'))
+            {
+                var line = rawLine.TrimEnd('\r').Trim();
+                if (line.Length == 0 || line.StartsWith('#'))
+                    continue;
+
+                // Each .pub file must contain exactly one valid public-key record.
+                if (found is not null)
+                    return false;
+
+                var parts = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2)
+                    return false;
+
+                var declaredType = parts[0];
+                if (!IsSupportedAgentKeyType(declaredType))
+                    return false;
+
+                var blob = Convert.FromBase64String(parts[1]);
+                if (!AppOwnedKnownHostsStore.TryExtractKeyType(blob, out var embeddedType) ||
+                    !string.Equals(declaredType, embeddedType, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                found = blob;
+            }
+
+            keyBlob = found;
+            return found is not null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or DecoderFallbackException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static string? ValidateAuthSockPath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
             return null;
+        if (TerminalSanitizer.ContainsControlOrBidi(path))
+            return null;
         var trimmed = path.Trim();
-        if (TerminalSanitizer.ContainsControlOrBidi(trimmed))
+        if (!Path.IsPathRooted(trimmed))
+            return null;
+        if (!OperatingSystem.IsWindows() && Encoding.UTF8.GetByteCount(trimmed) > MaxUnixSocketPathUtf8Bytes)
             return null;
         return trimmed;
     }
@@ -325,24 +421,42 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
     private static bool IsSupportedAgentKeyType(string keyType) =>
         keyType is "ssh-ed25519" or "ecdsa-sha2-nistp256" or "ecdsa-sha2-nistp384" or "ecdsa-sha2-nistp521" or "ssh-rsa";
 
-    private static async Task WriteFrameAsync(Stream stream, byte[] payload, CancellationToken ct)
+    private sealed class ExchangeBudget(int remaining)
     {
+        public int Remaining { get; private set; } = remaining;
+
+        public void Consume(int bytes, string errorMessage)
+        {
+            if (bytes < 0 || bytes > Remaining)
+                throw new InvalidDataException(errorMessage);
+            Remaining -= bytes;
+        }
+    }
+
+    private static async Task WriteFrameAsync(Stream stream, byte[] payload, ExchangeBudget budget, CancellationToken ct)
+    {
+        var frameSize = 4 + payload.Length;
         if (payload.Length > MaxFrameBytes)
-            throw new InvalidOperationException("SSH agent request frame exceeds maximum size.");
-        var frame = new byte[4 + payload.Length];
+            throw new InvalidDataException("SSH agent request frame exceeds maximum size.");
+        budget.Consume(frameSize, "SSH agent request frame exceeds exchange byte budget.");
+
+        var frame = new byte[frameSize];
         BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)payload.Length);
         payload.CopyTo(frame.AsSpan(4));
         await stream.WriteAsync(frame, ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static async Task<byte[]> ReadFrameAsync(Stream stream, int maxAggregateBytes, CancellationToken ct)
+    private static async Task<byte[]> ReadFrameAsync(Stream stream, ExchangeBudget budget, CancellationToken ct)
     {
+        budget.Consume(4, "SSH agent exchange byte budget exhausted.");
         var header = new byte[4];
         await ReadExactAsync(stream, header, ct).ConfigureAwait(false);
+
         var len = BinaryPrimitives.ReadUInt32BigEndian(header);
-        if (len == 0 || len > MaxFrameBytes || len > (uint)maxAggregateBytes)
+        if (len == 0 || len > MaxFrameBytes)
             throw new InvalidDataException($"SSH agent frame length {len} is invalid or exceeds limit.");
+        budget.Consume((int)len, $"SSH agent frame length {len} exceeds exchange byte budget.");
 
         var payload = new byte[len];
         await ReadExactAsync(stream, payload, ct).ConfigureAwait(false);
@@ -385,12 +499,6 @@ internal sealed class OpenSshAgentClient : ISshAgentClient
     {
         WriteUInt32(s, (uint)bytes.Length);
         s.Write(bytes);
-    }
-
-    private static class KnownHostsStoreHelpers
-    {
-        public static bool TryExtractKeyType(ReadOnlySpan<byte> blob, out string keyType) =>
-            AppOwnedKnownHostsStore.TryExtractKeyType(blob, out keyType);
     }
 }
 

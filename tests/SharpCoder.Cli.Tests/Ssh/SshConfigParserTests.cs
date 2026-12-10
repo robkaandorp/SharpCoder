@@ -20,11 +20,11 @@ public sealed class SshConfigParserTests : IDisposable
     }
 
     [Fact]
-    public void Resolve_FirstMatchWinsAndAccumulatesIdentityFilesAndExpandsTokens()
+    public void Resolve_FirstMatchWinsAccumulatesIdentityFilesAndExpandsTokens()
     {
         File.WriteAllText(_configPath, """
             Host prod-* !prod-blocked
-              HostName %n.internal.example
+              HostName %h.internal.example
               User deploy
               Port 2222
               IdentityFile ~/.ssh/id_%r_%h
@@ -35,7 +35,7 @@ public sealed class SshConfigParserTests : IDisposable
             Host *
               User fallback
               Port 2200
-              IdentityFile ~/.ssh/id_default
+              IdentityFile .ssh/id_relative
               StrictHostKeyChecking accept-new
             """);
 
@@ -52,7 +52,8 @@ public sealed class SshConfigParserTests : IDisposable
         Assert.Single(resolved.Warnings);
         Assert.Equal(2, resolved.IdentityFiles.Count);
         Assert.Equal(Path.Combine(_sshDir, "id_deploy_prod-app.internal.example"), resolved.IdentityFiles[0]);
-        Assert.Equal(Path.Combine(_sshDir, "id_default"), resolved.IdentityFiles[1]);
+        // Relative IdentityFile resolves under userHome, NOT process CWD!
+        Assert.Equal(Path.GetFullPath(Path.Combine(_tempDir, ".ssh", "id_relative")), resolved.IdentityFiles[1]);
     }
 
     [Fact]
@@ -85,7 +86,7 @@ public sealed class SshConfigParserTests : IDisposable
 
             Host multikh
               HostName 10.0.0.2
-              UserKnownHostsFile "~/.ssh/kh one" ~/.ssh/kh_two
+              UserKnownHostsFile "~/.ssh/kh one" .ssh/kh_two
             """);
 
         var parser = new SshConfigParser(_configPath, _sshDir, _tempDir);
@@ -100,6 +101,57 @@ public sealed class SshConfigParserTests : IDisposable
             r2.KnownHostsPaths);
     }
 
+    [Fact]
+    public void Resolve_InactiveIncludeDoesNotReactivateAndNestedIncludeRestoresParentScope()
+    {
+        var childA = Path.Combine(_sshDir, "inactive_child.conf");
+        File.WriteAllText(childA, """
+            Host *
+              User hijacked
+              Port 9999
+            """);
+
+        var childB = Path.Combine(_sshDir, "active_child.conf");
+        File.WriteAllText(childB, """
+            Host nonmatching
+              User other
+            """);
+
+        File.WriteAllText(_configPath, """
+            Host other-only
+              Include inactive_child.conf
+
+            Host app
+              HostName 10.0.0.5
+              Include active_child.conf
+              User parent-user-after-include
+            """);
+
+        var parser = new SshConfigParser(_configPath, _sshDir, _tempDir, defaultUserName: "fallback");
+        var resolved = parser.Resolve(SshTargetParser.Parse("app"));
+
+        // Neither inactive_child's Host * nor active_child's Host nonmatching broke parent scope!
+        Assert.Equal("parent-user-after-include", resolved.User);
+        Assert.Equal(22, resolved.Port);
+    }
+
+    [Fact]
+    public void Resolve_DuplicateGlobalKnownHostsFile_FirstMatchWins()
+    {
+        File.WriteAllText(_configPath, """
+            Host prod
+              HostName 10.0.0.8
+              GlobalKnownHostsFile /etc/ssh/ssh_known_hosts
+
+            Host *
+              GlobalKnownHostsFile none
+            """);
+
+        var parser = new SshConfigParser(_configPath, _sshDir, _tempDir);
+        var resolved = parser.Resolve(SshTargetParser.Parse("prod"));
+        Assert.False(resolved.GlobalKnownHostsDisabled);
+    }
+
     [Theory]
     [InlineData("ProxyJump bastion")]
     [InlineData("ProxyCommand ssh -W %h:%p bastion")]
@@ -107,6 +159,7 @@ public sealed class SshConfigParserTests : IDisposable
     [InlineData("RevokedHostKeys ~/.ssh/revoked")]
     [InlineData("HostKeyAlias canonical.example")]
     [InlineData("CanonicalizeHostname yes")]
+    [InlineData("CheckHostIP yes")]
     [InlineData("CheckHostIP no")]
     [InlineData("VerifyHostKeyDNS yes")]
     [InlineData("ForwardAgent yes")]
@@ -117,6 +170,7 @@ public sealed class SshConfigParserTests : IDisposable
     [InlineData("IdentityAgent none")]
     [InlineData("PasswordAuthentication no")]
     [InlineData("GlobalKnownHostsFile /tmp/custom_known_hosts")]
+    [InlineData("GlobalKnownHostsFile none /etc/ssh/ssh_known_hosts")]
     [InlineData("PermitLocalCommand yes")]
     public void Resolve_UnsupportedSecurityDirectiveOnMatchedHost_FailsClosed(string directiveLine)
     {
@@ -128,6 +182,34 @@ public sealed class SshConfigParserTests : IDisposable
 
         var parser = new SshConfigParser(_configPath, _sshDir, _tempDir);
         Assert.Throws<InvalidOperationException>(() => parser.Resolve(SshTargetParser.Parse("target")));
+    }
+
+    [Theory]
+    [InlineData("Port 22 2222")]
+    [InlineData("User \"unterminated")]
+    [InlineData("HostName %z.example")]
+    [InlineData("HostName trailing%")]
+    [InlineData("IdentityFile ~//etc/passwd")]
+    public void Resolve_MalformedArityQuotesTokensOrTildeRooted_FailsClosed(string directiveLine)
+    {
+        File.WriteAllText(_configPath, $"""
+            Host target
+              {directiveLine}
+            """);
+
+        var parser = new SshConfigParser(_configPath, _sshDir, _tempDir);
+        Assert.Throws<InvalidOperationException>(() => parser.Resolve(SshTargetParser.Parse("target")));
+    }
+
+    [Fact]
+    public void Resolve_IncludeEscapingSshDirectory_FailsClosed()
+    {
+        var outside = Path.Combine(_tempDir, "outside.conf");
+        File.WriteAllText(outside, "User evil\n");
+        File.WriteAllText(_configPath, "Include ../outside.conf\n");
+
+        var parser = new SshConfigParser(_configPath, _sshDir, _tempDir);
+        Assert.Throws<InvalidOperationException>(() => parser.Resolve(SshTargetParser.Parse("any")));
     }
 
     [Fact]
@@ -157,7 +239,7 @@ public sealed class SshConfigParserTests : IDisposable
     }
 
     [Fact]
-    public void ListAliases_ExcludesWildcardsAndFlagsUnsupportedDirectives()
+    public void ListAliases_ExcludesWildcardsAndSanitizesUnsupportedDirectives()
     {
         File.WriteAllText(_configPath, """
             Host *

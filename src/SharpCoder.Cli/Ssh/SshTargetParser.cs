@@ -6,24 +6,35 @@ namespace SharpCoder.Cli;
 /// <summary>
 /// Parses and validates user-supplied SSH connection targets (<c>alias</c>, <c>user@host</c>,
 /// <c>host:port</c>, <c>user@[ipv6]:port</c>, <c>ssh://[user@]host[:port]</c>) while rejecting
-/// option injection, control/bidi characters, and inline passwords in <c>ssh://</c> URLs.
+/// option injection, raw control/bidi characters, known_hosts pattern syntax, and inline passwords
+/// in <c>ssh://</c> URLs.
 /// </summary>
 internal static class SshTargetParser
 {
     public const string InlinePasswordError =
         "Inline passwords in ssh:// URLs are not allowed — omit the password and enter it at the masked prompt.";
 
+    private static readonly char[] DisallowedHostChars = ['/', '\\', '*', '?', '!', ',', '#', '@', '[', ']'];
+
     public static SshTarget Parse(string? rawTarget, int? portOverride = null)
     {
         if (portOverride is { } po && (po < 1 || po > 65535))
             throw new ArgumentException($"Invalid SSH port '{po}'; expected 1..65535.");
 
-        if (string.IsNullOrWhiteSpace(rawTarget))
+        if (string.IsNullOrEmpty(rawTarget))
             throw new ArgumentException("SSH target cannot be empty.");
 
-        var input = rawTarget.Trim();
-        if (TerminalSanitizer.ContainsControlOrBidi(input) || input.Any(char.IsWhiteSpace))
-            throw new ArgumentException("SSH target contains whitespace or disallowed control characters.");
+        // Reject raw control / bidi / line-separator characters BEFORE trimming so boundary
+        // \r, \n, \t, or invisible format characters are never silently accepted.
+        if (TerminalSanitizer.ContainsControlOrBidi(rawTarget))
+            throw new ArgumentException("SSH target contains disallowed control or invisible characters.");
+
+        var input = rawTarget.Trim(' ');
+        if (input.Length == 0)
+            throw new ArgumentException("SSH target cannot be empty.");
+
+        if (input.Any(char.IsWhiteSpace))
+            throw new ArgumentException("SSH target contains whitespace.");
 
         if (input.StartsWith("ssh://", StringComparison.OrdinalIgnoreCase))
             return ParseUri(input, portOverride);
@@ -60,7 +71,6 @@ internal static class SshTargetParser
         if (string.IsNullOrEmpty(rest))
             throw new ArgumentException("SSH URI is missing a host.");
 
-        // Reject query/fragment/path (other than optional single trailing '/')
         var slashIdx = rest.IndexOf('/', StringComparison.Ordinal);
         if (slashIdx >= 0)
         {
@@ -71,7 +81,6 @@ internal static class SshTargetParser
         if (rest.IndexOfAny(['?', '#']) >= 0)
             throw new ArgumentException("ssh:// URIs must not include a query or fragment.");
 
-        // Percent-encoded characters can smuggle controls or userinfo delimiters
         if (rest.Contains('%', StringComparison.Ordinal))
             throw new ArgumentException("Percent-encoded sequences are not supported in ssh:// targets.");
 
@@ -84,7 +93,6 @@ internal static class SshTargetParser
                 throw new ArgumentException("SSH URI may contain at most one '@' separator.");
 
             var userInfo = rest[..atIdx];
-            // Never echo userinfo in case a password was included!
             if (userInfo.Contains(':', StringComparison.Ordinal))
                 throw new ArgumentException(InlinePasswordError);
             user = userInfo;
@@ -137,7 +145,6 @@ internal static class SshTargetParser
         var lastColon = hostPart.LastIndexOf(':', StringComparison.Ordinal);
         if (firstColon != lastColon)
         {
-            // Multiple colons: allow bare IPv6 literal without port, otherwise reject
             if (IPAddress.TryParse(hostPart, out var parsedV6) && parsedV6.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
                 return (parsedV6.ToString(), null);
             throw new ArgumentException("Wrap IPv6 addresses in brackets like '[::1]:2222' when specifying a port.");
@@ -151,20 +158,32 @@ internal static class SshTargetParser
     private static int ParsePort(string text)
     {
         if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port < 1 || port > 65535)
-            throw new ArgumentException($"Invalid SSH port '{text}'; expected 1..65535.");
+            throw new ArgumentException($"Invalid SSH port '{TerminalSanitizer.SanitizeSingleLine(text, 16)}'; expected 1..65535.");
         return port;
     }
 
+    /// <summary>
+    /// Validates a literal SSH hostname or IP address (also ensuring it cannot inject
+    /// <c>known_hosts</c> wildcard/negation/list/comment syntax when persisted as a pin).
+    /// </summary>
     internal static void ValidateHost(string host)
     {
         if (string.IsNullOrWhiteSpace(host))
             throw new ArgumentException("SSH host cannot be empty.");
         if (host.StartsWith('-'))
             throw new ArgumentException("SSH host must not start with '-'.");
+        if (host.StartsWith("|1|", StringComparison.Ordinal))
+            throw new ArgumentException("SSH host must not use hashed known_hosts syntax.");
         if (TerminalSanitizer.ContainsControlOrBidi(host) || host.Any(char.IsWhiteSpace))
             throw new ArgumentException("SSH host contains disallowed characters.");
-        if (host.IndexOfAny(['/', '\\']) >= 0)
-            throw new ArgumentException("SSH host contains invalid path separators.");
+        if (host.IndexOfAny(DisallowedHostChars) >= 0)
+            throw new ArgumentException("SSH host contains invalid characters.");
+
+        if (host.Contains(':', StringComparison.Ordinal))
+        {
+            if (!IPAddress.TryParse(host, out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                throw new ArgumentException("SSH host contains ':' but is not a valid IPv6 address.");
+        }
     }
 
     internal static void ValidateUser(string user)

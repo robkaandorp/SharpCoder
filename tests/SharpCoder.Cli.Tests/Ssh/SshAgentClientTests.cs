@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace SharpCoder.Cli.Tests.Ssh;
@@ -44,17 +43,25 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         s.Write(data);
     }
 
+    private static byte[] FramePayload(byte[] payload)
+    {
+        var frame = new byte[4 + payload.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)payload.Length);
+        payload.CopyTo(frame.AsSpan(4));
+        return frame;
+    }
+
     [Fact]
-    public async Task QueryAndSign_SupportsEd25519EcdsaRsaSha2OnlyAndSkipsHardwareKeys()
+    public async Task QueryAndSign_SupportsEd25519EcdsaAndBothRsaSha2FlagsWithoutSha1Fallback()
     {
         if (OperatingSystem.IsWindows())
-            return; // Unix domain socket test runs on Unix; Windows named pipe is covered separately.
+            return;
 
         var edBlob = MakeSshKeyBlob("ssh-ed25519");
         var ecdsa521Blob = MakeSshKeyBlob("ecdsa-sha2-nistp521");
         var rsaBlob = MakeSshKeyBlob("ssh-rsa");
         var skBlob = MakeSshKeyBlob("sk-ssh-ed25519@openssh.com");
-        uint observedRsaFlags = 0;
+        var observedFlags = new List<uint>();
 
         using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         listener.Bind(new UnixDomainSocketEndPoint(_sockPath));
@@ -63,7 +70,7 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var serverTask = Task.Run(async () =>
         {
-            for (var i = 0; i < 2; i++)
+            for (var i = 0; i < 3; i++)
             {
                 using var conn = await listener.AcceptAsync(cts.Token);
                 using var stream = new NetworkStream(conn, ownsSocket: false);
@@ -94,20 +101,18 @@ public sealed class SshAgentClientTests : IAsyncDisposable
                     off += 4 + kl;
                     var dl = (int)BinaryPrimitives.ReadUInt32BigEndian(req.AsSpan(off, 4));
                     off += 4 + dl;
-                    observedRsaFlags = BinaryPrimitives.ReadUInt32BigEndian(req.AsSpan(off, 4));
+                    var flags = BinaryPrimitives.ReadUInt32BigEndian(req.AsSpan(off, 4));
+                    observedFlags.Add(flags);
+                    var algoName = flags == 0x04u ? "rsa-sha2-512" : "rsa-sha2-256";
 
                     using var sigBlob = new MemoryStream();
-                    WriteBytes(sigBlob, Encoding.ASCII.GetBytes("rsa-sha2-512"));
+                    WriteBytes(sigBlob, Encoding.ASCII.GetBytes(algoName));
                     WriteBytes(sigBlob, [9, 8, 7]);
                     resp.WriteByte(14);
                     WriteBytes(resp, sigBlob.ToArray());
                 }
 
-                var payload = resp.ToArray();
-                var frame = new byte[4 + payload.Length];
-                BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)payload.Length);
-                payload.CopyTo(frame.AsSpan(4));
-                await stream.WriteAsync(frame, cts.Token);
+                await stream.WriteAsync(FramePayload(resp.ToArray()), cts.Token);
             }
         }, cts.Token);
 
@@ -118,69 +123,127 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         Assert.True(query.HasUnsupportedHardwareKeys);
         Assert.Equal(3, query.Identities.Count);
 
-        var source = client.BuildKeySource(query.Identities, identitiesOnly: false, []);
+        var source = client.BuildKeySource(query.Identities, identitiesOnly: false, [], cts.Token);
         Assert.NotNull(source);
         var algos = source!.HostKeyAlgorithms.Select(a => a.Name).ToArray();
         Assert.Equal(["ssh-ed25519", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"], algos);
-        Assert.DoesNotContain("ssh-rsa", algos); // No SHA-1 ssh-rsa fallback!
+        Assert.DoesNotContain("ssh-rsa", algos);
 
-        var rsa512 = source.HostKeyAlgorithms.First(a => a.Name == "rsa-sha2-512");
-        var sig = rsa512.Sign([1, 2, 3]);
-        Assert.NotEmpty(sig);
-        Assert.Equal(0x04u, observedRsaFlags);
+        Assert.NotEmpty(source.HostKeyAlgorithms.First(a => a.Name == "rsa-sha2-512").Sign([1, 2, 3]));
+        Assert.NotEmpty(source.HostKeyAlgorithms.First(a => a.Name == "rsa-sha2-256").Sign([1, 2, 3]));
+        Assert.Equal([0x04u, 0x02u], observedFlags);
 
         await serverTask;
     }
 
     [Fact]
-    public void BuildKeySource_IdentitiesOnlyYes_FailsClosedWhenPubMissingOrUnmatched()
+    public void BuildKeySource_IdentitiesOnlyYes_StrictlyValidatesPubFileAndFailsClosed()
     {
         var edBlob = MakeSshKeyBlob("ssh-ed25519", [1, 1, 1, 1]);
         var otherBlob = MakeSshKeyBlob("ssh-ed25519", [2, 2, 2, 2]);
         var identities = new[] { new SshAgentIdentity("ssh-ed25519", edBlob, "agent-key") };
         var client = new OpenSshAgentClient(null);
 
-        // No .pub file -> fail closed (null, never falls back to all agent keys)
-        Assert.Null(client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "missing_key")]));
+        // Missing .pub -> fail closed
+        var ct = TestContext.Current.CancellationToken;
+        Assert.Null(client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "missing")], ct));
 
-        // Mismatched .pub file -> fail closed
-        var otherPub = Path.Combine(_tempDir, "other.pub");
-        File.WriteAllText(otherPub, $"ssh-ed25519 {Convert.ToBase64String(otherBlob)} other\n");
-        Assert.Null(client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "other")]));
+        // Declared type mismatch (ssh-rsa header with ssh-ed25519 blob) -> fail closed
+        var badTypePub = Path.Combine(_tempDir, "badtype.pub");
+        File.WriteAllText(badTypePub, $"ssh-rsa {Convert.ToBase64String(edBlob)} bad\n");
+        Assert.Null(client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "badtype")], ct));
 
-        // Matching .pub file -> returns only that identity
+        // Multi-key corrupt .pub -> fail closed (no partial acceptance!)
+        var multiPub = Path.Combine(_tempDir, "multi.pub");
+        File.WriteAllText(multiPub,
+            $"ssh-ed25519 {Convert.ToBase64String(edBlob)} one\n" +
+            $"ssh-ed25519 {Convert.ToBase64String(otherBlob)} two\n");
+        Assert.Null(client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "multi")], ct));
+
+        // Valid single matching .pub -> allowed
         var matchPub = Path.Combine(_tempDir, "match.pub");
         File.WriteAllText(matchPub, $"ssh-ed25519 {Convert.ToBase64String(edBlob)} match\n");
-        var source = client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "match")]);
+        var source = client.BuildKeySource(identities, identitiesOnly: true, [Path.Combine(_tempDir, "match")], ct);
         Assert.NotNull(source);
         Assert.Single(source!.HostKeyAlgorithms);
     }
 
     [Fact]
-    public void Sign_RejectsMismatchedSignatureAlgorithmFromAgent()
+    public async Task QueryIdentities_HandlesAgentFailureFragmentedRepliesAndRelativeSocketPath()
     {
-        var client = new OpenSshAgentClient("unused", _ =>
+        // Relative socket path must be rejected (not connected)
+        var relClient = new OpenSshAgentClient("relative/agent.sock");
+        var relRes = await relClient.QueryIdentitiesAsync(TestContext.Current.CancellationToken);
+        Assert.False(relRes.AgentReachable);
+
+        // SSH_AGENT_FAILURE (5) -> AgentReachable=true, empty identities, diagnostic set
+        var failClient = new OpenSshAgentClient(null, _ => Task.FromResult<Stream>(
+            new FragmentedResponseStream(FramePayload([5]), maxChunk: 1)));
+        var failRes = await failClient.QueryIdentitiesAsync(TestContext.Current.CancellationToken);
+        Assert.True(failRes.AgentReachable);
+        Assert.Empty(failRes.Identities);
+        Assert.NotNull(failRes.Diagnostic);
+
+        // Fragmented valid reply (1 byte per ReadAsync) succeeds cleanly
+        var edBlob = MakeSshKeyBlob("ssh-ed25519", [7, 7, 7, 7]);
+        using var resp = new MemoryStream();
+        resp.WriteByte(12);
+        WriteUInt32(resp, 1);
+        WriteBytes(resp, edBlob);
+        WriteBytes(resp, "frag"u8.ToArray());
+        var fragClient = new OpenSshAgentClient(null, _ => Task.FromResult<Stream>(
+            new FragmentedResponseStream(FramePayload(resp.ToArray()), maxChunk: 1)));
+        var fragRes = await fragClient.QueryIdentitiesAsync(TestContext.Current.CancellationToken);
+        Assert.True(fragRes.AgentReachable);
+        Assert.Single(fragRes.Identities);
+    }
+
+    [Fact]
+    public void Sign_RejectsMismatchedAlgorithmOversizedPayloadAndHonorsCallerCancellation()
+    {
+        // Mismatched algorithm returned by agent
+        var badAlgoClient = new OpenSshAgentClient(null, _ =>
         {
             using var sigBlob = new MemoryStream();
-            WriteBytes(sigBlob, Encoding.ASCII.GetBytes("ssh-rsa")); // weak/wrong algo returned
+            WriteBytes(sigBlob, Encoding.ASCII.GetBytes("ssh-rsa"));
             WriteBytes(sigBlob, [1, 2, 3]);
             using var resp = new MemoryStream();
             resp.WriteByte(14);
             WriteBytes(resp, sigBlob.ToArray());
-            var payload = resp.ToArray();
-            var frame = new byte[4 + payload.Length];
-            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)payload.Length);
-            payload.CopyTo(frame.AsSpan(4));
-            return Task.FromResult<Stream>(new ReadResponseWriteSinkStream(frame));
+            return Task.FromResult<Stream>(new FragmentedResponseStream(FramePayload(resp.ToArray()), maxChunk: 64));
         });
 
+        var ct = TestContext.Current.CancellationToken;
         var rsaBlob = MakeSshKeyBlob("ssh-rsa");
-        var source = client.BuildKeySource([new SshAgentIdentity("ssh-rsa", rsaBlob, "k")], false, []);
+        var source = badAlgoClient.BuildKeySource([new SshAgentIdentity("ssh-rsa", rsaBlob, "k")], false, [], ct);
         var rsa512 = source!.HostKeyAlgorithms.First(a => a.Name == "rsa-sha2-512");
         Assert.Throws<Renci.SshNet.Common.SshAuthenticationException>(() => rsa512.Sign([1, 2, 3]));
+
+        // Oversized sign request rejected BEFORE calling connector
+        var connectorCalled = false;
+        var budgetClient = new OpenSshAgentClient(null, _ =>
+        {
+            connectorCalled = true;
+            throw new InvalidOperationException("Should not connect");
+        });
+        var budgetSource = budgetClient.BuildKeySource([new SshAgentIdentity("ssh-rsa", rsaBlob, "k")], false, [], ct);
+        Assert.Throws<Renci.SshNet.Common.SshAuthenticationException>(() =>
+            budgetSource!.HostKeyAlgorithms.First().Sign(new byte[OpenSshAgentClient.MaxExchangeBytes]));
+        Assert.False(connectorCalled);
+
+        // Pre-cancelled caller token cancels signing cleanly
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var cancelClient = new OpenSshAgentClient(null, ct =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult<Stream>(Stream.Null);
+        });
+        var cancelSource = cancelClient.BuildKeySource([new SshAgentIdentity("ssh-rsa", rsaBlob, "k")], false, [], cts.Token);
+        Assert.ThrowsAny<OperationCanceledException>(() => cancelSource!.HostKeyAlgorithms.First().Sign([1, 2, 3]));
     }
 
-    private sealed class ReadResponseWriteSinkStream(byte[] readPayload) : Stream
+    private sealed class FragmentedResponseStream(byte[] readPayload, int maxChunk) : Stream
     {
         private int _pos;
         public override bool CanRead => true;
@@ -192,7 +255,7 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public override int Read(byte[] buffer, int offset, int count)
         {
-            var n = Math.Min(count, readPayload.Length - _pos);
+            var n = Math.Min(Math.Min(count, maxChunk), readPayload.Length - _pos);
             if (n <= 0) return 0;
             Array.Copy(readPayload, _pos, buffer, offset, n);
             _pos += n;
@@ -200,7 +263,7 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         }
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            var n = Math.Min(buffer.Length, readPayload.Length - _pos);
+            var n = Math.Min(Math.Min(buffer.Length, maxChunk), readPayload.Length - _pos);
             if (n <= 0) return ValueTask.FromResult(0);
             readPayload.AsSpan(_pos, n).CopyTo(buffer.Span);
             _pos += n;
@@ -210,14 +273,5 @@ public sealed class SshAgentClientTests : IAsyncDisposable
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) { }
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
-    }
-
-    [Fact]
-    public async Task QueryIdentities_UnreachableOrMissingSocket_ReturnsGracefully()
-    {
-        var client = new OpenSshAgentClient(Path.Combine(_tempDir, "does-not-exist.sock"));
-        var res = await client.QueryIdentitiesAsync(TestContext.Current.CancellationToken);
-        Assert.False(res.AgentReachable);
-        Assert.Empty(res.Identities);
     }
 }

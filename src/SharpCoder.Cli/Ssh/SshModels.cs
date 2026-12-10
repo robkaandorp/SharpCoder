@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Security.Cryptography;
 
 namespace SharpCoder.Cli;
@@ -33,15 +34,18 @@ internal enum SshStrictHostKeyChecking
     ClampedFromPermissive,
 }
 
-/// <summary>Outcome of evaluating a server host key against trust sources.</summary>
+/// <summary>
+/// Outcome of evaluating a server host key against trust sources. Zero value is non-trusting
+/// (<see cref="Unknown"/>) so a default-initialized outcome can never authorize a key.
+/// </summary>
 internal enum KnownHostsOutcome
 {
-    Trusted,
-    Mismatch,
-    Revoked,
-    Unsupported,
-    StoreFailure,
-    Unknown,
+    Unknown = 0,
+    StoreFailure = 1,
+    Unsupported = 2,
+    Revoked = 3,
+    Mismatch = 4,
+    Trusted = 5,
 }
 
 /// <summary>Side-effect classification for SSH tool authorization.</summary>
@@ -115,16 +119,41 @@ internal sealed record SshHostAliasEntry(
     string? UnsupportedDirective,
     string? UnsupportedReason);
 
-/// <summary>Immutable host-key pin bound to one SSH connection generation.</summary>
+/// <summary>
+/// Truly immutable host-key pin bound to one canonical endpoint and SSH connection generation.
+/// Key bytes are copied into an <see cref="ImmutableArray{T}"/> so callers cannot mutate the pin.
+/// </summary>
 internal sealed record SshPinnedHostKey(
+    string CanonicalHost,
+    int Port,
     string KeyType,
-    byte[] PublicKeyBlob,
+    ImmutableArray<byte> PublicKeyBlob,
     string FingerprintSha256)
 {
-    public bool Matches(string keyType, ReadOnlySpan<byte> keyBlob) =>
-        string.Equals(KeyType, keyType, StringComparison.Ordinal) &&
-        PublicKeyBlob.Length == keyBlob.Length &&
-        CryptographicOperations.FixedTimeEquals(PublicKeyBlob, keyBlob);
+    public static SshPinnedHostKey Create(
+        string host,
+        int port,
+        string keyType,
+        ReadOnlySpan<byte> publicKeyBlob)
+    {
+        var canonical = AppOwnedKnownHostsStore.NormalizeCanonicalHost(host);
+        var copy = ImmutableArray.Create(publicKeyBlob);
+        var fp = AppOwnedKnownHostsStore.ComputeFingerprintSha256(publicKeyBlob);
+        return new SshPinnedHostKey(canonical, port, keyType, copy, fp);
+    }
+
+    public bool Matches(string host, int port, string keyType, ReadOnlySpan<byte> keyBlob)
+    {
+        if (Port != port)
+            return false;
+        if (!string.Equals(CanonicalHost, AppOwnedKnownHostsStore.NormalizeCanonicalHost(host), StringComparison.Ordinal))
+            return false;
+        if (!string.Equals(KeyType, keyType, StringComparison.Ordinal))
+            return false;
+        var pinnedSpan = PublicKeyBlob.AsSpan();
+        return pinnedSpan.Length == keyBlob.Length &&
+               CryptographicOperations.FixedTimeEquals(pinnedSpan, keyBlob);
+    }
 }
 
 /// <summary>Host-key details presented during handshake verification or mismatch reporting.</summary>
@@ -134,7 +163,7 @@ internal sealed record SshHostKeyInfo(
     int Port,
     string KeyType,
     string KeyAlgorithm,
-    byte[] PublicKeyBlob,
+    ImmutableArray<byte> PublicKeyBlob,
     int KeyLengthBits,
     string FingerprintSha256,
     string? ConflictSource = null,

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 
@@ -5,13 +6,13 @@ namespace SharpCoder.Cli;
 
 /// <summary>
 /// Sanitizes untrusted remote SSH strings before terminal rendering or persistence, and provides
-/// lossless visible-escape formatting for mandatory human command-approval previews.
+/// unambiguous visible-escape formatting for mandatory human command-approval previews.
 /// </summary>
 internal static class TerminalSanitizer
 {
     /// <summary>
-    /// Strips C0/C1 control characters, ANSI CSI/OSC/DCS/APC/PM/SOS sequences, and Unicode
-    /// bidirectional / directional-override spoofing characters for safe display or log previews.
+    /// Strips C0/C1 control characters, 7-bit and 8-bit ANSI CSI/OSC/DCS/APC/PM/SOS sequences,
+    /// Unicode line/paragraph separators, and Unicode bidirectional/format spoofing characters.
     /// </summary>
     public static string SanitizeForDisplay(string? text, bool preserveNewlines = false)
     {
@@ -26,7 +27,7 @@ internal static class TerminalSanitizer
 
             if (c == '\x1b')
             {
-                i = SkipAnsiEscapeSequence(text, i);
+                i = Skip7BitEscapeSequence(text, i);
                 continue;
             }
 
@@ -36,18 +37,17 @@ internal static class TerminalSanitizer
                 continue;
             }
 
-            if (c is '\r' or '\n')
+            if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f') // C1 DCS / SOS / OSC / PM / APC
             {
-                if (preserveNewlines)
-                {
-                    if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                        i++;
-                    sb.Append('\n');
-                }
-                else
-                {
-                    sb.Append(' ');
-                }
+                i = SkipControlStringBody(text, i + 1, allowBelTerminator: c == '\x9d');
+                continue;
+            }
+
+            if (c is '\r' or '\n' or '\u2028' or '\u2029')
+            {
+                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                    i++;
+                sb.Append(preserveNewlines ? '\n' : ' ');
                 i++;
                 continue;
             }
@@ -59,15 +59,14 @@ internal static class TerminalSanitizer
                 continue;
             }
 
-            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) == System.Buffers.OperationStatus.Done)
+            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) == OperationStatus.Done)
             {
-                if (!IsControlOrBidi(rune))
+                if (!IsControlOrInvisibleFormat(rune))
                     sb.Append(text, i, consumed);
                 i += consumed;
             }
             else
             {
-                // Skip lone surrogate
                 i++;
             }
         }
@@ -75,7 +74,10 @@ internal static class TerminalSanitizer
         return sb.ToString();
     }
 
-    /// <summary>Sanitizes to a single line and clips cleanly to <paramref name="maxChars"/>.</summary>
+    /// <summary>
+    /// Sanitizes to a single line and clips cleanly to at most <paramref name="maxChars"/> UTF-16
+    /// code units without ever splitting a surrogate pair.
+    /// </summary>
     public static string SanitizeSingleLine(string? text, int maxChars)
     {
         if (maxChars <= 0)
@@ -83,14 +85,23 @@ internal static class TerminalSanitizer
         var cleaned = SanitizeForDisplay(text, preserveNewlines: false).Trim();
         if (cleaned.Length <= maxChars)
             return cleaned;
-        return maxChars <= 1 ? "…" : string.Concat(cleaned.AsSpan(0, maxChars - 1), "…");
+        if (maxChars == 1)
+            return "…";
+
+        var limit = maxChars - 1;
+        if (limit > 0 && char.IsHighSurrogate(cleaned[limit - 1]))
+            limit--;
+        return string.Concat(cleaned.AsSpan(0, limit), "…");
     }
 
     /// <summary>
     /// Formats a command or argument string for mandatory human approval without silently
-    /// stripping control characters: LF is preserved for multi-line layout, while CR, TAB, ESC,
-    /// other C0/C1 controls, and Unicode bidi overrides are rendered visibly (for example
-    /// <c>\x1b</c>, <c>\r</c>, <c>\u202e</c>) so what the user sees matches what executes.
+    /// stripping control characters. When <paramref name="text"/> contains no controls, line
+    /// separators, or invisible format characters, it is returned unchanged with
+    /// <paramref name="hadControlsOrBidi"/> set to <see langword="false"/>. When any such
+    /// character is present, literal backslashes are escaped as <c>\\</c> and every control /
+    /// invisible / line-separator character (except LF) is rendered visibly (<c>\x1b</c>,
+    /// <c>\r</c>, <c>\t</c>, <c>\u202e</c>, etc.) so the preview is unambiguous and lossless.
     /// </summary>
     public static string RenderVisibleEscapes(string? text, out bool hadControlsOrBidi)
     {
@@ -98,8 +109,30 @@ internal static class TerminalSanitizer
         if (string.IsNullOrEmpty(text))
             return string.Empty;
 
-        var sb = new StringBuilder(text.Length);
+        // First scan to see if any non-LF control/invisible character or invalid surrogate exists.
         var i = 0;
+        while (i < text.Length)
+        {
+            if (text[i] == '\n')
+            {
+                i++;
+                continue;
+            }
+            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) != OperationStatus.Done ||
+                IsControlOrInvisibleFormat(rune) ||
+                rune.Value is 0x2028 or 0x2029)
+            {
+                hadControlsOrBidi = true;
+                break;
+            }
+            i += consumed;
+        }
+
+        if (!hadControlsOrBidi)
+            return text;
+
+        var sb = new StringBuilder(text.Length + 16);
+        i = 0;
         while (i < text.Length)
         {
             var c = text[i];
@@ -110,22 +143,25 @@ internal static class TerminalSanitizer
                 continue;
             }
 
-            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) == System.Buffers.OperationStatus.Done)
+            if (c == '\\')
             {
-                if (IsControlOrBidi(rune))
-                {
-                    hadControlsOrBidi = true;
+                // Escape literal backslashes whenever visible-escape mode is active so literal
+                // "\x1b" renders as "\\x1b" and is unmistakable from a real ESC byte ("\x1b").
+                sb.Append("\\\\");
+                i++;
+                continue;
+            }
+
+            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) == OperationStatus.Done)
+            {
+                if (IsControlOrInvisibleFormat(rune) || rune.Value is 0x2028 or 0x2029)
                     AppendVisibleEscape(sb, rune);
-                }
                 else
-                {
                     sb.Append(text, i, consumed);
-                }
                 i += consumed;
             }
             else
             {
-                hadControlsOrBidi = true;
                 sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                 i++;
             }
@@ -134,7 +170,10 @@ internal static class TerminalSanitizer
         return sb.ToString();
     }
 
-    /// <summary>Returns true if <paramref name="text"/> contains any C0/C1 control or bidi-spoofing character.</summary>
+    /// <summary>
+    /// Returns true if <paramref name="text"/> contains any C0/C1 control, Unicode line/paragraph
+    /// separator, invisible format/bidi spoofing character, or lone UTF-16 surrogate.
+    /// </summary>
     public static bool ContainsControlOrBidi(string? text)
     {
         if (string.IsNullOrEmpty(text))
@@ -143,29 +182,23 @@ internal static class TerminalSanitizer
         var i = 0;
         while (i < text.Length)
         {
-            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) != System.Buffers.OperationStatus.Done)
+            if (Rune.DecodeFromUtf16(text.AsSpan(i), out var rune, out var consumed) != OperationStatus.Done)
                 return true;
-            if (IsControlOrBidi(rune))
+            if (IsControlOrInvisibleFormat(rune) || rune.Value is 0x2028 or 0x2029)
                 return true;
             i += consumed;
         }
         return false;
     }
 
-    private static bool IsControlOrBidi(Rune rune)
+    private static bool IsControlOrInvisibleFormat(Rune rune)
     {
         var v = rune.Value;
         if (v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F))
             return true;
 
-        // Unicode bidirectional formatting / override / isolate spoofing characters
-        if ((v >= 0x202A && v <= 0x202E) ||
-            (v >= 0x2066 && v <= 0x2069) ||
-            v is 0x200E or 0x200F or 0x061C)
-            return true;
-
-        // Zero-width / directional format characters often abused in spoofing
-        if (v is 0x200B or 0x200C or 0x200D or 0xFEFF)
+        var cat = Rune.GetUnicodeCategory(rune);
+        if (cat is UnicodeCategory.Control or UnicodeCategory.Format)
             return true;
 
         return false;
@@ -189,35 +222,39 @@ internal static class TerminalSanitizer
         }
     }
 
-    private static int SkipAnsiEscapeSequence(string s, int escIndex)
+    private static int Skip7BitEscapeSequence(string s, int escIndex)
     {
         var i = escIndex + 1;
         if (i >= s.Length)
             return i;
 
         var next = s[i];
-        if (next == '[') // CSI: ESC [ ... final byte 0x40..0x7E
+        if (next == '[') // CSI
             return SkipCsiBody(s, i + 1);
 
-        if (next is ']' or 'P' or 'X' or '^' or '_') // OSC / DCS / SOS / PM / APC terminated by BEL or ST (ESC \)
-        {
-            i++;
-            while (i < s.Length)
-            {
-                if (s[i] == '\x07')
-                    return i + 1;
-                if (s[i] == '\x1b' && i + 1 < s.Length && s[i + 1] == '\\')
-                    return i + 2;
-                i++;
-            }
-            return i;
-        }
+        if (next is ']' or 'P' or 'X' or '^' or '_') // OSC / DCS / SOS / PM / APC
+            return SkipControlStringBody(s, i + 1, allowBelTerminator: next == ']');
 
-        // Two-character or Fe/Fp/nF escape: skip intermediate bytes 0x20..0x2F and one final byte 0x30..0x7E
         while (i < s.Length && s[i] >= 0x20 && s[i] <= 0x2F)
             i++;
         if (i < s.Length && s[i] >= 0x30 && s[i] <= 0x7E)
             i++;
+        return i;
+    }
+
+    private static int SkipControlStringBody(string s, int start, bool allowBelTerminator)
+    {
+        var i = start;
+        while (i < s.Length)
+        {
+            if (allowBelTerminator && s[i] == '\x07')
+                return i + 1;
+            if (s[i] == '\x9c') // C1 ST
+                return i + 1;
+            if (s[i] == '\x1b' && i + 1 < s.Length && s[i + 1] == '\\') // 7-bit ST
+                return i + 2;
+            i++;
+        }
         return i;
     }
 
