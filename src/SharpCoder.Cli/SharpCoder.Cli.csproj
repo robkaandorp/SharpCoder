@@ -31,6 +31,7 @@
   <ItemGroup>
     <PackageReference Include="Markdig" />
     <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="SSH.NET" />
     <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 

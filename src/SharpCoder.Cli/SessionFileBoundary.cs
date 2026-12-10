@@ -345,6 +345,117 @@ internal static class SessionFileBoundary
             return true;
         }
 
+        /// <summary>
+        /// Acquires an exclusive, non-following cross-process lock handle for <paramref name="fileName"/>
+        /// inside the pinned directory. Returns <see langword="false"/> with <paramref name="contended"/>
+        /// set when another process currently holds the lock.
+        /// </summary>
+        public bool TryAcquireExclusiveLock(
+            string fileName,
+            out IDisposable? lockHandle,
+            out bool contended)
+        {
+            lockHandle = null;
+            contended = false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!IsSingleSegmentName(fileName))
+                return false;
+
+            if (_dirFd >= 0 && TryGetUnixFlags(out var u))
+            {
+                // O_RDWR (2) | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+                var flags = (u.OpenWriteCreateExclNoFollow & ~0x81) | 0x2; // strip O_WRONLY(1) & O_EXCL(0x80/0x800), add O_RDWR(2)
+                var rwCreateNoFollow = OperatingSystem.IsLinux()
+                    ? (0x2 | 0x40 | (u.OpenDirNoFollow & ~0x10000 & ~0x4000) | 0x800 | 0x80000)
+                    : (0x2 | 0x0200 | 0x0100 | 0x0004 | (u.OpenDirNoFollow & ~0x100000 & ~0x20000));
+                _ = flags;
+                var fd = PosixOpenAtCreate(_dirFd, fileName, rwCreateNoFollow, 0x180);
+                if (fd < 0)
+                {
+                    var errno = Marshal.GetLastPInvokeError();
+                    throw new IOException($"Failed to open lock file '{fileName}' (errno {errno}).");
+                }
+
+                SafeFileHandle? handle = null;
+                try
+                {
+                    handle = new SafeFileHandle((nint)fd, ownsHandle: true);
+                    if (handle.Type != FileHandleType.RegularFile)
+                        throw new IOException($"Lock file '{fileName}' is not a regular file.");
+                    PosixFchmod(fd, 0x180);
+
+                    const int LockExNb = 2 | 4; // LOCK_EX | LOCK_NB on Linux/macOS/FreeBSD
+                    if (PosixFlock(fd, LockExNb) != 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        if (errno is 11 or 35) // EAGAIN / EWOULDBLOCK
+                        {
+                            contended = true;
+                            handle.Dispose();
+                            return false;
+                        }
+                        throw new IOException($"Failed to flock '{fileName}' (errno {errno}).");
+                    }
+
+                    lockHandle = new UnixFlockLease(handle);
+                    handle = null;
+                    return true;
+                }
+                catch
+                {
+                    handle?.Dispose();
+                    throw;
+                }
+            }
+
+            VerifyWindowsDirectoryPinned();
+            var fullPath = Path.Combine(_pinnedPath, fileName);
+            if (File.Exists(fullPath) && IsReparsePointOrLink(fullPath))
+                throw new IOException($"Lock file '{fileName}' must not be a symlink or reparse point.");
+
+            SafeFileHandle? winHandle = null;
+            try
+            {
+                winHandle = File.OpenHandle(
+                    fullPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+                if (winHandle.Type != FileHandleType.RegularFile ||
+                    !VerifyWindowsHandleWithinDirectory(winHandle, _canonicalPrefix))
+                {
+                    throw new IOException($"Lock file '{fileName}' escaped the owned directory.");
+                }
+
+                lockHandle = winHandle;
+                winHandle = null;
+                return true;
+            }
+            catch (IOException)
+            {
+                winHandle?.Dispose();
+                contended = true;
+                return false;
+            }
+            catch
+            {
+                winHandle?.Dispose();
+                throw;
+            }
+        }
+
+        private sealed class UnixFlockLease(SafeFileHandle handle) : IDisposable
+        {
+            private bool _disposed;
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { PosixFlock((int)handle.DangerousGetHandle(), 8 /* LOCK_UN */); } catch { }
+                handle.Dispose();
+            }
+        }
+
         private void EnsureTargetAbsentOrRegular(string fileName)
         {
             if (TryOpenRegularFileForRead(fileName, out var existing, out var isMissing))
@@ -652,6 +763,9 @@ internal static class SessionFileBoundary
 
     [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
     private static extern int PosixFchmod(int fd, uint mode);
+
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int PosixFlock(int fd, int operation);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern SafeFileHandle CreateFileW(
