@@ -20,7 +20,8 @@ internal sealed record SshConnectRequest(
     IKnownHostsStore KnownHostsStore,
     bool DisableAgent,
     bool IsInteractive,
-    IReadOnlyList<string>? DefaultIdentityPathsOverride = null);
+    IReadOnlyList<string>? DefaultIdentityPathsOverride = null,
+    string? TrustedUserProfile = null);
 
 /// <summary>Outcome of <see cref="ISshTransport.ConnectAsync"/>.</summary>
 internal abstract record SshConnectOutcome

@@ -184,7 +184,7 @@ internal sealed class InteractiveReplReader
                         continue;
                     }
 
-                    var display = buffer.BuildDisplay().Text;
+                    var display = SshCommandHandler.MaskSshDraftForDisplay(buffer.BuildDisplay().Text);
                     FinishSubmittedPrompt();
                     return new ReplReadResult(
                         buffer.Expand(),
@@ -423,7 +423,11 @@ internal sealed class InteractiveReplReader
     {
         var console = _ui.RenderConsole;
         var width = Math.Max(4, console.Profile.Width);
-        var display = buffer.BuildDisplay();
+        var rawDisplay = buffer.BuildDisplay();
+        var maskedText = SshCommandHandler.MaskSshDraftForDisplay(rawDisplay.Text);
+        var display = ReferenceEquals(maskedText, rawDisplay.Text)
+            ? rawDisplay
+            : rawDisplay with { Text = maskedText };
         var layout = LayoutVisualLines(display, width);
         var background = console.Profile.Capabilities.ColorSystem == ColorSystem.TrueColor
             ? TrueColorReplInputBackground

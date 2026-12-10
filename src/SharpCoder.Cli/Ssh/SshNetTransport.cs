@@ -544,9 +544,13 @@ internal sealed class SshNetTransport : ISshTransport
                 sftpNotice,
                 warnings);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return new SshConnectOutcome.Failed("SSH connection cancelled.", WasCancelled: true);
+        }
+        catch (OperationCanceledException)
+        {
+            return new SshConnectOutcome.Failed("SSH authentication timed out after 90 seconds.", WasCancelled: false);
         }
         finally
         {
@@ -835,7 +839,7 @@ internal sealed class SshNetTransport : ISshTransport
             request.ExplicitIdentityFiles.Count == 0 &&
             !request.ResolvedConfig.IdentityFiles.Any())
         {
-            var defaults = request.DefaultIdentityPathsOverride ?? GetDefaultIdentityPaths();
+            var defaults = request.DefaultIdentityPathsOverride ?? GetDefaultIdentityPaths(request.TrustedUserProfile);
             foreach (var p in defaults)
             {
                 if (!list.Contains(p, StringComparer.Ordinal))
@@ -845,9 +849,12 @@ internal sealed class SshNetTransport : ISshTransport
         return list;
     }
 
-    private static string[] GetDefaultIdentityPaths()
+    private static string[] GetDefaultIdentityPaths(string? trustedUserProfile)
     {
-        var sshDir = Path.Combine(EnvFile.ResolvePath("~"), ".ssh");
+        var home = !string.IsNullOrWhiteSpace(trustedUserProfile)
+            ? trustedUserProfile
+            : EnvFile.ResolvePath("~");
+        var sshDir = Path.Combine(home, ".ssh");
         return
         [
             Path.Combine(sshDir, "id_ed25519"),

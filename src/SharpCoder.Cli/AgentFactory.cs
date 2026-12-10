@@ -81,6 +81,11 @@ public sealed class AgentFactory : IAsyncDisposable
     private LocalCapabilityBaseline? _baseline;
     private AgentCapabilityProfile _activeProfile = AgentCapabilityProfile.LocalOnly;
     private long _committedProfileRevision;
+    private long _clientVersion;
+    private bool _liveReasoningSet;
+    private ReasoningEffort? _liveReasoning;
+    private int? _liveMaxContextTokens;
+    private int _disposed;
     private OllamaWebToolBundle? _webTools;
     private string? _webBackend;
     private string? _baseCustomInstructions;
@@ -160,6 +165,9 @@ public sealed class AgentFactory : IAsyncDisposable
     /// <summary>Pre-dotenv SharpCoder home resolved before <c>EnvFile.Load</c> for <c>ssh_known_hosts</c>.</summary>
     internal string? TrustedSshHomePath { get; set; }
 
+    /// <summary>Pre-dotenv OS user profile (<c>~</c>) captured before <c>EnvFile.Load</c> for OpenSSH config/keys.</summary>
+    internal string? PreDotenvUserProfile { get; set; }
+
     /// <summary>Optional interactive prompt-eligibility override for SSH prompts.</summary>
     internal Func<bool>? CanPromptSshInteractive { get; set; }
 
@@ -212,48 +220,53 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         // Commit point: serialize under _profileSyncGate so a concurrent SSH profile sync cannot
-        // interleave, then publish atomically under _agentPublishLock against the live SSH snapshot.
+        // interleave, then publish atomically under _agentPublishLock -> _sshManager._snapshotLock.
         await _profileSyncGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-        CodingAgent previousAgent;
-        IChatClient? previousClient;
+        CodingAgent? previousAgent = null;
+        IChatClient? previousClient = null;
         try
         {
             var sshManager = EnsureSshInitialized();
             var snapshot = sshManager.Snapshot;
-            var liveReasoning = _agentOptions.ReasoningEffort;
-            var liveContextTokens = _agentOptions.MaxContextTokens;
 
             while (true)
             {
-                var candidateOptions = BuildAgentOptions(snapshot, liveReasoning, liveContextTokens);
+                var candidateOptions = BuildAgentOptions(snapshot);
                 var candidateAgent = new CodingAgent(newClient, candidateOptions);
                 var committed = false;
                 try
                 {
                     lock (_agentPublishLock)
                     {
-                        var liveSnapshot = sshManager.Snapshot;
-                        if (liveSnapshot.ProfileRevision != snapshot.ProfileRevision)
+                        var published = sshManager.ReadSnapshotUnderLock(liveSnapshot =>
                         {
-                            snapshot = liveSnapshot;
-                            continue;
-                        }
+                            if (liveSnapshot.ProfileRevision != snapshot.ProfileRevision)
+                            {
+                                snapshot = liveSnapshot;
+                                return false;
+                            }
 
-                        SubscribeSubAgentEvents(candidateAgent);
-                        previousAgent = _agent!;
-                        previousClient = _client;
-                        _client = newClient;
-                        _agent = candidateAgent;
-                        _agentOptions = candidateOptions;
-                        _activeProfile = ResolveCapabilityProfile(liveSnapshot);
-                        _committedProfileRevision = liveSnapshot.ProfileRevision;
-                        _resolvedModel = resolved;
-                        _activeEndpointKind = newEndpointKind;
-                        _resolvedShell = candidateAgent.ResolvedBashShell ?? _options.Shell.ToString();
-                        RefreshCustomInstructionsCore(liveSnapshot);
-                        ModelSettings?.SetModel(requested, resolved);
-                        committed = true;
-                        break;
+                            SubscribeSubAgentEvents(candidateAgent);
+                            previousAgent = _agent!;
+                            previousClient = _client;
+                            _client = newClient;
+                            _clientVersion++;
+                            _agent = candidateAgent;
+                            _agentOptions = candidateOptions;
+                            _activeProfile = ResolveCapabilityProfile(liveSnapshot);
+                            _committedProfileRevision = liveSnapshot.ProfileRevision;
+                            _resolvedModel = resolved;
+                            _activeEndpointKind = newEndpointKind;
+                            _resolvedShell = candidateAgent.ResolvedBashShell ?? _options.Shell.ToString();
+                            RefreshCustomInstructionsCore(liveSnapshot);
+                            ModelSettings?.SetModel(requested, resolved);
+                            return true;
+                        });
+                        if (published)
+                        {
+                            committed = true;
+                            break;
+                        }
                     }
                 }
                 finally
@@ -268,8 +281,11 @@ public sealed class AgentFactory : IAsyncDisposable
             _profileSyncGate.Release();
         }
 
-        await previousAgent.DisposeAsync().ConfigureAwait(false);
-        UnsubscribeSubAgentEvents(previousAgent);
+        if (previousAgent is not null)
+        {
+            await previousAgent.DisposeAsync().ConfigureAwait(false);
+            UnsubscribeSubAgentEvents(previousAgent);
+        }
         if (previousClient is IDisposable disposable && !ReferenceEquals(disposable, newClient))
             disposable.Dispose();
         return true;
@@ -282,6 +298,8 @@ public sealed class AgentFactory : IAsyncDisposable
         {
             if (_agentOptions is null)
                 throw new InvalidOperationException("Agent has not been created yet.");
+            _liveReasoningSet = true;
+            _liveReasoning = level;
             _agentOptions.ReasoningEffort = level;
             ModelSettings?.SetReasoning(level);
         }
@@ -335,11 +353,13 @@ public sealed class AgentFactory : IAsyncDisposable
         private readonly AgentFactory _factory;
         private readonly ManagedSession? _targetOrigin;
         private readonly long _expectedProfileRevision;
+        private readonly long _expectedClientVersion;
         private CodingAgent? _replacement;
         private AgentOptions? _replacementOptions;
         private CodingAgent? _previous;
         private CodingAgent? _staleToDispose;
         private bool _committed;
+        private bool _needsPostCommitSync;
         private bool _housekeepingDone;
 
         internal PreparedAgentRebind(
@@ -347,20 +367,24 @@ public sealed class AgentFactory : IAsyncDisposable
             CodingAgent replacement,
             AgentOptions replacementOptions,
             long expectedProfileRevision,
+            long expectedClientVersion,
             ManagedSession? targetOrigin)
         {
             _factory = factory;
             _replacement = replacement;
             _replacementOptions = replacementOptions;
             _expectedProfileRevision = expectedProfileRevision;
+            _expectedClientVersion = expectedClientVersion;
             _targetOrigin = targetOrigin;
         }
 
         /// <summary>
-        /// Atomically activates the prebuilt replacement agent and binds its lifecycle handler to
-        /// <paramref name="committedOrigin"/> (or the prepared target), re-checking the live SSH
-        /// profile revision under <c>_agentPublishLock</c> so an asynchronous SSH drop cannot publish
-        /// stale tools. Infallible once reached.
+        /// Infallibly activates the session origin and prebuilt replacement agent under
+        /// <c>_agentPublishLock</c> → <c>_sshManager._snapshotLock</c>. Never constructs a new
+        /// <see cref="CodingAgent"/> inside <see cref="SessionManager"/>'s post-publication callback:
+        /// if the SSH profile revision or active model client changed since preparation, defers the
+        /// rebuild cleanly to <see cref="FinishHousekeepingAsync"/> while immediately clearing SSH
+        /// blanket grants and binding the new session origin.
         /// </summary>
         internal void Commit(ManagedSession? committedOrigin = null)
         {
@@ -374,48 +398,62 @@ public sealed class AgentFactory : IAsyncDisposable
                 var replacementOptions = _replacementOptions
                                          ?? throw new ObjectDisposedException(nameof(PreparedAgentRebind));
 
-                var sshManager = _factory._sshManager;
-                var liveSnapshot = sshManager?.Snapshot;
-                if (liveSnapshot is not null &&
-                    liveSnapshot.ProfileRevision != _expectedProfileRevision &&
-                    _factory._client is not null &&
-                    _factory._baseline is not null)
-                {
-                    var liveOptions = _factory.BuildAgentOptions(
-                        liveSnapshot,
-                        _factory._agentOptions?.ReasoningEffort,
-                        _factory._agentOptions?.MaxContextTokens);
-                    var liveReplacement = new CodingAgent(_factory._client, liveOptions);
-                    _staleToDispose = replacement;
-                    replacement = liveReplacement;
-                    replacementOptions = liveOptions;
-                }
-
                 var origin = committedOrigin
                              ?? _targetOrigin
                              ?? _factory._originSessionProvider?.Invoke()
                              ?? _factory.SubAgentOriginSession;
                 _factory.SubAgentOriginSession = origin;
-                _factory.SubscribeSubAgentEvents(replacement, origin);
-                _previous = _factory._agent;
-                _factory._agent = replacement;
-                _factory._agentOptions = replacementOptions;
-                if (liveSnapshot is not null)
-                {
-                    _factory._activeProfile = ResolveCapabilityProfile(liveSnapshot);
-                    _factory._committedProfileRevision = liveSnapshot.ProfileRevision;
-                }
                 _factory._sshGate?.ClearBlanketGrant();
+
+                var sshManager = _factory._sshManager;
+                var canSwapDirectly = false;
+                SshProfileSnapshot? liveSnapshot = null;
+
+                if (sshManager is not null)
+                {
+                    canSwapDirectly = sshManager.ReadSnapshotUnderLock(snap =>
+                    {
+                        liveSnapshot = snap;
+                        return snap.ProfileRevision == _expectedProfileRevision &&
+                               _factory._clientVersion == _expectedClientVersion;
+                    });
+                }
+                else
+                {
+                    canSwapDirectly = _factory._clientVersion == _expectedClientVersion;
+                }
+
+                if (canSwapDirectly)
+                {
+                    _factory.SubscribeSubAgentEvents(replacement, origin);
+                    _previous = _factory._agent;
+                    _factory._agent = replacement;
+                    _factory._agentOptions = replacementOptions;
+                    if (liveSnapshot is not null)
+                    {
+                        _factory._activeProfile = ResolveCapabilityProfile(liveSnapshot);
+                        _factory._committedProfileRevision = liveSnapshot.ProfileRevision;
+                    }
+                    _factory.RefreshCustomInstructionsCore(liveSnapshot);
+                }
+                else
+                {
+                    // Either SSH state or the active model client changed after preparation:
+                    // keep Commit() 100% infallible and rebuild cleanly in FinishHousekeepingAsync().
+                    _staleToDispose = replacement;
+                    _needsPostCommitSync = true;
+                }
+
                 _replacement = null;
                 _replacementOptions = null;
                 _committed = true;
-                _factory.RefreshCustomInstructionsCore(liveSnapshot);
             }
         }
 
         /// <summary>
-        /// Post-commit housekeeping: disposes the previous agent, unsubscribes its events, and
-        /// resets per-session run history in the tracker. Never throws.
+        /// Post-commit housekeeping: disposes the previous/stale agent, runs a clean profile/client
+        /// rebuild if state drifted between preparation and commit, and resets tracker run history.
+        /// Never throws.
         /// </summary>
         internal async Task FinishHousekeepingAsync()
         {
@@ -428,6 +466,19 @@ public sealed class AgentFactory : IAsyncDisposable
             if (stale is not null)
             {
                 try { await stale.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+
+            if (_needsPostCommitSync)
+            {
+                try
+                {
+                    await _factory.SyncSshProfileAsync(CancellationToken.None, forceRebuild: true)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Post-commit housekeeping must never invalidate an already-committed switch.
+                }
             }
 
             var previous = _previous;
@@ -490,7 +541,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
             var snapshot = _sshManager?.Snapshot;
             var options = snapshot is not null
-                ? BuildAgentOptions(snapshot, _agentOptions.ReasoningEffort, _agentOptions.MaxContextTokens)
+                ? BuildAgentOptions(snapshot)
                 : _agentOptions;
             var replacement = new CodingAgent(_client, options);
             return new PreparedAgentRebind(
@@ -498,16 +549,35 @@ public sealed class AgentFactory : IAsyncDisposable
                 replacement,
                 options,
                 snapshot?.ProfileRevision ?? 0,
+                _clientVersion,
                 targetOrigin);
         }
     }
 
     /// <summary>
+    /// Checks live SSH profile revision independently of the drop notification queue and rebuilds
+    /// the active agent if the committed revision lags behind <see cref="SshConnectionManager"/>.
+    /// </summary>
+    internal Task EnsureSshProfileSyncedAsync(CancellationToken ct = default)
+    {
+        if (_sshManager is null || _agent is null || _baseline is null)
+            return Task.CompletedTask;
+        var liveRev = _sshManager.Snapshot.ProfileRevision;
+        long committedRev;
+        lock (_agentPublishLock)
+            committedRev = _committedProfileRevision;
+        return liveRev == committedRev
+            ? Task.CompletedTask
+            : SyncSshProfileAsync(ct);
+    }
+
+    /// <summary>
     /// Synchronizes the active <see cref="CodingAgent"/> and <see cref="AgentOptions"/> with the
     /// current <see cref="SshConnectionManager.Snapshot"/>. Retires any running local sub-agents
-    /// BEFORE entering remote-only mode, and publishes atomically against <c>ProfileRevision</c>.
+    /// BEFORE entering remote-only mode, and publishes atomically under
+    /// <c>_agentPublishLock</c> → <c>_sshManager._snapshotLock</c>.
     /// </summary>
-    internal async Task SyncSshProfileAsync(CancellationToken ct = default)
+    internal async Task SyncSshProfileAsync(CancellationToken ct = default, bool forceRebuild = false)
     {
         if (_agent is null || _agentOptions is null || _client is null || _baseline is null)
             return;
@@ -529,44 +599,63 @@ public sealed class AgentFactory : IAsyncDisposable
             if (snapshot.State != SshConnectionState.Connected || snapshot.EffectiveMode != SshAccessMode.Full)
                 _sshGate?.ClearBlanketGrant();
 
-            var liveReasoning = _agentOptions.ReasoningEffort;
-            var liveContextTokens = _agentOptions.MaxContextTokens;
-
             while (true)
             {
-                var candidateOptions = BuildAgentOptions(snapshot, liveReasoning, liveContextTokens);
-                var candidateAgent = new CodingAgent(_client, candidateOptions);
+                IChatClient clientForBuild;
+                long clientVersionForBuild;
+                lock (_agentPublishLock)
+                {
+                    clientForBuild = _client!;
+                    clientVersionForBuild = _clientVersion;
+                }
+
+                var candidateOptions = BuildAgentOptions(snapshot);
+                var candidateAgent = new CodingAgent(clientForBuild, candidateOptions);
                 var committed = false;
+                var retryNeeded = false;
                 try
                 {
                     lock (_agentPublishLock)
                     {
-                        var liveSnapshot = sshManager.Snapshot;
-                        if (liveSnapshot.ProfileRevision != snapshot.ProfileRevision)
+                        if (_clientVersion != clientVersionForBuild)
                         {
-                            snapshot = liveSnapshot;
-                            targetProfile = ResolveCapabilityProfile(liveSnapshot);
-                            continue;
+                            retryNeeded = true;
                         }
-
-                        if (_committedProfileRevision == liveSnapshot.ProfileRevision &&
-                            _activeProfile == targetProfile &&
-                            _agent is not null)
+                        else
                         {
-                            // Already at this exact profile revision.
-                            RefreshCustomInstructionsCore(liveSnapshot);
-                            break;
-                        }
+                            var status = sshManager.ReadSnapshotUnderLock(liveSnapshot =>
+                            {
+                                if (liveSnapshot.ProfileRevision != snapshot.ProfileRevision)
+                                {
+                                    snapshot = liveSnapshot;
+                                    targetProfile = ResolveCapabilityProfile(liveSnapshot);
+                                    return 1; // retry
+                                }
 
-                        previousAgent = _agent;
-                        SubscribeSubAgentEvents(candidateAgent);
-                        _agent = candidateAgent;
-                        _agentOptions = candidateOptions;
-                        _activeProfile = targetProfile;
-                        _committedProfileRevision = liveSnapshot.ProfileRevision;
-                        RefreshCustomInstructionsCore(liveSnapshot);
-                        committed = true;
-                        break;
+                                if (!forceRebuild &&
+                                    _committedProfileRevision == liveSnapshot.ProfileRevision &&
+                                    _activeProfile == targetProfile &&
+                                    _agent is not null)
+                                {
+                                    RefreshCustomInstructionsCore(liveSnapshot);
+                                    return 2; // already up to date
+                                }
+
+                                previousAgent = _agent;
+                                SubscribeSubAgentEvents(candidateAgent);
+                                _agent = candidateAgent;
+                                _agentOptions = candidateOptions;
+                                _activeProfile = targetProfile;
+                                _committedProfileRevision = liveSnapshot.ProfileRevision;
+                                RefreshCustomInstructionsCore(liveSnapshot);
+                                return 0; // committed
+                            });
+
+                            if (status == 0)
+                                committed = true;
+                            else if (status == 1)
+                                retryNeeded = true;
+                        }
                     }
                 }
                 finally
@@ -574,6 +663,9 @@ public sealed class AgentFactory : IAsyncDisposable
                     if (!committed)
                         await candidateAgent.DisposeAsync().ConfigureAwait(false);
                 }
+
+                if (!retryNeeded)
+                    break;
             }
         }
         finally
@@ -619,6 +711,7 @@ public sealed class AgentFactory : IAsyncDisposable
         {
             if (_agentOptions is null)
                 throw new InvalidOperationException("Agent has not been created yet.");
+            _liveMaxContextTokens = tokens;
             _agentOptions.MaxContextTokens = tokens;
             ModelSettings?.SetContextWindow(tokens);
         }
@@ -803,8 +896,11 @@ public sealed class AgentFactory : IAsyncDisposable
             }
             else
             {
+                if (CheckFixedContainerSshOverlap() is { } fixedOverlapError)
+                    throw new InvalidOperationException(fixedOverlapError);
+
                 if (_options.SshTarget is not null &&
-                    CheckContainerSshOverlap(_options.SshTarget, _options.SshIdentityFiles) is { } overlapError)
+                    CheckContainerSshOverlap(_options.SshTarget, _options.SshPort, _options.SshIdentityFiles) is { } overlapError)
                 {
                     throw new InvalidOperationException(overlapError);
                 }
@@ -1080,13 +1176,16 @@ public sealed class AgentFactory : IAsyncDisposable
             var trustedHome = string.IsNullOrWhiteSpace(TrustedSshHomePath)
                 ? _options.HomePath
                 : TrustedSshHomePath;
+            var trustedUserHome = string.IsNullOrWhiteSpace(PreDotenvUserProfile)
+                ? EnvFile.ResolvePath("~")
+                : PreDotenvUserProfile;
             var effectiveAuthMode = _options.ConfirmTools == ToolConfirmationMode.Auto &&
                                     (Console.IsInputRedirected || Console.IsOutputRedirected)
                 ? ToolConfirmationMode.Never
                 : _options.ConfirmTools;
             _localPolicy ??= new ToolAuthorizationPolicy(_confirmationPrompter, effectiveAuthMode);
 
-            _sshConfigParser = _sshConfigParserOverride ?? new SshConfigParser();
+            _sshConfigParser = _sshConfigParserOverride ?? new SshConfigParser(userHome: trustedUserHome);
             _sshKnownHostsStore = _knownHostsStoreOverride ??
                 new AppOwnedKnownHostsStore(trustedHome, canSave: !_options.NoSessionHistory);
             _sshAgentClient = _sshAgentClientOverride ??
@@ -1118,10 +1217,7 @@ public sealed class AgentFactory : IAsyncDisposable
         }
     }
 
-    private AgentOptions BuildAgentOptions(
-        SshProfileSnapshot sshSnapshot,
-        ReasoningEffort? reasoningOverride = null,
-        int? maxContextTokensOverride = null)
+    private AgentOptions BuildAgentOptions(SshProfileSnapshot sshSnapshot)
     {
         var baseline = _baseline ?? throw new InvalidOperationException("Baseline has not been captured.");
         var profile = ResolveCapabilityProfile(sshSnapshot);
@@ -1132,6 +1228,14 @@ public sealed class AgentFactory : IAsyncDisposable
             sshSnapshot);
         if (!isRemoteOnly)
             customInstructions = ReplaceShellPlaceholder(customInstructions);
+
+        ReasoningEffort? effectiveReasoning;
+        int effectiveContextTokens;
+        lock (_agentPublishLock)
+        {
+            effectiveReasoning = _liveReasoningSet ? _liveReasoning : baseline.ReasoningEffort;
+            effectiveContextTokens = _liveMaxContextTokens ?? baseline.MaxContextTokens;
+        }
 
         var agentOptions = new AgentOptions
         {
@@ -1148,8 +1252,8 @@ public sealed class AgentFactory : IAsyncDisposable
             BashHomeGuard = true,
             ShowToolCallsInStream = true,
             EmitStructuredToolUpdates = true,
-            ReasoningEffort = reasoningOverride ?? baseline.ReasoningEffort,
-            MaxContextTokens = maxContextTokensOverride ?? baseline.MaxContextTokens,
+            ReasoningEffort = effectiveReasoning,
+            MaxContextTokens = effectiveContextTokens,
             CompactionRetainTokens = baseline.CompactionRetainTokens,
             ForceBoundedCompaction = baseline.ForceBoundedCompaction,
             BashTimeoutMs = baseline.BashTimeoutMs,
@@ -1212,10 +1316,13 @@ public sealed class AgentFactory : IAsyncDisposable
             ShellProfile: _options.SshShell,
             DisableAgent: _options.SshNoAgent,
             RemoteOnlyProfile: _options.SshSandbox,
-            IsInteractive: isInteractive);
+            IsInteractive: isInteractive,
+            ValidateResolvedConfig: IsContainerSandboxActive
+                ? cfg => ValidateResolvedConfigForContainer(cfg, _options.SshIdentityFiles)
+                : null);
 
         var result = await sshManager.ConnectAsync(spec, ct).ConfigureAwait(false);
-        if (result.WasCancelled)
+        if (result.WasCancelled && ct.IsCancellationRequested)
             throw new OperationCanceledException(ct);
         if (!result.Succeeded)
             throw new InvalidOperationException(result.ErrorMessage ?? "SSH connection failed.");
@@ -1228,25 +1335,104 @@ public sealed class AgentFactory : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(result.Notice))
             _ui.Info(result.Notice);
 
+        await SyncSshProfileAsync(ct).ConfigureAwait(false);
+
+        // Verify the COMMITTED generation still has at least one effectively usable SSH tool!
         var snap = sshManager.Snapshot;
-        if (_sshTools!.GetPermittedTools(snap).Count == 0)
+        if (snap.State != SshConnectionState.Connected || snap.Generation is not { } gen || gen.IsRevoked)
         {
-            await sshManager.DisconnectAsync("startup_no_usable_tools", CancellationToken.None).ConfigureAwait(false);
-            throw new InvalidOperationException(
-                "SSH connection succeeded, but no usable SSH tools are available in the requested mode (SFTP is unavailable in read-only mode).");
+            throw new InvalidOperationException("SSH connection dropped before startup completed.");
         }
 
-        await SyncSshProfileAsync(ct).ConfigureAwait(false);
+        var permittedTools = _sshTools!.GetPermittedTools(snap);
+        var canPrompt = isInteractive && (_sshPrompter?.CanPrompt ?? false);
+        var unattendedFull = _options.ConfirmToolsFromExplicitCli && _options.ConfirmTools == ToolConfirmationMode.Never;
+        var hasUsableTool = permittedTools.Any(t =>
+            t.Name is "ssh_read_file" or "ssh_list_dir" ||
+            canPrompt ||
+            (snap.EffectiveMode == SshAccessMode.Full && unattendedFull));
+
+        if (!hasUsableTool)
+        {
+            await sshManager.DisconnectAsync("startup_no_usable_tools", CancellationToken.None).ConfigureAwait(false);
+            await SyncSshProfileAsync(CancellationToken.None).ConfigureAwait(false);
+            throw new InvalidOperationException(
+                "SSH connection succeeded, but no usable SSH tools can run in this mode and environment " +
+                "(SFTP is unavailable or non-interactive authorization denies all permitted mutating tools).");
+        }
+    }
+
+    /// <summary>
+    /// Verifies that the container workspace mount does not overlap fixed host SSH security roots
+    /// (pre-dotenv <c>~/.ssh</c>, trusted/active SharpCoder home, pre-dotenv <c>SSH_AUTH_SOCK</c>).
+    /// </summary>
+    internal string? CheckFixedContainerSshOverlap()
+    {
+        var sensitive = BuildFixedContainerSshRoots();
+        return CheckSensitivePathsOverlap(sensitive);
+    }
+
+    /// <summary>
+    /// Validates one already-resolved <see cref="SshResolvedConfig"/> (the exact config passed to
+    /// the transport) against the container workspace bind mount.
+    /// </summary>
+    internal string? ValidateResolvedConfigForContainer(
+        SshResolvedConfig resolved,
+        IReadOnlyList<string>? explicitIdentityFiles = null)
+    {
+        ArgumentNullException.ThrowIfNull(resolved);
+        var sensitive = BuildFixedContainerSshRoots();
+        if (explicitIdentityFiles is not null)
+        {
+            foreach (var keyPath in explicitIdentityFiles)
+            {
+                if (!string.IsNullOrWhiteSpace(keyPath))
+                    sensitive.Add(("SSH identity key", ResolveUserTilde(keyPath)));
+            }
+        }
+        foreach (var id in resolved.IdentityFiles)
+            sensitive.Add(("SSH identity file", id));
+        foreach (var kh in resolved.KnownHostsPaths)
+            sensitive.Add(("SSH known_hosts file", kh));
+
+        return CheckSensitivePathsOverlap(sensitive);
     }
 
     /// <summary>
     /// Verifies that the container sandbox's host bind mount does not overlap ~/.ssh, explicit or
-    /// configured SSH keys/known_hosts, trusted/active SharpCoder home, or pre-dotenv SSH_AUTH_SOCK.
+    /// configured SSH keys/known_hosts, trusted/active SharpCoder home, or pre-dotenv SSH_AUTH_SOCK
+    /// using the exact <paramref name="portOverride"/> for the target being connected.
     /// </summary>
-    internal string? CheckContainerSshOverlap(string rawTarget, IReadOnlyList<string>? explicitIdentityFiles = null)
+    internal string? CheckContainerSshOverlap(
+        string rawTarget,
+        int? portOverride = null,
+        IReadOnlyList<string>? explicitIdentityFiles = null)
+    {
+        var fixedError = CheckFixedContainerSshOverlap();
+        if (fixedError is not null)
+            return fixedError;
+
+        var parser = _sshConfigParser ?? _sshConfigParserOverride ??
+                     new SshConfigParser(userHome: GetTrustedUserProfile());
+        SshResolvedConfig resolved;
+        try
+        {
+            var parsed = SshTargetParser.Parse(rawTarget, portOverride);
+            resolved = parser.Resolve(parsed, explicitIdentityFiles);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return $"Refusing SSH connection while container --sandbox is active: could not resolve SSH target/config safely ({ex.Message}).";
+        }
+
+        return ValidateResolvedConfigForContainer(resolved, explicitIdentityFiles);
+    }
+
+    private List<(string Label, string Path)> BuildFixedContainerSshRoots()
     {
         var sensitive = new List<(string Label, string Path)>();
-        var userSshDir = Path.Combine(EnvFile.ResolvePath("~"), ".ssh");
+        var userProfile = GetTrustedUserProfile();
+        var userSshDir = Path.Combine(userProfile, ".ssh");
         sensitive.Add(("~/.ssh", userSshDir));
 
         var trustedHome = string.IsNullOrWhiteSpace(TrustedSshHomePath) ? _options.HomePath : TrustedSshHomePath;
@@ -1256,32 +1442,32 @@ public sealed class AgentFactory : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(PreDotenvSshAuthSock) && Path.IsPathRooted(PreDotenvSshAuthSock.Trim()))
             sensitive.Add(("SSH_AUTH_SOCK", PreDotenvSshAuthSock.Trim()));
 
-        if (explicitIdentityFiles is not null)
-        {
-            foreach (var keyPath in explicitIdentityFiles)
-            {
-                if (!string.IsNullOrWhiteSpace(keyPath))
-                    sensitive.Add(("SSH identity key", EnvFile.ResolvePath(keyPath)));
-            }
-        }
+        return sensitive;
+    }
 
-        try
-        {
-            var parser = _sshConfigParser ?? _sshConfigParserOverride ?? new SshConfigParser();
-            var parsed = SshTargetParser.Parse(rawTarget, _options.SshPort);
-            var resolved = parser.Resolve(parsed, explicitIdentityFiles);
-            foreach (var id in resolved.IdentityFiles)
-                sensitive.Add(("SSH identity file", id));
-            foreach (var kh in resolved.KnownHostsPaths)
-                sensitive.Add(("SSH known_hosts file", kh));
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            // Target/config validation errors surface directly from ConnectAsync/SshTargetParser.
-        }
+    private string GetTrustedUserProfile() =>
+        !string.IsNullOrWhiteSpace(PreDotenvUserProfile)
+            ? PreDotenvUserProfile
+            : _sshConfigParser?.UserHome ?? _sshConfigParserOverride?.UserHome ?? EnvFile.ResolvePath("~");
 
+    private string ResolveUserTilde(string rawPath)
+    {
+        var trimmed = rawPath.Trim();
+        if (trimmed == "~")
+            return GetTrustedUserProfile();
+        if (trimmed.StartsWith("~/", StringComparison.Ordinal) || trimmed.StartsWith("~\\", StringComparison.Ordinal))
+            return Path.GetFullPath(Path.Combine(GetTrustedUserProfile(), trimmed[2..]));
+        return Path.GetFullPath(trimmed);
+    }
+
+    private string? CheckSensitivePathsOverlap(List<(string Label, string Path)> sensitive)
+    {
         var workDirRaw = Path.GetFullPath(_options.WorkDirectory);
-        var workDirResolved = ResolvePathForOverlap(workDirRaw);
+        var workDirResolved = ResolveAllSymlinkComponents(workDirRaw, out var workDirAmbiguous);
+        if (workDirAmbiguous)
+        {
+            return $"Refusing SSH connection while container --sandbox is active: workspace '{workDirRaw}' could not be canonically resolved.";
+        }
 
         foreach (var (label, candidateRaw) in sensitive)
         {
@@ -1292,11 +1478,12 @@ public sealed class AgentFactory : IAsyncDisposable
             }
             catch
             {
-                continue;
+                return $"Refusing SSH connection while container --sandbox is active: {label} path could not be validated.";
             }
-            var candidateResolved = ResolvePathForOverlap(candidateFull);
 
-            if (PathsOverlap(workDirRaw, candidateFull) ||
+            var candidateResolved = ResolveAllSymlinkComponents(candidateFull, out var candidateAmbiguous);
+            if (candidateAmbiguous ||
+                PathsOverlap(workDirRaw, candidateFull) ||
                 PathsOverlap(workDirResolved, candidateResolved) ||
                 PathsOverlap(workDirRaw, candidateResolved) ||
                 PathsOverlap(workDirResolved, candidateFull))
@@ -1311,41 +1498,50 @@ public sealed class AgentFactory : IAsyncDisposable
     private static bool PathsOverlap(string a, string b) =>
         WorkspacePaths.IsAtOrUnder(a, b) || WorkspacePaths.IsAtOrUnder(b, a);
 
-    private static string ResolvePathForOverlap(string fullPath)
+    /// <summary>
+    /// Walks every segment of <paramref name="fullPath"/> from root to leaf, resolving symlinks and
+    /// junctions at every existing component (including intermediate directories), failing closed
+    /// (<paramref name="ambiguous"/> = true) if an existing component cannot be safely resolved.
+    /// </summary>
+    private static string ResolveAllSymlinkComponents(string fullPath, out bool ambiguous)
     {
+        ambiguous = false;
         try
         {
-            var current = fullPath;
-            var tail = new Stack<string>();
-            while (!string.IsNullOrEmpty(current) && !Directory.Exists(current) && !File.Exists(current))
+            var normalized = Path.GetFullPath(fullPath);
+            var root = Path.GetPathRoot(normalized);
+            if (string.IsNullOrEmpty(root))
             {
-                var name = Path.GetFileName(current);
-                var parent = Path.GetDirectoryName(current);
-                if (string.IsNullOrEmpty(parent) || parent == current)
-                    break;
-                tail.Push(name);
-                current = parent;
+                ambiguous = true;
+                return normalized;
             }
 
-            if (File.Exists(current))
+            var remainder = normalized[root.Length..];
+            var parts = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+            var current = root;
+
+            for (var i = 0; i < parts.Length; i++)
             {
-                var target = new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
-                if (target?.FullName is { Length: > 0 } resolved)
-                    current = Path.GetFullPath(resolved);
-            }
-            else if (Directory.Exists(current))
-            {
-                var target = new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true);
-                if (target?.FullName is { Length: > 0 } resolved)
-                    current = Path.GetFullPath(resolved);
+                current = Path.Combine(current, parts[i]);
+                if (File.Exists(current))
+                {
+                    var target = new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is not null)
+                        current = Path.GetFullPath(target.FullName);
+                }
+                else if (Directory.Exists(current))
+                {
+                    var target = new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+                    if (target is not null)
+                        current = Path.GetFullPath(target.FullName);
+                }
             }
 
-            while (tail.Count > 0)
-                current = Path.Combine(current, tail.Pop());
             return Path.GetFullPath(current);
         }
         catch
         {
+            ambiguous = true;
             return fullPath;
         }
     }
@@ -1680,20 +1876,22 @@ public sealed class AgentFactory : IAsyncDisposable
     }
 
     /// <summary>Prints the resolved configuration table, including managed-session details.</summary>
-    public void ShowConfiguration(ManagedSessionInfo? managedSession = null) =>
+    public void ShowConfiguration(ManagedSessionInfo? managedSession = null)
+    {
+        var remoteOnly = IsRemoteOnlySshProfile;
         _ui.Configuration(
             model: _options.Model,
             workDirectory: _options.WorkDirectory,
             maxSteps: _options.MaxSteps,
-            enableBash: _options.EnableBash,
-            readOnly: _options.ReadOnly,
-            noEnvContext: _options.NoEnvContext,
+            enableBash: !remoteOnly && _options.EnableBash,
+            readOnly: remoteOnly || _options.ReadOnly,
+            noEnvContext: remoteOnly || _options.NoEnvContext,
             confirmTools: _options.ConfirmTools,
             shell: _options.Shell,
             reasoning: _options.ReasoningEffort,
             contextTokens: _options.ContextTokens,
             managedSession: managedSession,
-            resolvedShell: _agent?.ResolvedBashShell,
+            resolvedShell: remoteOnly ? null : _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,
             bashTimeoutMs: _options.BashTimeoutMs,
             bashHomeGuard: _agentOptions?.BashHomeGuard ?? true,
@@ -1704,22 +1902,34 @@ public sealed class AgentFactory : IAsyncDisposable
             envFileSkippedVariables: _options.EnvFileSkippedVariables,
             configPath: _options.ConfigPath,
             configFileLoaded: _options.ConfigFileLoaded,
-            sandbox: _sandbox?.Info,
+            sandbox: remoteOnly ? null : _sandbox?.Info,
             statusBar: _options.ShowStatusBar,
             subAgents: FormatSubAgentsConfiguration(),
             ssh: FormatSshConfiguration());
+    }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         if (_agent is not null)
-            await _agent.DisposeAsync().ConfigureAwait(false);
+        {
+            try { await _agent.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
         if (_sshManager is not null)
-            await _sshManager.DisposeAsync().ConfigureAwait(false);
+        {
+            try { await _sshManager.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
         if (_sandbox is not null)
-            await _sandbox.DisposeAsync().ConfigureAwait(false);
+        {
+            try { await _sandbox.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
         if (_client is IDisposable disposable)
-            disposable.Dispose();
-        _hostGitTools?.Dispose();
-        _webTools?.Dispose();
+        {
+            try { disposable.Dispose(); } catch { }
+        }
+        try { _hostGitTools?.Dispose(); } catch { }
+        try { _webTools?.Dispose(); } catch { }
     }
 }

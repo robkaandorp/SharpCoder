@@ -39,7 +39,7 @@ internal static class ToolDisplayLabels
         "ssh_list_dir" => "SSH List",
         "ssh_write_file" => "SSH Write",
         "ssh_edit_file" => "SSH Edit",
-        _ => name,
+        _ => TerminalSanitizer.SanitizeSingleLine(name, 80),
     };
 
     /// <summary>Returns the friendly label escaped for direct use inside Spectre markup.</summary>

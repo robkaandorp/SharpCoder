@@ -197,7 +197,7 @@ internal sealed class SshAuthorizationGate
                             $"Unattended SSH '{operation.ToolName}' in non-interactive mode requires explicit CLI '-y' or '--confirm-tools never'.");
                     }
                 }
-                else if (_localPolicy.Mode != ToolConfirmationMode.Never &&
+                else if (!_allowUnattendedSsh &&
                          !HasBlanketGrant(gen.GenerationId, grantSessionId))
                 {
                     IReadOnlyList<string> previewLines;
@@ -594,61 +594,68 @@ internal sealed class SshAuthorizationGate
         bool allowBlanketGrant,
         CancellationToken ct)
     {
-        // Render panel cleanly; _prompter.PromptSingleKeyAsync owns InputOwnershipGate + status pause/resume
-        // (avoiding nested double-pause / double-lease acquisition).
-        SpectreWidgets.WriteBlankLine(_console);
-        var friendly = ToolDisplayLabels.Plain(op.ToolName);
-        var panel = new Panel(new Rows(previewLines.Select(l => new Markup(l))))
-        {
-            Header = new PanelHeader(
-                $" \uD83D\uDD27 [yellow][[SSH]][/] [cyan]{Markup.Escape(friendly)}[/]  " +
-                $"[dim]tool authorization: {Markup.Escape(op.ToolName)}[/] ",
-                Justify.Left),
-            Border = BoxBorder.Rounded,
-            BorderStyle = new Style(Color.Yellow),
-            Padding = new Padding(1, 0),
-            Expand = true,
-        };
-        SpectreWidgets.WriteWidget(_console, panel);
-        SpectreWidgets.WriteBlankLine(_console);
-
-        var safeTarget = Markup.Escape(TerminalSanitizer.SanitizeForDisplay(op.TargetDisplay, preserveNewlines: false));
-        var promptMarkup = allowBlanketGrant
-            ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
-            : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
-              "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
-        SpectreWidgets.WriteMarkup(_console, promptMarkup);
-
+        var answer = ToolConfirmationAnswer.No;
         var allowed = allowBlanketGrant ? FullKeys : ConfirmKeys;
-        var key = await _prompter.PromptSingleKeyAsync(allowed, 'n', ct).ConfigureAwait(false);
 
-        var answer = key switch
-        {
-            'y' => ToolConfirmationAnswer.Yes,
-            'a' when allowBlanketGrant => ToolConfirmationAnswer.Always,
-            's' => ToolConfirmationAnswer.Never,
-            _ => ToolConfirmationAnswer.No,
-        };
-
-        // Commit stop-all latch BEFORE best-effort UI output so an output failure cannot lose 's'!
-        if (answer == ToolConfirmationAnswer.Never)
-            _localPolicy.SetDenyAllUnderLock();
-
-        try
-        {
-            SpectreWidgets.WriteMarkupLine(_console, answer switch
+        await _prompter.PromptApprovalAsync(
+            renderPreviewAndPrompt: () =>
             {
-                ToolConfirmationAnswer.Yes => "[green]allowed[/]",
-                ToolConfirmationAnswer.Always => "[green]allowed (this SSH connection)[/]",
-                ToolConfirmationAnswer.Never => "[red]denied (all further guarded calls)[/]",
-                _ => "[red]denied[/]",
-            });
-            SpectreWidgets.WriteBlankLine(_console);
-        }
-        catch
-        {
-            // Never let terminal write failures drop a committed authorization decision.
-        }
+                SpectreWidgets.WriteBlankLine(_console);
+                var friendly = ToolDisplayLabels.Plain(op.ToolName);
+                var panel = new Panel(new Rows(previewLines.Select(l => new Markup(l))))
+                {
+                    Header = new PanelHeader(
+                        $" \uD83D\uDD27 [yellow][[SSH]][/] [cyan]{Markup.Escape(friendly)}[/]  " +
+                        $"[dim]tool authorization: {Markup.Escape(op.ToolName)}[/] ",
+                        Justify.Left),
+                    Border = BoxBorder.Rounded,
+                    BorderStyle = new Style(Color.Yellow),
+                    Padding = new Padding(1, 0),
+                    Expand = true,
+                };
+                SpectreWidgets.WriteWidget(_console, panel);
+                SpectreWidgets.WriteBlankLine(_console);
+
+                var safeTarget = Markup.Escape(TerminalSanitizer.SanitizeForDisplay(op.TargetDisplay, preserveNewlines: false));
+                var promptMarkup = allowBlanketGrant
+                    ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
+                    : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
+                      "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
+                SpectreWidgets.WriteMarkup(_console, promptMarkup);
+            },
+            allowed,
+            'n',
+            onAnswered: key =>
+            {
+                answer = key switch
+                {
+                    'y' => ToolConfirmationAnswer.Yes,
+                    'a' when allowBlanketGrant => ToolConfirmationAnswer.Always,
+                    's' => ToolConfirmationAnswer.Never,
+                    _ => ToolConfirmationAnswer.No,
+                };
+
+                // Commit stop-all latch BEFORE best-effort UI output so an output failure cannot lose 's'!
+                if (answer == ToolConfirmationAnswer.Never)
+                    _localPolicy.SetDenyAllUnderLock();
+
+                try
+                {
+                    SpectreWidgets.WriteMarkupLine(_console, answer switch
+                    {
+                        ToolConfirmationAnswer.Yes => "[green]allowed[/]",
+                        ToolConfirmationAnswer.Always => "[green]allowed (this SSH connection)[/]",
+                        ToolConfirmationAnswer.Never => "[red]denied (all further guarded calls)[/]",
+                        _ => "[red]denied[/]",
+                    });
+                    SpectreWidgets.WriteBlankLine(_console);
+                }
+                catch
+                {
+                    // Never let terminal write failures drop a committed authorization decision.
+                }
+            },
+            ct).ConfigureAwait(false);
 
         return answer;
     }

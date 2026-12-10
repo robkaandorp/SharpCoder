@@ -120,9 +120,9 @@ internal static class InlineStatusBarFormatter
                 if (sshLabel.Length > 0)
                     builder.Append(sshLabel).Append(" │ ");
             }
-            else if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            else if (snapshot.Ssh is { State: not SshConnectionState.Disconnected })
             {
-                builder.Append(sshLabel).Append(" │ ");
+                builder.Append(FormatCompactSshLabel(snapshot.Ssh)).Append(" │ ");
             }
             if (level < 2)
                 builder.Append(session).Append(" │ ");
@@ -137,8 +137,8 @@ internal static class InlineStatusBarFormatter
         }
         else
         {
-            if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
-                builder.Append(sshLabel).Append(" │ ");
+            if (snapshot.Ssh is { State: not SshConnectionState.Disconnected })
+                builder.Append(FormatCompactSshLabel(snapshot.Ssh)).Append(" │ ");
             builder.Append(activity);
         }
         return builder.ToString();
@@ -180,10 +180,10 @@ internal static class InlineStatusBarFormatter
                         .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
                 }
             }
-            else if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            else if (snapshot.Ssh is { State: not SshConnectionState.Disconnected })
             {
-                builder.Append(Foreground(BarColor.Bad, colorSystem))
-                    .Append(sshLabel)
+                builder.Append(Foreground(SshColor(snapshot.Ssh), colorSystem))
+                    .Append(FormatCompactSshLabel(snapshot.Ssh))
                     .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             }
             if (level < 2)
@@ -204,15 +204,24 @@ internal static class InlineStatusBarFormatter
         }
         else
         {
-            if (snapshot.Ssh is { State: SshConnectionState.LostLocked })
+            if (snapshot.Ssh is { State: not SshConnectionState.Disconnected })
             {
-                builder.Append(Foreground(BarColor.Bad, colorSystem))
-                    .Append(sshLabel)
+                builder.Append(Foreground(SshColor(snapshot.Ssh), colorSystem))
+                    .Append(FormatCompactSshLabel(snapshot.Ssh))
                     .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             }
             builder.Append(Foreground(ActivityColor(activity), colorSystem)).Append(activity);
         }
         return builder.ToString();
+    }
+
+    internal static string FormatCompactSshLabel(SshStatusBarInfo? ssh)
+    {
+        if (ssh is null || ssh.State == SshConnectionState.Disconnected)
+            return string.Empty;
+        if (ssh.State == SshConnectionState.LostLocked)
+            return "\u26A0 ssh:lost [locked]";
+        return ssh.RemoteOnlyProfile ? "\u25A3 ssh" : "\u21C4 ssh";
     }
 
     internal static string FormatSshLabel(SshStatusBarInfo? ssh)

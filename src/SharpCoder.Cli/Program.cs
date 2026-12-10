@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -77,11 +76,13 @@ internal static class Program
         ConfigLoadResult? config = null;
         SharpCoderHome home = new(SharpCoderHome.DefaultPath, SharpCoderHomeSource.Default);
         var preDotenvSshAuthSock = Environment.GetEnvironmentVariable("SSH_AUTH_SOCK");
+        var preDotenvUserProfile = EnvFile.ResolvePath("~");
         SharpCoderHome preDotenvHome = home;
         try
         {
-            // Capture pre-dotenv SSH_AUTH_SOCK and trusted SharpCoder home BEFORE any dotenv file
-            // is loaded so .env entries can never redirect the SSH agent or ssh_known_hosts store.
+            // Capture pre-dotenv SSH_AUTH_SOCK, OS user profile (~), and trusted SharpCoder home
+            // BEFORE any dotenv file is loaded so .env entries can never redirect OpenSSH config,
+            // default identity keys, ssh-agent, or ssh_known_hosts.
             preDotenvHome = SharpCoderHome.Resolve(args);
 
             // A command-line env file can supply SHARPCODER_HOME, so apply it before resolving
@@ -156,6 +157,7 @@ internal static class Program
         // never read a key that belongs to the foreground UI.
         var inputOwnership = new InputOwnershipGate();
         ui.InputOwnership = inputOwnership;
+        AgentFactory? factoryRef = null;
         var configManager = new ConfigManager(
             options,
             ui,
@@ -163,7 +165,8 @@ internal static class Program
             args,
             path => ConfigFile.ResolveConfigPath(path, home.Path),
             settings: modelSettings,
-            inputOwnership: inputOwnership);
+            inputOwnership: inputOwnership,
+            isRemoteOnlySsh: () => factoryRef?.IsRemoteOnlySshProfile == true);
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
@@ -216,8 +219,10 @@ internal static class Program
             SubAgentOriginSessionProvider = () => sessions.Active,
             PreDotenvSshAuthSock = preDotenvSshAuthSock,
             TrustedSshHomePath = preDotenvHome.Path,
+            PreDotenvUserProfile = preDotenvUserProfile,
             RequestSshCancel = () => { TryCancelActiveTurn(); },
         };
+        factoryRef = factory;
         factory.OnSubAgentEventsDrained = sessions.DrainPendingEventWritesAsync;
         var sessionCommands = new SessionCommandHandler(
             sessions,
@@ -273,10 +278,10 @@ internal static class Program
             factory.SshManager,
             factory.SshConfigParser,
             ui,
-            syncProfile: factory.SyncSshProfileAsync,
+            syncProfile: ct => factory.SyncSshProfileAsync(ct),
             canPromptInteractive: () => ui.CanPromptInteractive && !Console.IsInputRedirected && !Console.IsOutputRedirected,
             isContainerSandboxActive: () => factory.IsContainerSandboxActive,
-            checkContainerOverlap: factory.CheckContainerSshOverlap,
+            validateResolvedConfigForContainer: factory.ValidateResolvedConfigForContainer,
             clearBlanketGrant: () => factory.SshGate?.ClearBlanketGrant(),
             recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct));
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
@@ -286,13 +291,8 @@ internal static class Program
         };
 
         ManagedSession? activeTurnOrigin = null;
-        var dropOrigins = new ConcurrentDictionary<long, ManagedSession?>();
         var reconciledDropIds = new HashSet<long>();
-        factory.SshManager.DropObserved += notice =>
-        {
-            var capturedOrigin = Volatile.Read(ref activeTurnOrigin) ?? sessions.Active;
-            dropOrigins.TryAdd(notice.GenerationId, capturedOrigin);
-        };
+        factory.SshManager.CaptureDropOrigin = () => Volatile.Read(ref activeTurnOrigin) ?? sessions.Active;
 
         // Ctrl+C requests cancellation. Register BEFORE LoadOrCreateAsync / CreateAsync / --ssh
         // so startup catalog calls, container setup, or SSH TOFU/auth prompts can cancel cleanly.
@@ -366,23 +366,28 @@ internal static class Program
                 ? await RunOnceAsync(
                         factory, options, ui, sessions, statusBarCache,
                         setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
-                        dropOrigins, reconciledDropIds)
+                        reconciledDropIds)
                     .ConfigureAwait(false)
                 : await ChatAsync(
                         factory, options, ui, configManager, sessions, sessionCommands,
                         modelCommands, subAgentCommands, sshCommands, statusBarCache, keySource,
                         setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
-                        dropOrigins, reconciledDropIds, shutdownCts.Token)
+                        reconciledDropIds, shutdownCts.Token)
                     .ConfigureAwait(false);
         }
         finally
         {
             _shutdownCts = null;
-            // Isolate every cleanup step so one failure never skips lock release or cursor restore.
+            // Reconcile any final SSH drops, quiesce sub-agents, save latest.json, and restore cursor;
+            // `await using var factory` and `using var sessions` own final resource disposal once.
+            try
+            {
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
+            }
+            catch { }
             await QuiesceForShutdownAsync(factory, sessions).ConfigureAwait(false);
             SaveLatestToDisk(ui, sessions);
-            try { await factory.DisposeAsync().ConfigureAwait(false); } catch { }
-            try { sessions.Dispose(); } catch { }
             try { ui.RestoreCursor(); } catch { }
         }
         return exitCode;
@@ -418,14 +423,13 @@ internal static class Program
         SessionManager sessions,
         StatusBarSnapshotCache statusBarCache,
         Action<ManagedSession?> setActiveTurnOrigin,
-        ConcurrentDictionary<long, ManagedSession?> dropOrigins,
         HashSet<long> reconciledDropIds)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
         try
         {
-            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                 .ConfigureAwait(false);
             factory.RefreshCustomInstructions();
             if (!ui.IsStatusBarActive)
@@ -442,7 +446,7 @@ internal static class Program
             {
                 setActiveTurnOrigin(null);
             }
-            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                 .ConfigureAwait(false);
             ui.FlushPendingSubAgentNotices();
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
@@ -469,7 +473,6 @@ internal static class Program
         StatusBarSnapshotCache statusBarCache,
         ConsoleReplKeySource keySource,
         Action<ManagedSession?> setActiveTurnOrigin,
-        ConcurrentDictionary<long, ManagedSession?> dropOrigins,
         HashSet<long> reconciledDropIds,
         CancellationToken shutdownToken)
     {
@@ -483,7 +486,7 @@ internal static class Program
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
             {
-                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
                 factory.RefreshCustomInstructions();
                 if (!ui.IsStatusBarActive)
@@ -500,7 +503,7 @@ internal static class Program
                 {
                     setActiveTurnOrigin(null);
                 }
-                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
@@ -539,7 +542,7 @@ internal static class Program
 
         while (!shutdownToken.IsCancellationRequested)
         {
-            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                 .ConfigureAwait(false);
             statusBarCache.RefreshIfEligible(
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
@@ -641,9 +644,9 @@ internal static class Program
                     {
                         recordHistory = await sshCommands.HandleAsync(input, token).ConfigureAwait(false);
                     }).ConfigureAwait(false);
-                    if (recordHistory)
+                    if (recordHistory && !SshCommandHandler.ContainsSshUriUserinfoPassword(input))
                         replHistory.Record(input);
-                    await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+                    await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                         .ConfigureAwait(false);
                     statusBarCache.MarkDirty();
                     sshSwitchReminderPending = false;
@@ -721,7 +724,7 @@ internal static class Program
 
                 // Session switches replace the active AgentSession and artifact folder; refresh
                 // both before the next model turn.
-                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
                 factory.RefreshCustomInstructions();
                 var preTurnSsh = factory.SshManager.Snapshot;
@@ -743,7 +746,7 @@ internal static class Program
                 {
                     setActiveTurnOrigin(null);
                 }
-                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, dropOrigins, reconciledDropIds)
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
@@ -760,19 +763,22 @@ internal static class Program
         return 0;
     }
 
-    private static async Task ReconcileSshDropsAsync(
+    internal static async Task ReconcileSshDropsAsync(
         AgentFactory factory,
         SessionManager sessions,
         ConsoleUi ui,
         StatusBarSnapshotCache statusBarCache,
-        ConcurrentDictionary<long, ManagedSession?> dropOrigins,
         HashSet<long> reconciledDropIds)
     {
         var notices = factory.SshManager.DrainPendingDropNotices();
+
+        // Always verify committed profile revision against live SSH state independently of the
+        // drop queue so a stale agent can never be admitted for the next turn.
+        await factory.EnsureSshProfileSyncedAsync(CancellationToken.None).ConfigureAwait(false);
+
         if (notices.Count == 0)
             return;
 
-        await factory.SyncSshProfileAsync(CancellationToken.None).ConfigureAwait(false);
         statusBarCache.MarkDirty();
 
         foreach (var notice in notices)
@@ -785,7 +791,7 @@ internal static class Program
                 : $"SSH connection to '{notice.Target}' lost ({notice.Reason}).";
             ui.Warning(msg);
 
-            if (dropOrigins.TryRemove(notice.GenerationId, out var capturedOrigin) && capturedOrigin is not null)
+            if (notice.OriginSession is { } capturedOrigin)
             {
                 await sessions.RecordSshEventAsync(
                     capturedOrigin,

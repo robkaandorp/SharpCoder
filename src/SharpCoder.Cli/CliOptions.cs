@@ -411,15 +411,18 @@ public sealed class CliOptions
                 --ssh-port <n>        Override SSH port (1–65535; conflicts with inline :port).
                 --ssh-key <path>      Explicit SSH private key file (repeatable).
                 --ssh-mode <mode>     read-only | confirm | full (default: confirm, or read-only
-                                      when --read-only is active).
+                                      when --read-only is active). Unattended mutations in 'full'
+                                      mode require explicit CLI -y / --confirm-tools never (never
+                                      YAML confirm-tools: never or redirected auto).
                 --ssh-workdir <path>  Starting remote working directory (default for SFTP paths,
-                                      and ssh_exec when --ssh-shell posix is set).
+                                      and ssh_exec when --ssh-shell posix is set; not confinement).
                 --ssh-shell <profile> none | posix (default: none). Only 'posix' prepends cd for
                                       ssh_exec using --ssh-workdir.
                 --ssh-no-agent        Disable ssh-agent / Windows OpenSSH Agent authentication.
-                --ssh-sandbox         Remote-only tool profile: hide local Bash/files/skills/
-                                      workspace instructions/host Git/sub-agents while connected.
-                                      Incompatible with container --sandbox.
+                --ssh-sandbox         Remote-only tool profile (not OS/remote confinement): hides
+                                      local Bash/files/skills/workspace instructions/host Git/
+                                      sub-agents while retaining ask_user, session artifacts, and
+                                      configured web tools. Incompatible with container --sandbox.
             -v, --version             Print the version and exit.
             -h, --help                Show this help and exit.
 

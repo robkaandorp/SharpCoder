@@ -96,20 +96,20 @@ internal static class TerminalSanitizer
 
     /// <summary>
     /// Sanitizes untrusted or model-generated presentation text (including assistant Markdown
-    /// deltas and replay) by removing C0/C1 controls, ANSI escape/control-string sequences,
-    /// Unicode line/paragraph separators, and Unicode bidi-spoofing characters while preserving
-    /// <c>\n</c>, <c>\r</c>, and <c>\t</c>.
+    /// deltas and replay) by removing C0/C1 controls, bare <c>\r</c>, ANSI escape/control-string
+    /// sequences, Unicode line/paragraph separators, and Unicode bidi-spoofing characters while
+    /// normalizing <c>\r\n</c> to <c>\n</c> and preserving <c>\n</c> and <c>\t</c>.
     /// </summary>
     public static string SanitizePresentationText(string? text)
     {
         if (string.IsNullOrEmpty(text))
             return string.Empty;
 
-        // Fast path when no control, ESC, or bidi/line-separator characters are present.
+        // Fast path when no control, ESC, bare CR, or bidi/line-separator characters are present.
         var needsSanitize = false;
         foreach (var ch in text)
         {
-            if (ch == '\x1b' || ch == '\x7f' || (ch < ' ' && ch is not ('\n' or '\r' or '\t')) ||
+            if (ch == '\x1b' || ch == '\r' || ch == '\x7f' || (ch < ' ' && ch is not ('\n' or '\t')) ||
                 (ch >= '\x80' && ch <= '\x9f') || IsBidiOrLineSeparator(ch))
             {
                 needsSanitize = true;
@@ -119,167 +119,235 @@ internal static class TerminalSanitizer
         if (!needsSanitize)
             return text;
 
-        var sb = new StringBuilder(text.Length);
-        var i = 0;
-        while (i < text.Length)
-        {
-            var c = text[i];
-            if (c == '\x1b')
-            {
-                i = Skip7BitEscapeSequence(text, i);
-                continue;
-            }
-            if (c == '\x9b')
-            {
-                i = SkipCsiBody(text, i + 1);
-                continue;
-            }
-            if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f')
-            {
-                i = SkipControlStringBody(text, i + 1, allowBelTerminator: c == '\x9d');
-                continue;
-            }
-            if (c is '\n' or '\r' or '\t')
-            {
-                sb.Append(c);
-                i++;
-                continue;
-            }
-            if (c < ' ' || c == '\x7f' || (c >= '\x80' && c <= '\x9f') || IsBidiOrLineSeparator(c))
-            {
-                i++;
-                continue;
-            }
-
-            if (Rune.DecodeFromUtf16(text.AsSpan(i), out _, out var consumed) == OperationStatus.Done)
-            {
-                sb.Append(text, i, consumed);
-                i += consumed;
-            }
-            else
-            {
-                i++;
-            }
-        }
-        return sb.ToString();
+        var sanitizer = new StreamingPresentationSanitizer();
+        return sanitizer.SanitizeChunk(text) + sanitizer.Flush();
     }
 
     /// <summary>
-    /// Stateful delta sanitizer for raw streaming output so escape sequences split across two
-    /// deltas (e.g. <c>\x1b</c> followed by <c>[31m</c>) are stripped cleanly without leaking
-    /// partial fragments or altering normal prose bytes.
+    /// O(1)-memory finite-state delta sanitizer for streaming output. Strips 7-bit/8-bit CSI,
+    /// OSC/DCS/SOS/PM/APC control strings (of arbitrary length across arbitrary chunk boundaries
+    /// without losing discard state), C0/C1 controls, bare <c>\r</c>, and Unicode bidi/line
+    /// separators while normalizing <c>\r\n</c> → <c>\n</c> and preserving valid surrogate pairs.
     /// </summary>
     internal sealed class StreamingPresentationSanitizer
     {
-        private const int MaxPendingSequenceChars = 256;
-        private readonly StringBuilder _pending = new();
+        private enum State
+        {
+            Normal,
+            Esc,
+            EscIntermediate,
+            Csi,
+            ControlString,
+            ControlStringEsc,
+        }
+
+        private State _state = State.Normal;
+        private bool _allowBelTerminator;
+        private bool _pendingCr;
+        private char _pendingHighSurrogate;
 
         public string SanitizeChunk(string? chunk)
         {
             if (string.IsNullOrEmpty(chunk))
                 return string.Empty;
 
-            var input = _pending.Length > 0 ? _pending.ToString() + chunk : chunk;
-            _pending.Clear();
-
-            var tailStart = FindIncompleteSequenceTailStart(input);
-            if (tailStart >= 0)
+            var sb = new StringBuilder(chunk.Length);
+            for (var i = 0; i < chunk.Length; i++)
             {
-                var tailLen = input.Length - tailStart;
-                if (tailLen <= MaxPendingSequenceChars)
+                var c = chunk[i];
+
+                // Resolve pending CR first: \r\n -> \n, bare \r -> dropped.
+                if (_pendingCr)
                 {
-                    _pending.Append(input, tailStart, tailLen);
-                    input = input[..tailStart];
+                    _pendingCr = false;
+                    if (c == '\n')
+                    {
+                        sb.Append('\n');
+                        continue;
+                    }
+                }
+
+                // Resolve pending UTF-16 high surrogate if in Normal state.
+                if (_pendingHighSurrogate != '\0')
+                {
+                    var hi = _pendingHighSurrogate;
+                    _pendingHighSurrogate = '\0';
+                    if (_state == State.Normal && char.IsLowSurrogate(c))
+                    {
+                        var rune = new Rune(hi, c);
+                        if (!IsControlOrInvisibleFormat(rune))
+                        {
+                            sb.Append(hi);
+                            sb.Append(c);
+                        }
+                        continue;
+                    }
+                    // Lone high surrogate dropped; fall through to process c normally.
+                }
+
+                switch (_state)
+                {
+                    case State.Normal:
+                        ProcessNormal(c, sb);
+                        break;
+
+                    case State.Esc:
+                        if (c == '[')
+                        {
+                            _state = State.Csi;
+                        }
+                        else if (c is ']' or 'P' or 'X' or '^' or '_')
+                        {
+                            _state = State.ControlString;
+                            _allowBelTerminator = c == ']';
+                        }
+                        else if (c >= 0x20 && c <= 0x2F)
+                        {
+                            _state = State.EscIntermediate;
+                        }
+                        else
+                        {
+                            // Single final byte (or invalid char) completes the 2-byte escape.
+                            _state = State.Normal;
+                        }
+                        break;
+
+                    case State.EscIntermediate:
+                        if (c >= 0x20 && c <= 0x2F)
+                        {
+                            // Stay in intermediate state.
+                        }
+                        else if (c >= 0x30 && c <= 0x7E)
+                        {
+                            _state = State.Normal;
+                        }
+                        else
+                        {
+                            _state = State.Normal;
+                            ProcessNormal(c, sb);
+                        }
+                        break;
+
+                    case State.Csi:
+                        if (c >= 0x20 && c <= 0x3F)
+                        {
+                            // Parameter / intermediate byte.
+                        }
+                        else if (c >= 0x40 && c <= 0x7E)
+                        {
+                            _state = State.Normal;
+                        }
+                        else
+                        {
+                            _state = State.Normal;
+                            ProcessNormal(c, sb);
+                        }
+                        break;
+
+                    case State.ControlString:
+                        if (_allowBelTerminator && c == '\x07')
+                        {
+                            _state = State.Normal;
+                            _allowBelTerminator = false;
+                        }
+                        else if (c == '\x9c') // C1 ST
+                        {
+                            _state = State.Normal;
+                            _allowBelTerminator = false;
+                        }
+                        else if (c == '\x1b')
+                        {
+                            _state = State.ControlStringEsc;
+                        }
+                        // Otherwise discard body char while remaining in ControlString indefinitely.
+                        break;
+
+                    case State.ControlStringEsc:
+                        if (c == '\\')
+                        {
+                            _state = State.Normal;
+                            _allowBelTerminator = false;
+                        }
+                        else if (_allowBelTerminator && c == '\x07')
+                        {
+                            _state = State.Normal;
+                            _allowBelTerminator = false;
+                        }
+                        else if (c == '\x9c')
+                        {
+                            _state = State.Normal;
+                            _allowBelTerminator = false;
+                        }
+                        else if (c == '\x1b')
+                        {
+                            // Stay in ControlStringEsc in case the next char is '\'.
+                        }
+                        else
+                        {
+                            _state = State.ControlString;
+                        }
+                        break;
                 }
             }
 
-            return SanitizePresentationText(input);
+            return sb.ToString();
         }
 
         public string Flush()
         {
-            if (_pending.Length == 0)
-                return string.Empty;
-            var remaining = _pending.ToString();
-            _pending.Clear();
-            return SanitizePresentationText(remaining);
+            // Drop any dangling lone CR, lone high surrogate, or incomplete escape sequence.
+            _pendingCr = false;
+            _pendingHighSurrogate = '\0';
+            _state = State.Normal;
+            _allowBelTerminator = false;
+            return string.Empty;
         }
 
-        private static int FindIncompleteSequenceTailStart(string s)
+        private void ProcessNormal(char c, StringBuilder sb)
         {
-            // Scan backwards a bounded window for a dangling ESC or C1 introducer whose terminator
-            // has not arrived yet.
-            var startSearch = Math.Max(0, s.Length - MaxPendingSequenceChars);
-            for (var i = s.Length - 1; i >= startSearch; i--)
+            if (c == '\x1b')
             {
-                var c = s[i];
-                if (c == '\x1b')
-                {
-                    var end = Skip7BitEscapeSequence(s, i);
-                    // Incomplete if Skip7BitEscapeSequence ran to end-of-string without seeing a
-                    // valid terminator.
-                    if (end >= s.Length && IsIncomplete7BitEscape(s, i))
-                        return i;
-                    return -1;
-                }
-                if (c == '\x9b')
-                {
-                    if (IsIncompleteCsi(s, i + 1))
-                        return i;
-                    return -1;
-                }
-                if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f')
-                {
-                    if (IsIncompleteControlString(s, i + 1, allowBelTerminator: c == '\x9d'))
-                        return i;
-                    return -1;
-                }
+                _state = State.Esc;
+                return;
             }
-            return -1;
-        }
-
-        private static bool IsIncomplete7BitEscape(string s, int escIndex)
-        {
-            var i = escIndex + 1;
-            if (i >= s.Length)
-                return true;
-            var next = s[i];
-            if (next == '[')
-                return IsIncompleteCsi(s, i + 1);
-            if (next is ']' or 'P' or 'X' or '^' or '_')
-                return IsIncompleteControlString(s, i + 1, allowBelTerminator: next == ']');
-            while (i < s.Length && s[i] >= 0x20 && s[i] <= 0x2F)
-                i++;
-            return i >= s.Length;
-        }
-
-        private static bool IsIncompleteCsi(string s, int start)
-        {
-            var i = start;
-            while (i < s.Length && s[i] >= 0x20 && s[i] <= 0x3F)
-                i++;
-            return i >= s.Length;
-        }
-
-        private static bool IsIncompleteControlString(string s, int start, bool allowBelTerminator)
-        {
-            var i = start;
-            while (i < s.Length)
+            if (c == '\x9b')
             {
-                if (allowBelTerminator && s[i] == '\x07')
-                    return false;
-                if (s[i] == '\x9c')
-                    return false;
-                if (s[i] == '\x1b')
-                {
-                    if (i + 1 >= s.Length)
-                        return true;
-                    if (s[i + 1] == '\\')
-                        return false;
-                }
-                i++;
+                _state = State.Csi;
+                return;
             }
-            return true;
+            if (c is '\x90' or '\x98' or '\x9d' or '\x9e' or '\x9f')
+            {
+                _state = State.ControlString;
+                _allowBelTerminator = c == '\x9d';
+                return;
+            }
+            if (c == '\r')
+            {
+                _pendingCr = true;
+                return;
+            }
+            if (c is '\n' or '\t')
+            {
+                sb.Append(c);
+                return;
+            }
+            if (c < ' ' || c == '\x7f' || (c >= '\x80' && c <= '\x9f') || IsBidiOrLineSeparator(c))
+            {
+                return;
+            }
+            if (char.IsHighSurrogate(c))
+            {
+                _pendingHighSurrogate = c;
+                return;
+            }
+            if (char.IsLowSurrogate(c))
+            {
+                return;
+            }
+
+            var rune = new Rune(c);
+            if (!IsControlOrInvisibleFormat(rune))
+                sb.Append(c);
         }
     }
 

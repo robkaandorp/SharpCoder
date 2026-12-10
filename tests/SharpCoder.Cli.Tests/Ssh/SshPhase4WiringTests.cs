@@ -344,7 +344,7 @@ public sealed class SshPhase4WiringTests : IDisposable
             PreDotenvSshAuthSock = sockInWork,
         };
 
-        var err = factory.CheckContainerSshOverlap("ops@prod", [keyInWork]);
+        var err = factory.CheckContainerSshOverlap("ops@prod", portOverride: null, explicitIdentityFiles: [keyInWork]);
         Assert.NotNull(err);
         Assert.Contains("SSH_AUTH_SOCK", err, StringComparison.Ordinal);
 
@@ -493,6 +493,365 @@ public sealed class SshPhase4WiringTests : IDisposable
         Assert.Contains("ssh_lost", s2Log, StringComparison.Ordinal);
     }
 
+    // --------------------------------------------------------- Phase 4 review hardening regressions
+
+    [Fact]
+    public async Task SshAuthorizationGate_YamlNeverOnTty_StillPromptsInFullMode()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var mgr = CreateManager(sftp: true, out _);
+        await mgr.ConnectAsync(new SshConnectSpec("ops@prod", RequestedMode: SshAccessMode.Full), ct);
+
+        // Local policy is Never (as when loaded from YAML confirm-tools: never),
+        // but allowUnattendedSsh is FALSE (not from explicit CLI -y). On a TTY, full mode MUST still prompt!
+        var localPolicy = new ToolAuthorizationPolicy(new DummyLocalPrompter(), ToolConfirmationMode.Never);
+        var prompter = new ScriptedAuthPrompter(canPrompt: true, 'y');
+        var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), prompter, allowUnattendedSsh: false);
+
+        var ch = new SshTurnChannel("t-yaml", "s1");
+        using (SshTurnContext.EnterTurnScope(ch))
+        {
+            ch.BeginToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "c1" });
+            var decision = await gate.AuthorizeSshAsync(
+                "ssh_exec",
+                new Dictionary<string, object?> { ["command"] = "id" },
+                subAgentId: null,
+                ct);
+            Assert.True(decision.IsAllowed);
+            Assert.Equal(1, prompter.SingleKeyCalls);
+            ch.CompleteToolCall(new ToolCallUpdate { Name = "ssh_exec", CallId = "c1" });
+        }
+    }
+
+    [Fact]
+    public async Task ContainerOverlap_RefusesFixedRootsWithoutStartupSsh_ReplPortExpansion_AndIntermediateSymlinks()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var workDir = CreateWorkDir();
+        var homeInWork = Path.Combine(workDir, "nested-home");
+        Directory.CreateDirectory(homeInWork);
+
+        // 1. Fixed root overlap at startup WITHOUT --ssh refuses BEFORE container runner is ever called!
+        var runnerCalled = 0;
+        var fakeRunner = new CountingContainerRunner(() => Interlocked.Increment(ref runnerCalled));
+        var noSshOptions = CliOptions.Parse([
+            "--home", homeInWork,
+            "--workdir", workDir,
+            "--bash",
+            "--sandbox", "docker",
+            "--no-session-history",
+            "chat",
+        ])!;
+        await using (var factory = new AgentFactory(
+            noSshOptions,
+            new ConsoleUi { RenderConsole = new TestConsole() },
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => new CapturingChatClient(),
+            containerProcessRunner: fakeRunner)
+        {
+            TrustedSshHomePath = homeInWork,
+        })
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => factory.CreateAsync(null, ct));
+            Assert.Contains("overlaps", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(0, runnerCalled);
+        }
+
+        // 2. REPL /ssh connect with -p 2222 expands %p in ~/.ssh/config IdentityFile into workDir and refuses BEFORE transport!
+        var safeHome = Path.Combine(_tempDir, "safe-home");
+        Directory.CreateDirectory(safeHome);
+        var sshDir = Path.Combine(_tempDir, "ssh-cfg-dir");
+        Directory.CreateDirectory(sshDir);
+        var configFile = Path.Combine(sshDir, "config");
+        var keyTarget = Path.Combine(workDir, "key_2222");
+        await File.WriteAllTextAsync(configFile, $"Host prod\n  HostName 10.0.0.1\n  IdentityFile {Path.Combine(workDir, "key_%p")}\n", ct);
+
+        var transportCalls = 0;
+        var countingTransport = new CountingTransport(() => Interlocked.Increment(ref transportCalls));
+        var parser = new SshConfigParser(configPath: configFile, sshDirectory: sshDir, userHome: _tempDir);
+        var mgr = new SshConnectionManager(
+            countingTransport,
+            parser,
+            new AppOwnedKnownHostsStore(safeHome, canSave: false),
+            new NullAgentClient(),
+            new ScriptedAuthPrompter(true));
+        await using var _ = mgr;
+
+        var replOptions = CliOptions.Parse(["--home", safeHome, "--workdir", workDir, "--no-session-history", "chat"])!;
+        await using var replFactory = new AgentFactory(
+            replOptions,
+            new ConsoleUi { RenderConsole = new TestConsole() },
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => new CapturingChatClient(),
+            sshConfigParser: parser)
+        {
+            TrustedSshHomePath = safeHome,
+            PreDotenvUserProfile = _tempDir,
+        };
+
+        var console = new TestConsole { Profile = { Width = 300 } };
+        var ui = new ConsoleUi { RenderConsole = console };
+        var cmdHandler = new SshCommandHandler(
+            mgr,
+            parser,
+            ui,
+            syncProfile: _ => Task.CompletedTask,
+            canPromptInteractive: () => true,
+            isContainerSandboxActive: () => true,
+            validateResolvedConfigForContainer: replFactory.ValidateResolvedConfigForContainer);
+
+        await cmdHandler.HandleAsync("/ssh connect prod -p 2222", ct);
+        Assert.Equal(0, transportCalls);
+        Assert.Contains("overlaps", console.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(keyTarget, console.Output, StringComparison.OrdinalIgnoreCase);
+
+        // 3. Intermediate directory symlink pointing into workDir is caught on Unix!
+        if (!OperatingSystem.IsWindows())
+        {
+            var outer = Path.Combine(_tempDir, "outer-link-parent");
+            Directory.CreateDirectory(outer);
+            var linkPath = Path.Combine(outer, "link-to-work");
+            Directory.CreateSymbolicLink(linkPath, workDir);
+            var nestedKeyViaLink = Path.Combine(linkPath, "sub", "id_ed25519");
+            var err = replFactory.CheckContainerSshOverlap("ops@prod", portOverride: 22, explicitIdentityFiles: [nestedKeyViaLink]);
+            Assert.NotNull(err);
+            Assert.Contains("overlaps", err, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task SshCommandHandler_SplitQuotedUriPassword_DraftMasking_AndWindowsTrailingBackslash()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var console = new TestConsole();
+        var ui = new ConsoleUi { RenderConsole = console };
+        await using var mgr = CreateManager(sftp: true, out _);
+
+        var handler = new SshCommandHandler(
+            mgr,
+            new SshConfigParser(Path.Combine(_tempDir, "missing_ssh_config")),
+            ui,
+            syncProfile: _ => Task.CompletedTask,
+            canPromptInteractive: () => true);
+
+        // Split-quoted URI password MUST be rejected without echoing secret or returning true for history!
+        var ok = await handler.HandleAsync("/ssh connect ssh://alice\":SplitSecret99\"@prod", ct);
+        Assert.False(ok);
+        Assert.DoesNotContain("SplitSecret99", console.Output, StringComparison.Ordinal);
+
+        // Draft masking preserves exact string length 1:1 while hiding password!
+        var raw = "/ssh connect ssh://alice:Secret123@prod";
+        var masked = SshCommandHandler.MaskSshDraftForDisplay(raw);
+        Assert.Equal(raw.Length, masked.Length);
+        Assert.DoesNotContain("Secret123", masked, StringComparison.Ordinal);
+        Assert.Contains("ssh://alice:*********@prod", masked, StringComparison.Ordinal);
+
+        // Windows CommandLineToArgvW double-quote backslash rules: trailing \\, UNC \\server\share, escaped \"
+        var tokens = SshCommandHandler.Tokenize("""/ssh connect prod -i "C:\Users\alice\\" -i "\\server\share\id_ed25519" --workdir "a\"b" """);
+        Assert.Equal(["/ssh", "connect", "prod", "-i", @"C:\Users\alice\", "-i", @"\\server\share\id_ed25519", "--workdir", "a\"b"], tokens);
+    }
+
+    [Fact]
+    public async Task PreparedAgentRebind_AcrossModelSwitchWithDistinctDisposableClient_UsesNewClientAndPreservesReasoningDefault()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var workDir = CreateWorkDir();
+        var homeDir = Path.Combine(_tempDir, "rebind-model-home");
+        Directory.CreateDirectory(homeDir);
+
+        var options = CliOptions.Parse([
+            "--home", homeDir,
+            "--workdir", workDir,
+            "--reasoning", "high",
+            "--ssh", "ops@prod",
+            "--ssh-mode", "confirm",
+            "chat",
+        ])!;
+
+        var ui = new ConsoleUi { RenderConsole = new TestConsole(), StatusInteractiveOverride = true };
+        var fakeTransport = new FakeTransport(sftp: true, posixRename: true);
+        var client1 = new CapturingChatClient();
+        var client2 = new CapturingChatClient();
+        var clientCalls = 0;
+
+        using var sessions = new SessionManager(new SharpCoderHome(homeDir, SharpCoderHomeSource.CommandLine), options, "test");
+        var active = await sessions.LoadOrCreateAsync(ct);
+
+        await using var factory = new AgentFactory(
+            options,
+            ui,
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => Interlocked.Increment(ref clientCalls) == 1 ? client1 : client2,
+            sshTransport: fakeTransport,
+            sshConfigParser: new SshConfigParser(Path.Combine(_tempDir, "missing_ssh_config")),
+            knownHostsStore: new AppOwnedKnownHostsStore(homeDir, canSave: false),
+            sshAgentClient: new NullAgentClient(),
+            sshPrompter: new ScriptedAuthPrompter(true))
+        {
+            ArtifactTools = new SessionArtifactTools(sessions, options),
+            SubAgentOriginSessionProvider = () => sessions.Active,
+        };
+
+        await factory.CreateAsync(active.Session, ct);
+
+        // Explicitly reset reasoning to provider default (/reasoning default -> null)!
+        factory.SetReasoning(null);
+
+        // Prepare session rebind BEFORE a /model switch replaces & disposes client1!
+        await using var prepared = factory.PrepareRebindForSession(active);
+        Assert.True(await factory.SwitchModelAsync("copilot/new-model", ct));
+        Assert.True(client1.Disposed);
+
+        // Commit & finish housekeeping -> MUST NOT restore disposed client1, and MUST preserve null reasoning!
+        var nextSession = await sessions.NewAsync("next", ct, onCommitted: s => prepared.Commit(s));
+        await prepared.FinishHousekeepingAsync();
+
+        await factory.Agent.ExecuteAsync(nextSession.Session, "ping", ct);
+        Assert.Equal(1, client2.CallCount);
+        Assert.Null(client2.LastOptions?.Reasoning);
+
+        // Also preserve null reasoning across SyncSshProfileAsync!
+        await factory.SshManager.SetRemoteOnlyProfileAsync(true, ct);
+        await factory.SyncSshProfileAsync(ct);
+        await factory.Agent.ExecuteAsync(nextSession.Session, "ping2", ct);
+        Assert.Equal(2, client2.CallCount);
+        Assert.Null(client2.LastOptions?.Reasoning);
+    }
+
+    [Fact]
+    public async Task StartupSsh_NonInteractiveExecOnlyAndInternalTimeout_FailWithInvalidOperation_NotCancel()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var workDir = CreateWorkDir();
+
+        // 1. Non-interactive confirm mode with SFTP unavailable -> ssh_exec cannot run -> 0 usable tools -> InvalidOperationException!
+        var opts1 = CliOptions.Parse(["--workdir", workDir, "--no-session-history", "--ssh", "ops@prod", "--ssh-mode", "confirm", "chat"])!;
+        await using (var f1 = new AgentFactory(
+            opts1,
+            new ConsoleUi { RenderConsole = new TestConsole(), StatusInteractiveOverride = false },
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => new CapturingChatClient(),
+            sshTransport: new FakeTransport(sftp: false, posixRename: false),
+            sshConfigParser: new SshConfigParser(Path.Combine(_tempDir, "missing_ssh_config")),
+            knownHostsStore: new AppOwnedKnownHostsStore(_tempDir, canSave: false),
+            sshAgentClient: new NullAgentClient(),
+            sshPrompter: new ScriptedAuthPrompter(canPrompt: false))
+        {
+            CanPromptSshInteractive = () => false,
+        })
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => f1.CreateAsync(null, ct));
+            Assert.Contains("no usable SSH tools", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 2. Internal transport timeout (WasCancelled=false) throws InvalidOperationException, NOT OperationCanceledException!
+        var opts2 = CliOptions.Parse(["--workdir", workDir, "--no-session-history", "--ssh", "ops@prod", "chat"])!;
+        await using (var f2 = new AgentFactory(
+            opts2,
+            new ConsoleUi { RenderConsole = new TestConsole() },
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => new CapturingChatClient(),
+            sshTransport: new FailingTransport("SSH authentication timed out after 90 seconds.", wasCancelled: false),
+            sshConfigParser: new SshConfigParser(Path.Combine(_tempDir, "missing_ssh_config")),
+            knownHostsStore: new AppOwnedKnownHostsStore(_tempDir, canSave: false),
+            sshAgentClient: new NullAgentClient(),
+            sshPrompter: new ScriptedAuthPrompter(true)))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => f2.CreateAsync(null, ct));
+            Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task DropOriginCapturedAtomically_ReconcilesIntoOriginAndNotSwitchedSession_AndUiReportsRemoteOnly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var homeDir = Path.Combine(_tempDir, "drop-home");
+        var workDir = CreateWorkDir();
+        var options = CliOptions.Parse([
+            "--home", homeDir,
+            "--workdir", workDir,
+            "--bash",
+            "--sub-agents",
+            "--ssh", "ops@prod",
+            "--ssh-sandbox",
+            "chat",
+        ])!;
+
+        var console = new TestConsole();
+        var ui = new ConsoleUi { RenderConsole = console, StatusInteractiveOverride = true };
+        var fakeTransport = new FakeTransport(sftp: true, posixRename: true);
+        using var sessions = new SessionManager(new SharpCoderHome(homeDir, SharpCoderHomeSource.CommandLine), options, "test");
+        var s1 = await sessions.LoadOrCreateAsync(ct);
+
+        await using var factory = new AgentFactory(
+            options,
+            ui,
+            new EnvironmentDigest((_, _, _, _) => null),
+            _ => new CapturingChatClient(),
+            sshTransport: fakeTransport,
+            sshConfigParser: new SshConfigParser(Path.Combine(_tempDir, "missing_ssh_config")),
+            knownHostsStore: new AppOwnedKnownHostsStore(homeDir, canSave: false),
+            sshAgentClient: new NullAgentClient(),
+            sshPrompter: new ScriptedAuthPrompter(true))
+        {
+            SubAgentOriginSessionProvider = () => sessions.Active,
+        };
+        factory.SshManager.CaptureDropOrigin = () => sessions.Active;
+        await factory.CreateAsync(s1.Session, ct);
+
+        // Verify ShowConfiguration & ConfigManager reflect remote-only suppression
+        factory.ShowConfiguration(s1.Info);
+        Assert.Contains("remote-only", console.Output, StringComparison.OrdinalIgnoreCase);
+        var cfgConsole = new TestConsole();
+        var cfgMgr = new ConfigManager(options, new ConsoleUi { RenderConsole = cfgConsole }, null, [], isRemoteOnlySsh: () => factory.IsRemoteOnlySshProfile);
+        cfgMgr.Show();
+        Assert.Contains("disabled (remote-only SSH)", cfgConsole.Output, StringComparison.Ordinal);
+
+        // Drop happens while s1 is active -> origin s1 captured on notice immediately!
+        fakeTransport.LastSession!.SimulateDrop("tcp reset");
+        var reconciled = new HashSet<long>();
+        var cache = new StatusBarSnapshotCache();
+        await Program.ReconcileSshDropsAsync(factory, sessions, ui, cache, reconciled);
+
+        var s1Events = await File.ReadAllTextAsync(s1.EventsPath!, ct);
+        Assert.Contains("ssh_lost", s1Events, StringComparison.Ordinal);
+        Assert.Equal(SshConnectionState.LostLocked, factory.SshManager.Snapshot.State);
+    }
+
+    private sealed class DummyLocalPrompter : IToolConfirmationPrompter
+    {
+        public Task<ToolConfirmationAnswer> AskAsync(ToolAuthorizationContext context, CancellationToken ct) =>
+            Task.FromResult(ToolConfirmationAnswer.No);
+    }
+
+    private sealed class CountingContainerRunner(Action onRun) : IContainerProcessRunner
+    {
+        public Task<ContainerProcessResult> RunAsync(string executable, IReadOnlyList<string> arguments, int timeoutMs, CancellationToken ct)
+        {
+            onRun();
+            return Task.FromResult(new ContainerProcessResult(1, "", "should not run", false));
+        }
+
+        public void TryRunSync(string executable, IReadOnlyList<string> arguments, int timeoutMs) =>
+            onRun();
+    }
+
+    private sealed class CountingTransport(Action onConnect) : ISshTransport
+    {
+        public Task<SshConnectOutcome> ConnectAsync(SshConnectRequest request, long generationId, CancellationToken ct)
+        {
+            onConnect();
+            return Task.FromResult<SshConnectOutcome>(new SshConnectOutcome.Failed("should not connect"));
+        }
+    }
+
+    private sealed class FailingTransport(string error, bool wasCancelled) : ISshTransport
+    {
+        public Task<SshConnectOutcome> ConnectAsync(SshConnectRequest request, long generationId, CancellationToken ct) =>
+            Task.FromResult<SshConnectOutcome>(new SshConnectOutcome.Failed(error, WasCancelled: wasCancelled));
+    }
+
     // --------------------------------------------------------- Helpers
 
     private string CreateWorkDir()
@@ -517,12 +876,18 @@ public sealed class SshPhase4WiringTests : IDisposable
     {
         public string LastSystemPrompt { get; private set; } = string.Empty;
         public List<string> LastToolNames { get; private set; } = [];
+        public ChatOptions? LastOptions { get; private set; }
+        public int CallCount { get; private set; }
+        public bool Disposed { get; private set; }
         public ChatClientMetadata Metadata { get; } = new("test");
-        public void Dispose() { }
+        public void Dispose() => Disposed = true;
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(Disposed, this);
+            CallCount++;
+            LastOptions = options;
             var list = messages.ToList();
             LastSystemPrompt = list.FirstOrDefault(m => m.Role == ChatRole.System)?.Text ?? string.Empty;
             LastToolNames = options?.Tools?.Select(t => t.Name).ToList() ?? [];
@@ -596,14 +961,18 @@ public sealed class SshPhase4WiringTests : IDisposable
     private sealed class ScriptedAuthPrompter(bool canPrompt, params char[] keys) : ISshAuthPrompter
     {
         private readonly Queue<char> _keys = new(keys);
+        public int SingleKeyCalls { get; private set; }
         public bool CanPrompt => canPrompt;
         public Task<SshHostKeyDecision> ConfirmUnknownHostKeyAsync(SshHostKeyInfo info, bool canSavePin, SshStrictHostKeyChecking strictPolicy, CancellationToken ct) =>
             Task.FromResult(SshHostKeyDecision.TrustOnce);
         public Task ShowHostKeyConflictAsync(SshHostKeyInfo info, bool isRevoked, CancellationToken ct) => Task.CompletedTask;
         public Task<char[]?> PromptSecretAsync(string promptLabel, CancellationToken ct) => Task.FromResult<char[]?>(null);
         public Task<char[][]?> PromptKeyboardInteractiveAsync(SshKeyboardInteractivePrompt prompt, CancellationToken ct) => Task.FromResult<char[][]?>(null);
-        public Task<char?> PromptSingleKeyAsync(IReadOnlySet<char> allowedLowerChars, char defaultLowerChar, CancellationToken ct) =>
-            Task.FromResult<char?>(_keys.Count > 0 ? _keys.Dequeue() : defaultLowerChar);
+        public Task<char?> PromptSingleKeyAsync(IReadOnlySet<char> allowedLowerChars, char defaultLowerChar, CancellationToken ct)
+        {
+            SingleKeyCalls++;
+            return Task.FromResult<char?>(_keys.Count > 0 ? _keys.Dequeue() : defaultLowerChar);
+        }
     }
 
     private sealed class DummyQuestionPrompter(Func<bool> available) : IUserQuestionPrompter

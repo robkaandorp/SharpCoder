@@ -23,6 +23,7 @@ internal sealed class ConfigManager
     private readonly RuntimeModelSettings? _settings;
     private readonly bool? _cliSubAgentsEnabled;
     private readonly InputOwnershipGate? _inputOwnership;
+    private readonly Func<bool>? _isRemoteOnlySsh;
     private string _activePath;
     private bool _configFileLoaded;
 
@@ -41,12 +42,14 @@ internal sealed class ConfigManager
         Func<bool>? canPromptInteractively = null,
         Func<char?>? readCreateFolderKey = null,
         RuntimeModelSettings? settings = null,
-        InputOwnershipGate? inputOwnership = null)
+        InputOwnershipGate? inputOwnership = null,
+        Func<bool>? isRemoteOnlySsh = null)
     {
         _options = options;
         _ui = ui;
         _settings = settings;
         _inputOwnership = inputOwnership ?? ui.InputOwnership;
+        _isRemoteOnlySsh = isRemoteOnlySsh;
         _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
@@ -138,10 +141,13 @@ internal sealed class ConfigManager
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
         AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
         var subAgents = _options.SubAgents;
+        var remoteOnlySsh = _isRemoteOnlySsh?.Invoke() == true;
         AddSetting(table, "sub-agents", subAgents.Enabled
-            ? (subAgents.Models.Count == 0
-                ? "on [dim](main model)[/]"
-                : $"on [dim]({subAgents.Models.Count} model(s))[/]")
+            ? remoteOnlySsh
+                ? "[yellow]disabled (remote-only SSH)[/]"
+                : (subAgents.Models.Count == 0
+                    ? "on [dim](main model)[/]"
+                    : $"on [dim]({subAgents.Models.Count} model(s))[/]")
             : "[dim]off[/]", "sub-agents.enabled");
         if (subAgents.Enabled || subAgents.Models.Count > 0)
         {

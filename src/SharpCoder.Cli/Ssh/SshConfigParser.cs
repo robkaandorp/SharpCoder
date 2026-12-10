@@ -35,6 +35,7 @@ internal sealed class SshConfigParser
 
     public string ConfigPath => _configPath;
     public string SshDirectory => _sshDirectory;
+    public string UserHome => _userHome;
 
     /// <summary>Resolves OpenSSH configuration for <paramref name="target"/>.</summary>
     public SshResolvedConfig Resolve(

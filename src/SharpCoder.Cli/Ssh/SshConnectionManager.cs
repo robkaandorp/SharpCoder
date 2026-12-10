@@ -13,7 +13,8 @@ internal sealed record SshConnectSpec(
     bool DisableAgent = false,
     bool RemoteOnlyProfile = false,
     bool IsInteractive = true,
-    IReadOnlyList<string>? DefaultIdentityPathsOverride = null);
+    IReadOnlyList<string>? DefaultIdentityPathsOverride = null,
+    Func<SshResolvedConfig, string?>? ValidateResolvedConfig = null);
 
 /// <summary>Result of a <see cref="SshConnectionManager"/> connect or transition operation.</summary>
 internal sealed record SshTransitionResult(
@@ -29,7 +30,8 @@ internal sealed record SshDropNotice(
     long GenerationId,
     string Target,
     string Reason,
-    bool LockedOutLocalTools);
+    bool LockedOutLocalTools,
+    ManagedSession? OriginSession = null);
 
 /// <summary>Live connection generation bound to one authenticated SSH transport.</summary>
 internal sealed class SshConnectionGeneration
@@ -170,6 +172,25 @@ internal sealed class SshConnectionManager : IAsyncDisposable
     /// <summary>Raised outside all manager locks when an unexpected transport drop is observed.</summary>
     public event Action<SshDropNotice>? DropObserved;
 
+    /// <summary>
+    /// Optional callback capturing the owning <see cref="ManagedSession"/> at the exact moment a
+    /// transport drop is observed, before the notice is enqueued for foreground reconciliation.
+    /// </summary>
+    public Func<ManagedSession?>? CaptureDropOrigin { get; set; }
+
+    /// <summary>
+    /// Executes <paramref name="reader"/> while holding <c>_snapshotLock</c> so callers can
+    /// validate <see cref="SshProfileSnapshot.ProfileRevision"/> atomically with profile publication
+    /// (deadlock-free because <see cref="SshConnectionManager"/> never calls external delegates under
+    /// <c>_snapshotLock</c>).
+    /// </summary>
+    public T ReadSnapshotUnderLock<T>(Func<SshProfileSnapshot, T> reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        lock (_snapshotLock)
+            return reader(_snapshot);
+    }
+
     public bool IsGenerationLive(long generationId)
     {
         lock (_snapshotLock)
@@ -225,6 +246,11 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 return new SshTransitionResult(Succeeded: false, ErrorMessage: ex.Message);
             }
 
+            if (spec.ValidateResolvedConfig?.Invoke(resolvedConfig) is { } validationError)
+            {
+                return new SshTransitionResult(Succeeded: false, ErrorMessage: validationError);
+            }
+
             if (!string.IsNullOrEmpty(spec.InitialWorkDirectory) &&
                 TerminalSanitizer.ContainsControlOrBidi(spec.InitialWorkDirectory))
             {
@@ -243,7 +269,8 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 _knownHostsStore,
                 spec.DisableAgent,
                 spec.IsInteractive,
-                spec.DefaultIdentityPathsOverride);
+                spec.DefaultIdentityPathsOverride,
+                TrustedUserProfile: _configParser.UserHome);
 
             var outcome = await _transport.ConnectAsync(connectReq, genId, opCt).ConfigureAwait(false);
             if (outcome is SshConnectOutcome.Failed failed)
@@ -670,11 +697,15 @@ internal sealed class SshConnectionManager : IAsyncDisposable
             lostGen.Session.TransportLost -= OnSessionTransportLost;
             lostGen.CancelAndDisposeOffThread();
 
+            ManagedSession? capturedOrigin = null;
+            try { capturedOrigin = CaptureDropOrigin?.Invoke(); } catch { }
+
             var notice = new SshDropNotice(
                 generationId,
                 lostGen.DisplayTarget,
                 TerminalSanitizer.SanitizeSingleLine(reason, 200),
-                published.State == SshConnectionState.LostLocked);
+                published.State == SshConnectionState.LostLocked,
+                capturedOrigin);
             _pendingDrops.Enqueue(notice);
 
             _ = Task.Run(() => SafeDisposeSessionAsync(lostGen.Session));

@@ -133,9 +133,14 @@ internal static class MarkdownRenderer
 
     private static IRenderable RenderCodeBlock(IEnumerable<string> lines, string? info)
     {
-        var language = info?.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        var rawLanguage = info?.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault();
-        var content = lines.Select(l => (IRenderable)new Text(l, new Style(Color.Green))).ToList();
+        var language = string.IsNullOrWhiteSpace(rawLanguage)
+            ? null
+            : Markup.Escape(TerminalSanitizer.SanitizeSingleLine(rawLanguage, 48));
+        var content = lines
+            .Select(l => (IRenderable)new Text(TerminalSanitizer.SanitizePresentationText(l), new Style(Color.Green)))
+            .ToList();
         if (content.Count == 0)
             content.Add(new Text(string.Empty));
 
@@ -306,11 +311,11 @@ internal static class MarkdownRenderer
         switch (inline)
         {
             case LiteralInline literal:
-                paragraph.Append(literal.Content.ToString(), baseStyle.Style);
+                paragraph.Append(TerminalSanitizer.SanitizePresentationText(literal.Content.ToString()), baseStyle.Style);
                 break;
 
             case CodeInline code:
-                paragraph.Append(code.Content, Merge(baseStyle.Style, CodeStyle));
+                paragraph.Append(TerminalSanitizer.SanitizePresentationText(code.Content), Merge(baseStyle.Style, CodeStyle));
                 break;
 
             case EmphasisInline emphasis:
@@ -319,21 +324,35 @@ internal static class MarkdownRenderer
                 break;
 
             case LinkInline { IsImage: false } link:
-                paragraph.Append(PlainText(link), Merge(baseStyle.Style, LinkStyle), new Link(link.Url ?? string.Empty));
+            {
+                var safeLabel = TerminalSanitizer.SanitizePresentationText(PlainText(link));
+                var safeUrl = SanitizeLinkTarget(link.Url);
+                if (safeUrl.Length > 0)
+                    paragraph.Append(safeLabel, Merge(baseStyle.Style, LinkStyle), new Link(safeUrl));
+                else
+                    paragraph.Append(safeLabel, Merge(baseStyle.Style, LinkStyle));
                 break;
+            }
 
             case LinkInline { IsImage: true } image:
                 paragraph.Append("[image: ", Merge(baseStyle.Style, DimGrey));
-                paragraph.Append(PlainText(image), Merge(baseStyle.Style, new Style(Color.Grey, decoration: Decoration.Italic)));
+                paragraph.Append(TerminalSanitizer.SanitizePresentationText(PlainText(image)), Merge(baseStyle.Style, new Style(Color.Grey, decoration: Decoration.Italic)));
                 paragraph.Append("]", Merge(baseStyle.Style, DimGrey));
                 break;
 
             case AutolinkInline autolink:
-                paragraph.Append(autolink.Url, Merge(baseStyle.Style, LinkStyle), new Link(autolink.Url));
+            {
+                var safeLabel = TerminalSanitizer.SanitizePresentationText(autolink.Url);
+                var safeUrl = SanitizeLinkTarget(autolink.Url);
+                if (safeUrl.Length > 0)
+                    paragraph.Append(safeLabel, Merge(baseStyle.Style, LinkStyle), new Link(safeUrl));
+                else
+                    paragraph.Append(safeLabel, Merge(baseStyle.Style, LinkStyle));
                 break;
+            }
 
             case HtmlInline html:
-                paragraph.Append(html.Tag, Merge(baseStyle.Style, new Style(Color.Grey, decoration: Decoration.Dim)));
+                paragraph.Append(TerminalSanitizer.SanitizePresentationText(html.Tag), Merge(baseStyle.Style, new Style(Color.Grey, decoration: Decoration.Dim)));
                 break;
 
             case LineBreakInline lineBreak:
@@ -348,7 +367,7 @@ internal static class MarkdownRenderer
                 break;
 
             default:
-                var text = PlainInline(inline);
+                var text = TerminalSanitizer.SanitizePresentationText(PlainInline(inline));
                 if (text.Length > 0)
                     paragraph.Append(text, baseStyle.Style);
                 break;
@@ -444,6 +463,17 @@ internal static class MarkdownRenderer
                 break;
         }
         return sb.ToString();
+    }
+
+    private static string SanitizeLinkTarget(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+            return string.Empty;
+        var clean = TerminalSanitizer.SanitizeForDisplay(rawUrl, preserveNewlines: false).Trim();
+        // Reject link targets that contain whitespace or brackets/controls that could break OSC 8.
+        if (clean.Length == 0 || clean.Length > 2048 || clean.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            return string.Empty;
+        return clean;
     }
 }
 

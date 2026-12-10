@@ -19,7 +19,7 @@ internal sealed partial class SshCommandHandler
     private readonly Func<CancellationToken, Task> _syncProfile;
     private readonly Func<bool> _canPromptInteractive;
     private readonly Func<bool> _isContainerSandboxActive;
-    private readonly Func<string, IReadOnlyList<string>?, string?> _checkContainerOverlap;
+    private readonly Func<SshResolvedConfig, IReadOnlyList<string>?, string?> _validateResolvedConfigForContainer;
     private readonly Action? _clearBlanketGrant;
     private readonly Func<string, string, string?, string?, CancellationToken, Task>? _recordEvent;
 
@@ -30,7 +30,7 @@ internal sealed partial class SshCommandHandler
         Func<CancellationToken, Task> syncProfile,
         Func<bool>? canPromptInteractive = null,
         Func<bool>? isContainerSandboxActive = null,
-        Func<string, IReadOnlyList<string>?, string?>? checkContainerOverlap = null,
+        Func<SshResolvedConfig, IReadOnlyList<string>?, string?>? validateResolvedConfigForContainer = null,
         Action? clearBlanketGrant = null,
         Func<string, string, string?, string?, CancellationToken, Task>? recordEvent = null)
     {
@@ -41,7 +41,7 @@ internal sealed partial class SshCommandHandler
         _canPromptInteractive = canPromptInteractive ??
             (() => ui.CanPromptInteractive && !Console.IsInputRedirected && !Console.IsOutputRedirected);
         _isContainerSandboxActive = isContainerSandboxActive ?? (() => false);
-        _checkContainerOverlap = checkContainerOverlap ?? ((_, _) => null);
+        _validateResolvedConfigForContainer = validateResolvedConfigForContainer ?? ((_, _) => null);
         _clearBlanketGrant = clearBlanketGrant;
         _recordEvent = recordEvent;
     }
@@ -86,6 +86,14 @@ internal sealed partial class SshCommandHandler
         catch (ArgumentException ex)
         {
             _ui.Error(ex.Message);
+            return false;
+        }
+
+        // Also scan reconstructed tokens so passwords split across adjacent quoted segments
+        // (e.g. ssh://alice":secret"@prod) are caught and never echoed in diagnostics or history!
+        if (tokens.Any(ContainsSshUriUserinfoPassword))
+        {
+            _ui.Error("Inline passwords in ssh:// URLs are not allowed — omit the password and enter it at the masked prompt.");
             return false;
         }
 
@@ -282,19 +290,11 @@ internal sealed partial class SshCommandHandler
             return true;
         }
 
-        if (_isContainerSandboxActive())
+        var containerActive = _isContainerSandboxActive();
+        if (containerActive && sandbox)
         {
-            if (sandbox)
-            {
-                _ui.Error("Cannot enable remote-only /ssh sandbox while container --sandbox is active.");
-                return true;
-            }
-
-            if (_checkContainerOverlap(rawTarget, keys) is { } overlapError)
-            {
-                _ui.Error(overlapError);
-                return true;
-            }
+            _ui.Error("Cannot enable remote-only /ssh sandbox while container --sandbox is active.");
+            return true;
         }
 
         var spec = new SshConnectSpec(
@@ -306,10 +306,13 @@ internal sealed partial class SshCommandHandler
             ShellProfile: shell,
             DisableAgent: noAgent,
             RemoteOnlyProfile: sandbox,
-            IsInteractive: _canPromptInteractive());
+            IsInteractive: _canPromptInteractive(),
+            ValidateResolvedConfig: containerActive
+                ? cfg => _validateResolvedConfigForContainer(cfg, keys)
+                : null);
 
         var result = await _sshManager.ConnectAsync(spec, ct).ConfigureAwait(false);
-        if (result.WasCancelled)
+        if (result.WasCancelled && ct.IsCancellationRequested)
             throw new OperationCanceledException(ct);
 
         if (!result.Succeeded)
@@ -682,10 +685,33 @@ internal sealed partial class SshCommandHandler
                 var closed = false;
                 while (i < input.Length)
                 {
-                    if (input[i] == '\\' && i + 1 < input.Length && input[i + 1] == '"')
+                    if (input[i] == '\\')
                     {
-                        current.Append('"');
-                        i += 2;
+                        var slashCount = 0;
+                        while (i < input.Length && input[i] == '\\')
+                        {
+                            slashCount++;
+                            i++;
+                        }
+
+                        if (i < input.Length && input[i] == '"')
+                        {
+                            // Windows CommandLineToArgvW rule: 2N backslashes before '"' emit N
+                            // backslashes and close the quote; 2N+1 emit N backslashes + literal '"'.
+                            current.Append('\\', slashCount / 2);
+                            if ((slashCount & 1) == 1)
+                            {
+                                current.Append('"');
+                                i++;
+                                continue;
+                            }
+                            closed = true;
+                            i++;
+                            break;
+                        }
+
+                        // Backslashes not preceding '"' are preserved verbatim (e.g. C:\Users\... or \\server\share).
+                        current.Append('\\', slashCount);
                         continue;
                     }
                     if (input[i] == '"')
@@ -713,8 +739,33 @@ internal sealed partial class SshCommandHandler
         return tokens;
     }
 
-    private static bool ContainsSshUriUserinfoPassword(string raw) =>
+    internal static bool ContainsSshUriUserinfoPassword(string raw) =>
         SshUriUserinfoPasswordPattern().IsMatch(raw);
+
+    /// <summary>
+    /// Masks inline password characters in <c>ssh://user:pass@host</c> inside an interactive
+    /// <c>/ssh</c> draft 1:1 with <c>*</c> so live rendering and submitted echo preserve exact
+    /// cursor column coordinates while never displaying raw password characters.
+    /// </summary>
+    internal static string MaskSshDraftForDisplay(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return text;
+        var trimmed = text.TrimStart();
+        if (!IsSshSlashCommand(trimmed) || !trimmed.Contains("ssh://", StringComparison.OrdinalIgnoreCase))
+            return text;
+
+        return SshUriUserinfoPasswordPattern().Replace(text, match =>
+        {
+            var val = match.Value;
+            var schemeEnd = val.IndexOf("://", StringComparison.Ordinal) + 3;
+            var colon = val.IndexOf(':', schemeEnd);
+            var at = val.LastIndexOf('@');
+            if (colon < 0 || at <= colon)
+                return val;
+            return val[..(colon + 1)] + new string('*', at - colon - 1) + val[at..];
+        });
+    }
 
     private static string RequireOptionValue(List<string> args, ref int i, string flag)
     {

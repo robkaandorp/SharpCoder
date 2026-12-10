@@ -716,12 +716,16 @@ public sealed class ConsoleUi
         SpectreWidgets.WriteBlankLine(RenderConsole);
         SpectreWidgets.WriteWidget(RenderConsole, new Rule { Style = new Style(Color.Grey) });
 
+        var safeStatus = TerminalSanitizer.SanitizeSingleLine(result.Status, 64);
+        var safeModelId = result.ModelId is { Length: > 0 } m
+            ? TerminalSanitizer.SanitizeSingleLine(m, 128)
+            : null;
         SpectreWidgets.WriteMarkupLine(RenderConsole,
-            $"[{color}]{glyph} {Markup.Escape(result.Status)}[/]" +
-            (result.ModelId is { Length: > 0 } m ? $"  [dim]model: {Markup.Escape(m)}[/]" : string.Empty));
+            $"[{color}]{glyph} {Markup.Escape(safeStatus)}[/]" +
+            (safeModelId is { Length: > 0 } ? $"  [dim]model: {Markup.Escape(safeModelId)}[/]" : string.Empty));
 
         if (result.Status != "Success" && !string.IsNullOrWhiteSpace(result.Message))
-            SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{color}]{Markup.Escape(result.Message)}[/]");
+            SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{color}]{Markup.Escape(TerminalSanitizer.SanitizeForDisplay(result.Message, preserveNewlines: false))}[/]");
         if (note is not null)
             SpectreWidgets.WriteMarkupLine(RenderConsole, $"[{Warn}]{note}[/]");
 

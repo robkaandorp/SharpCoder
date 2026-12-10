@@ -43,6 +43,23 @@ internal interface ISshAuthPrompter
         IReadOnlySet<char> allowedLowerChars,
         char defaultLowerChar,
         CancellationToken ct);
+
+    /// <summary>
+    /// Executes an interactive approval sequence (preview rendering, prompt output, single-key read,
+    /// and decision commit/output) inside a single foreground terminal-ownership and status-pause scope.
+    /// </summary>
+    async Task<char?> PromptApprovalAsync(
+        Action renderPreviewAndPrompt,
+        IReadOnlySet<char> allowedLowerChars,
+        char defaultLowerChar,
+        Action<char?>? onAnswered,
+        CancellationToken ct)
+    {
+        renderPreviewAndPrompt();
+        var key = await PromptSingleKeyAsync(allowedLowerChars, defaultLowerChar, ct).ConfigureAwait(false);
+        onAnswered?.Invoke(key);
+        return key;
+    }
 }
 
 /// <summary>Channel exposed to worker threads during <see cref="SshForegroundPromptBroker"/> connect loops.</summary>
@@ -476,47 +493,74 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
         if (!CanPrompt)
             return Task.FromResult<char?>(null);
 
+        return RunUnderForegroundOwnership(ct, () => ReadSingleKeyCore(allowedLowerChars, defaultLowerChar, ct));
+    }
+
+    public Task<char?> PromptApprovalAsync(
+        Action renderPreviewAndPrompt,
+        IReadOnlySet<char> allowedLowerChars,
+        char defaultLowerChar,
+        Action<char?>? onAnswered,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(renderPreviewAndPrompt);
+        ArgumentNullException.ThrowIfNull(allowedLowerChars);
+        ct.ThrowIfCancellationRequested();
+        if (!CanPrompt)
+            return Task.FromResult<char?>(null);
+
         return RunUnderForegroundOwnership(ct, () =>
         {
-            var deadline = Environment.TickCount64 + (long)_promptTimeout.TotalMilliseconds;
-            while (true)
-            {
-                var remainingMs = deadline - Environment.TickCount64;
-                if (remainingMs <= 0)
-                {
-                    DrainPendingKeys();
-                    return (char?)defaultLowerChar;
-                }
-
-                var key = ReadKeyWakeable(TimeSpan.FromMilliseconds(remainingMs), ct);
-                if (key is null)
-                {
-                    DrainPendingKeys();
-                    return (char?)defaultLowerChar;
-                }
-
-                var k = key.Value;
-                if (IsCtrlC(k))
-                {
-                    DrainPendingKeys();
-                    _requestOperationCancel?.Invoke();
-                    throw new OperationCanceledException(ct);
-                }
-
-                if (k.Key == ConsoleKey.Escape)
-                {
-                    DrainPendingKeys();
-                    return (char?)defaultLowerChar;
-                }
-
-                if (k.Key == ConsoleKey.Enter)
-                    return (char?)defaultLowerChar;
-
-                var lower = char.ToLowerInvariant(k.KeyChar);
-                if (allowedLowerChars.Contains(lower))
-                    return (char?)lower;
-            }
+            renderPreviewAndPrompt();
+            var key = ReadSingleKeyCore(allowedLowerChars, defaultLowerChar, ct);
+            onAnswered?.Invoke(key);
+            return key;
         });
+    }
+
+    private char? ReadSingleKeyCore(
+        IReadOnlySet<char> allowedLowerChars,
+        char defaultLowerChar,
+        CancellationToken ct)
+    {
+        var deadline = Environment.TickCount64 + (long)_promptTimeout.TotalMilliseconds;
+        while (true)
+        {
+            var remainingMs = deadline - Environment.TickCount64;
+            if (remainingMs <= 0)
+            {
+                DrainPendingKeys();
+                return defaultLowerChar;
+            }
+
+            var key = ReadKeyWakeable(TimeSpan.FromMilliseconds(remainingMs), ct);
+            if (key is null)
+            {
+                DrainPendingKeys();
+                return defaultLowerChar;
+            }
+
+            var k = key.Value;
+            if (IsCtrlC(k))
+            {
+                DrainPendingKeys();
+                _requestOperationCancel?.Invoke();
+                throw new OperationCanceledException(ct);
+            }
+
+            if (k.Key == ConsoleKey.Escape)
+            {
+                DrainPendingKeys();
+                return defaultLowerChar;
+            }
+
+            if (k.Key == ConsoleKey.Enter)
+                return defaultLowerChar;
+
+            var lower = char.ToLowerInvariant(k.KeyChar);
+            if (allowedLowerChars.Contains(lower))
+                return lower;
+        }
     }
 
     private Task<T> RunUnderForegroundOwnership<T>(CancellationToken ct, Func<T> action)

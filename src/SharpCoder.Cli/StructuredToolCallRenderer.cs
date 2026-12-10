@@ -145,14 +145,22 @@ internal sealed class StructuredToolCallRenderer
         }
 
         SshRenderFacts? sshFacts = null;
-        if (SshTools.IsSshToolName(detail.Name))
+        var isSsh = SshTools.IsSshToolName(detail.Name);
+        if (isSsh)
             SshRenderFactsStore.TryGet(detail, out sshFacts);
 
-        var sshFailed = IsSshFailure(sshFacts);
-        var status = detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true ||
-                     subAgentResult?.Failed == true || sshFailed
-            ? "[red]✗[/]"
-            : "[green]✓[/]";
+        var sshKind = isSsh ? ClassifySshOutcome(detail, sshFacts) : SshDisplayOutcomeKind.Ok;
+        var status = isSsh
+            ? sshKind switch
+            {
+                SshDisplayOutcomeKind.Ok => "[green]✓[/]",
+                SshDisplayOutcomeKind.Unknown => "[dim]?[/]",
+                _ => "[red]✗[/]",
+            }
+            : detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true ||
+              subAgentResult?.Failed == true
+                ? "[red]✗[/]"
+                : "[green]✓[/]";
         var label = Label(detail.Name);
         var facts = detail.Facts;
         var args = detail.Arguments;
@@ -213,7 +221,7 @@ internal sealed class StructuredToolCallRenderer
     private void RenderColumns(string status, string label, CompactSubject subject,
         string right, string? rightMarkup = null)
     {
-        var glyph = status.Contains("✗") ? "✗" : "✓";
+        var glyph = status.Contains("✗") ? "✗" : status.Contains("?") ? "?" : "✓";
         var prefixWidth = ToolDisplayFormatters.CellWidth($"  🔧 {glyph} {label}  ");
 
         // Give the subject at least a short visible slice (the tail of a filename) before
@@ -462,14 +470,31 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Plain(string.Join(", ", parts)), string.Empty);
     }
 
-    private static bool IsSshFailure(SshRenderFacts? facts) =>
-        facts is not null && (
-            facts.Denied ||
-            facts.Cancelled ||
-            facts.ErrorDiagnostic is not null ||
-            facts.CommandOutcome is SshCommandOutcome.TimedOut or SshCommandOutcome.Cancelled or
-                SshCommandOutcome.TransportLost or SshCommandOutcome.UnknownExitStatus ||
-            (facts.ExitCode is { } ec && ec != 0));
+    private enum SshDisplayOutcomeKind
+    {
+        Ok,
+        Refused,
+        Cancelled,
+        Error,
+        Unknown,
+    }
+
+    private static SshDisplayOutcomeKind ClassifySshOutcome(ToolCallUpdate detail, SshRenderFacts? facts)
+    {
+        if (detail.IsError)
+            return SshDisplayOutcomeKind.Error;
+        if (facts is null)
+            return SshDisplayOutcomeKind.Unknown;
+        if (facts.Denied)
+            return SshDisplayOutcomeKind.Refused;
+        if (facts.Cancelled || facts.CommandOutcome == SshCommandOutcome.Cancelled)
+            return SshDisplayOutcomeKind.Cancelled;
+        if (facts.ErrorDiagnostic is not null ||
+            facts.CommandOutcome is SshCommandOutcome.TimedOut or SshCommandOutcome.TransportLost or SshCommandOutcome.UnknownExitStatus ||
+            (facts.ExitCode is { } ec && ec != 0))
+            return SshDisplayOutcomeKind.Error;
+        return SshDisplayOutcomeKind.Ok;
+    }
 
     private void RenderSshExec(string status, string label, SshRenderFacts? facts,
         IReadOnlyDictionary<string, object?> args, string elapsed)
@@ -494,7 +519,7 @@ internal sealed class StructuredToolCallRenderer
     private static (string Plain, string Markup) FormatSshExecOutcome(SshRenderFacts? facts)
     {
         if (facts is null)
-            return ("done", "[dim]done[/]");
+            return ("outcome unknown", "[dim]outcome unknown[/]");
         if (facts.Denied)
             return ("refused", "[yellow]refused[/]");
         if (facts.Cancelled || facts.CommandOutcome == SshCommandOutcome.Cancelled)
@@ -516,16 +541,18 @@ internal sealed class StructuredToolCallRenderer
         IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
     {
         var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
-        if (facts?.Denied == true)
-            return (CompactSubject.Path(path), "refused");
-        if (facts?.ErrorDiagnostic is not null)
-            return (CompactSubject.Path(path), "error");
-        if (facts?.StartLine is { } s && facts.EndLine is { } e)
+        if (facts is null)
+            return (CompactSubject.RemotePath(path), "outcome unknown");
+        if (facts.Denied)
+            return (CompactSubject.RemotePath(path), "refused");
+        if (facts.ErrorDiagnostic is not null)
+            return (CompactSubject.RemotePath(path), "error");
+        if (facts.StartLine is { } s && facts.EndLine is { } e)
         {
             var chars = facts.Chars is { } c ? $" · {c:n0} chars" : string.Empty;
-            return (CompactSubject.Path(path), $"{s}–{e}{chars}");
+            return (CompactSubject.RemotePath(path), $"{s}–{e}{chars}");
         }
-        return (CompactSubject.Path(path), facts?.Chars is { } n ? $"{n:n0} chars" : string.Empty);
+        return (CompactSubject.RemotePath(path), facts.Chars is { } n ? $"{n:n0} chars" : string.Empty);
     }
 
     private static (CompactSubject, string) SshListParts(
@@ -534,40 +561,46 @@ internal sealed class StructuredToolCallRenderer
         var path = !string.IsNullOrWhiteSpace(facts?.Subject)
             ? facts.Subject
             : ToolDisplayFormatters.Argument(args, "path") ?? ".";
-        if (facts?.Denied == true)
-            return (CompactSubject.Path(path), "refused");
-        if (facts?.ErrorDiagnostic is not null)
-            return (CompactSubject.Path(path), "error");
-        if (facts?.EntryCount is { } n)
+        if (facts is null)
+            return (CompactSubject.RemotePath(path), "outcome unknown");
+        if (facts.Denied)
+            return (CompactSubject.RemotePath(path), "refused");
+        if (facts.ErrorDiagnostic is not null)
+            return (CompactSubject.RemotePath(path), "error");
+        if (facts.EntryCount is { } n)
         {
             var suffix = facts.Truncated ? " (truncated)" : string.Empty;
-            return (CompactSubject.Path(path), $"{n:n0} {(n == 1 ? "entry" : "entries")}{suffix}");
+            return (CompactSubject.RemotePath(path), $"{n:n0} {(n == 1 ? "entry" : "entries")}{suffix}");
         }
-        return (CompactSubject.Path(path), string.Empty);
+        return (CompactSubject.RemotePath(path), string.Empty);
     }
 
     private static (CompactSubject, string) SshWriteParts(
         IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
     {
         var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
-        if (facts?.Denied == true)
-            return (CompactSubject.Path(path), "refused");
-        if (facts?.ErrorDiagnostic is not null)
-            return (CompactSubject.Path(path), "error");
-        return (CompactSubject.Path(path), facts?.Chars is { } n ? $"{n:n0} chars" : string.Empty);
+        if (facts is null)
+            return (CompactSubject.RemotePath(path), "outcome unknown");
+        if (facts.Denied)
+            return (CompactSubject.RemotePath(path), "refused");
+        if (facts.ErrorDiagnostic is not null)
+            return (CompactSubject.RemotePath(path), "error");
+        return (CompactSubject.RemotePath(path), facts.Chars is { } n ? $"{n:n0} chars" : string.Empty);
     }
 
     private static (CompactSubject, string) SshEditParts(
         IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
     {
         var path = !string.IsNullOrWhiteSpace(facts?.Subject) ? facts.Subject : ToolDisplayFormatters.Argument(args, "path");
-        if (facts?.Denied == true)
-            return (CompactSubject.Path(path), "refused");
-        if (facts?.ErrorDiagnostic is not null)
-            return (CompactSubject.Path(path), "error");
-        if (facts?.RemovedChars is { } r && facts.AddedChars is { } a)
-            return (CompactSubject.Path(path), $"−{r:n0}/+{a:n0} chars");
-        return (CompactSubject.Path(path), string.Empty);
+        if (facts is null)
+            return (CompactSubject.RemotePath(path), "outcome unknown");
+        if (facts.Denied)
+            return (CompactSubject.RemotePath(path), "refused");
+        if (facts.ErrorDiagnostic is not null)
+            return (CompactSubject.RemotePath(path), "error");
+        if (facts.RemovedChars is { } r && facts.AddedChars is { } a)
+            return (CompactSubject.RemotePath(path), $"−{r:n0}/+{a:n0} chars");
+        return (CompactSubject.RemotePath(path), string.Empty);
     }
 
     /// <summary>
@@ -596,9 +629,9 @@ internal sealed class StructuredToolCallRenderer
             "web_fetch" => CompactSubject.Plain(ToolDisplayFormatters.Argument(args, "url") ?? "?"),
             "ssh_exec" => CompactSubject.Plain(TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(args, "command"), 120)),
             "ssh_read_file" or "ssh_write_file" or "ssh_edit_file" =>
-                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path")),
+                CompactSubject.RemotePath(ToolDisplayFormatters.Argument(args, "path")),
             "ssh_list_dir" =>
-                CompactSubject.Path(ToolDisplayFormatters.Argument(args, "path") ?? "."),
+                CompactSubject.RemotePath(ToolDisplayFormatters.Argument(args, "path") ?? "."),
             UserQuestionTools.AskUserToolName => CompactSubject.Plain(QuestionSubjectFromArgs(args) ?? "?"),
             _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
                 SubAgentToolDisplay.StartSubject(detail.Name, args),
@@ -627,16 +660,23 @@ internal sealed class StructuredToolCallRenderer
             UserQuestionRenderFactsStore.TryGet(detail, out var qFacts) &&
             qFacts?.Cancelled == true;
         SshRenderFacts? sshFacts = null;
-        if (SshTools.IsSshToolName(detail.Name))
+        var isSsh = SshTools.IsSshToolName(detail.Name);
+        if (isSsh)
             SshRenderFactsStore.TryGet(detail, out sshFacts);
 
-        var sshRefused = sshFacts?.Denied == true;
-        var sshCancelled = sshFacts?.Cancelled == true || sshFacts?.CommandOutcome == SshCommandOutcome.Cancelled;
-        var sshError = sshFacts is not null && !sshRefused && !sshCancelled && IsSshFailure(sshFacts);
-
-        var status = detail.IsError || sshError ? "[red]✗ error[/]"
-            : WasRefused(detail) || sshRefused ? "[yellow]✗ refused[/]"
-            : questionCancelled || sshCancelled ? "[yellow]✗ cancelled[/]"
+        var sshKind = isSsh ? ClassifySshOutcome(detail, sshFacts) : SshDisplayOutcomeKind.Ok;
+        var status = isSsh
+            ? sshKind switch
+            {
+                SshDisplayOutcomeKind.Ok => "[green]✓ ok[/]",
+                SshDisplayOutcomeKind.Refused => "[yellow]✗ refused[/]",
+                SshDisplayOutcomeKind.Cancelled => "[yellow]✗ cancelled[/]",
+                SshDisplayOutcomeKind.Unknown => "[yellow]? unknown[/]",
+                _ => "[red]✗ error[/]",
+            }
+            : detail.IsError ? "[red]✗ error[/]"
+            : WasRefused(detail) ? "[yellow]✗ refused[/]"
+            : questionCancelled ? "[yellow]✗ cancelled[/]"
             : "[green]✓ ok[/]";
         var elapsed = ToolDisplayFormatters.Duration(detail.Elapsed);
         var grid = new Grid().AddColumn();
@@ -651,13 +691,10 @@ internal sealed class StructuredToolCallRenderer
             foreach (var (key, value) in detail.Arguments)
             {
                 var safeKey = TerminalSanitizer.SanitizeSingleLine(key, 80);
-                var text = ToolDisplayFormatters.FormatValue(value);
+                var text = TerminalSanitizer.SanitizePresentationText(ToolDisplayFormatters.FormatValue(value));
                 if (text.Length > 600) text = text[..599] + "…";
-                foreach (var line in text.Replace("\r\n", "\n").Split('\n').Take(8))
-                {
-                    var safeLine = TerminalSanitizer.SanitizeForDisplay(line, preserveNewlines: false);
-                    grid.AddRow(new Markup($"  [dim]{Markup.Escape(safeKey)}:[/] {Markup.Escape(safeLine)}"));
-                }
+                foreach (var line in text.Split('\n').Take(8))
+                    grid.AddRow(new Markup($"  [dim]{Markup.Escape(safeKey)}:[/] {Markup.Escape(line)}"));
             }
         }
 
@@ -698,21 +735,26 @@ internal sealed class StructuredToolCallRenderer
         }
 
         grid.AddRow(new Markup("[dim]RESULT[/]"));
-        var result = detail.Result ?? "(no result)";
-        var resultLines = result.Replace("\r\n", "\n").Split('\n');
+        var sanitizedResult = TerminalSanitizer.SanitizePresentationText(detail.Result ?? "(no result)");
+        var resultLines = sanitizedResult.Split('\n');
         foreach (var line in resultLines.Take(40))
-        {
-            var safeLine = TerminalSanitizer.SanitizeForDisplay(line, preserveNewlines: false);
-            grid.AddRow(new Markup("  " + Markup.Escape(safeLine)));
-        }
+            grid.AddRow(new Markup("  " + Markup.Escape(line)));
         if (resultLines.Length > 40)
             grid.AddRow(new Markup($"  [dim]… {resultLines.Length - 40} more lines[/]"));
 
+        var borderColor = isSsh
+            ? sshKind switch
+            {
+                SshDisplayOutcomeKind.Ok => Color.Cyan1,
+                SshDisplayOutcomeKind.Unknown => Color.Yellow,
+                _ => Color.Red,
+            }
+            : detail.IsError || WasRefused(detail) ? Color.Red : Color.Cyan1;
         var panel = new Panel(grid)
         {
             Header = new PanelHeader($" 🔧 {Label(detail.Name)}  {status}  {Markup.Escape(elapsed)} "),
             Border = BoxBorder.Rounded,
-            BorderStyle = new Style(detail.IsError || WasRefused(detail) || sshRefused || sshCancelled || sshError ? Color.Red : Color.Cyan1),
+            BorderStyle = new Style(borderColor),
             Expand = true,
         };
         SpectreWidgets.WriteWidget(_console, panel);

@@ -64,12 +64,12 @@ internal static partial class SessionHistoryReplay
         string RightMarkup,
         string? SecondLineMarkup);
 
-    private readonly record struct ToolResultInfo(string? Text, bool HasException);
+    private readonly record struct ToolResultInfo(string? Text, bool HasException, int MessageIndex);
 
     /// <summary>
     /// Groups <paramref name="history"/> into displayable turns, pairing assistant
-    /// <see cref="FunctionCallContent"/> calls with their <see cref="FunctionResultContent"/>
-    /// outcomes and separating compaction summaries into dedicated markers.
+    /// <see cref="FunctionCallContent"/> calls with their subsequent <see cref="ChatRole.Tool"/>
+    /// <see cref="FunctionResultContent"/> outcomes and separating compaction summaries.
     /// </summary>
     internal static IReadOnlyList<ReplayTurn> ExtractTurns(IList<ChatMessage>? history)
     {
@@ -79,22 +79,26 @@ internal static partial class SessionHistoryReplay
         var resultsByCallId = new Dictionary<string, ToolResultInfo>(StringComparer.Ordinal);
         var resultCountsByCallId = new Dictionary<string, int>(StringComparer.Ordinal);
         var callCountsByCallId = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var message in history)
+        for (var idx = 0; idx < history.Count; idx++)
         {
+            var message = history[idx];
             if (message is null)
                 continue;
             foreach (var content in message.Contents)
             {
-                if (content is FunctionCallContent call && !string.IsNullOrEmpty(call.CallId))
+                if (message.Role == ChatRole.Assistant &&
+                    content is FunctionCallContent call && !string.IsNullOrEmpty(call.CallId))
                 {
                     callCountsByCallId[call.CallId] = callCountsByCallId.GetValueOrDefault(call.CallId) + 1;
                 }
-                else if (content is FunctionResultContent result && !string.IsNullOrEmpty(result.CallId))
+                else if (message.Role == ChatRole.Tool &&
+                         content is FunctionResultContent result && !string.IsNullOrEmpty(result.CallId))
                 {
                     resultCountsByCallId[result.CallId] = resultCountsByCallId.GetValueOrDefault(result.CallId) + 1;
                     resultsByCallId[result.CallId] = new ToolResultInfo(
                         FormatResultPayload(result.Result),
-                        result.Exception is not null);
+                        result.Exception is not null,
+                        idx);
                 }
             }
         }
@@ -118,8 +122,9 @@ internal static partial class SessionHistoryReplay
             pendingSteps = null;
         }
 
-        foreach (var message in history)
+        for (var idx = 0; idx < history.Count; idx++)
         {
+            var message = history[idx];
             if (message is null)
                 continue;
 
@@ -155,7 +160,7 @@ internal static partial class SessionHistoryReplay
                     continue;
                 }
 
-                var steps = ExtractAssistantSteps(message, resultsByCallId, callCountsByCallId, resultCountsByCallId);
+                var steps = ExtractAssistantSteps(message, idx, resultsByCallId, callCountsByCallId, resultCountsByCallId);
                 if (steps.Count == 0)
                     continue;
 
@@ -745,6 +750,7 @@ internal static partial class SessionHistoryReplay
 
     private static IReadOnlyList<ReplayStep> ExtractAssistantSteps(
         ChatMessage message,
+        int messageIndex,
         IReadOnlyDictionary<string, ToolResultInfo> resultsByCallId,
         IReadOnlyDictionary<string, int> callCountsByCallId,
         IReadOnlyDictionary<string, int> resultCountsByCallId)
@@ -780,18 +786,23 @@ internal static partial class SessionHistoryReplay
                 case FunctionCallContent call:
                     FlushText();
                     var callId = call.CallId ?? string.Empty;
-                    var hasUniqueMatch = !string.IsNullOrEmpty(callId) &&
+                    ToolResultInfo result = default;
+                    var hasResult = !string.IsNullOrEmpty(callId) &&
+                        resultsByCallId.TryGetValue(callId, out result) &&
+                        result.MessageIndex > messageIndex;
+                    var hasUniqueMatch = hasResult &&
                         callCountsByCallId.TryGetValue(callId, out var cc) && cc == 1 &&
                         resultCountsByCallId.TryGetValue(callId, out var rc) && rc == 1;
-                    resultsByCallId.TryGetValue(callId, out var result);
+                    var toolName = call.Name ?? "tool";
+                    var useResult = SshTools.IsSshToolName(toolName) ? hasUniqueMatch : hasResult;
                     var args = call.Arguments is not null
                         ? new Dictionary<string, object?>(call.Arguments, StringComparer.Ordinal)
                         : EmptyArguments;
                     steps.Add(new ReplayToolStep(
-                        call.Name ?? "tool",
+                        toolName,
                         args,
-                        result.Text,
-                        result.HasException,
+                        useResult ? result.Text : null,
+                        useResult && result.HasException,
                         hasUniqueMatch));
                     break;
             }
@@ -998,8 +1009,8 @@ internal static partial class SessionHistoryReplay
         }
 
         var pathSubject = step.Name == "ssh_list_dir"
-            ? CompactSubject.Path(SanitizeSingleLine(TryGetStringArg(args, "path")) ?? ".")
-            : CompactSubject.Path(SanitizeSingleLine(TryGetStringArg(args, "path")));
+            ? CompactSubject.RemotePath(SanitizeSingleLine(TryGetStringArg(args, "path")) ?? ".")
+            : CompactSubject.RemotePath(SanitizeSingleLine(TryGetStringArg(args, "path")));
 
         return new FormattedToolCall(
             statusMarkup,
@@ -1024,7 +1035,7 @@ internal static partial class SessionHistoryReplay
             "timed_out" => ("✗", "[red]✗[/]", "timed out", "[red]timed out[/]"),
             "cancelled" => ("✗", "[yellow]✗[/]", "cancelled", "[yellow]cancelled[/]"),
             "transport_lost" => ("✗", "[red]✗[/]", "transport lost", "[red]transport lost[/]"),
-            "unknown_exit_status" => ("✗", "[yellow]✗[/]", "exit ?", "[yellow]exit ?[/]"),
+            "unknown_exit" or "unknown_exit_status" => ("✗", "[yellow]✗[/]", "exit ?", "[yellow]exit ?[/]"),
             "refused" => ("✗", "[yellow]✗[/]", "refused", "[yellow]refused[/]"),
             "error" => ("✗", "[red]✗[/]", "error", "[red]error[/]"),
             _ => ("?", "[dim]?[/]", "outcome unknown", "[dim]outcome unknown[/]"),

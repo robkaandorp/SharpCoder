@@ -13,21 +13,25 @@ internal readonly struct CompactSubject
     private readonly string _plain;
     private readonly SubjectStyle _style;
 
-    private CompactSubject(string plain, SubjectStyle style)
+    private CompactSubject(string plain, SubjectStyle style, bool normalizeBackslashes = true)
     {
         // Tool names, model ids and task text are untrusted. Keep the compact line to one row
         // and never pass terminal-control characters, ANSI sequences, or bidi overrides through
         // to Spectre markup or raw ANSI.
-        var firstLine = plain.Replace('\\', '/').Replace("\r\n", "\n").Split('\n')[0];
+        var normalized = normalizeBackslashes ? plain.Replace('\\', '/') : plain;
+        var firstLine = normalized.Replace("\r\n", "\n").Split('\n')[0];
         _plain = TerminalSanitizer.SanitizeForDisplay(firstLine, preserveNewlines: false).TrimEnd();
         _style = style;
     }
 
-    public static CompactSubject Path(string? path) => new(path ?? "(no path)", SubjectStyle.Path);
+    public static CompactSubject Path(string? path) => new(path ?? "(no path)", SubjectStyle.Path, normalizeBackslashes: true);
 
-    public static CompactSubject Bold(string text) => new(text, SubjectStyle.Bold);
+    /// <summary>POSIX/remote path subject that preserves literal backslashes in filenames.</summary>
+    public static CompactSubject RemotePath(string? path) => new(path ?? "(no path)", SubjectStyle.Path, normalizeBackslashes: false);
 
-    public static CompactSubject Plain(string text) => new(text, SubjectStyle.Plain);
+    public static CompactSubject Bold(string text) => new(text, SubjectStyle.Bold, normalizeBackslashes: false);
+
+    public static CompactSubject Plain(string text) => new(text, SubjectStyle.Plain, normalizeBackslashes: false);
 
     /// <summary>Clips to <paramref name="maxWidth"/> visible cells and returns both forms.</summary>
     public (string Plain, string Markup) Clip(int maxWidth)
