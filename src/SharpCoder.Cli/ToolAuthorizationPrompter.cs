@@ -73,6 +73,9 @@ internal sealed class ToolAuthorizationPolicy
         "git_push",
         "git_fetch",
         "git_pull",
+        "ssh_exec",
+        "ssh_write_file",
+        "ssh_edit_file",
     };
 
     /// <summary>
@@ -92,7 +95,13 @@ internal sealed class ToolAuthorizationPolicy
     private readonly ToolConfirmationMode _mode;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private bool _allowAll;
-    private bool _denyAll;
+    private volatile bool _denyAll;
+
+    /// <summary>True once the user has chosen <c>[s]top-all</c> in this session.</summary>
+    internal bool IsDenyAll => _denyAll;
+
+    /// <summary>Configured CLI confirmation mode.</summary>
+    internal ToolConfirmationMode Mode => _mode;
 
     /// <summary>Creates a policy.</summary>
     /// <param name="prompter">The injected prompt UI.</param>
@@ -101,6 +110,27 @@ internal sealed class ToolAuthorizationPolicy
     {
         _prompter = prompter;
         _mode = mode;
+    }
+
+    /// <summary>Marks <c>[s]top-all</c> under the shared policy gate.</summary>
+    internal void SetDenyAllUnderLock() => _denyAll = true;
+
+    /// <summary>
+    /// Executes an SSH authorization evaluation serialized behind the exact same <see cref="_gate"/>
+    /// used by local and host-Git confirmations so stop-all transitions are globally atomic.
+    /// </summary>
+    internal async Task<T> ExecuteUnderGateAsync<T>(Func<Task<T>> action, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>The delegate to assign to <c>AgentOptions.AuthorizeTool</c>.</summary>
@@ -128,19 +158,20 @@ internal sealed class ToolAuthorizationPolicy
         // guarded. Always-prompt host Git tools never bypass confirmation via mode=Never.
         if (!alwaysPrompt && !SensitiveTools.Contains(toolName))
             return ToolAuthorizationDecision.Allow;
-        if (!alwaysPrompt && _mode == ToolConfirmationMode.Never)
-            return ToolAuthorizationDecision.Allow;
 
         // Serialize both the prompt and the state transition: two concurrent "always" answers
-        // would otherwise each draw a prompt. Await the gate instead of blocking a worker.
+        // would otherwise each draw a prompt. Check _denyAll FIRST so [s]top-all takes precedence
+        // over both mode=Never and any earlier [a]lways blanket grant.
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ct.ThrowIfCancellationRequested();
-            if (!alwaysPrompt && _allowAll)
-                return ToolAuthorizationDecision.Allow;
             if (_denyAll)
                 return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
+            if (!alwaysPrompt && _mode == ToolConfirmationMode.Never)
+                return ToolAuthorizationDecision.Allow;
+            if (!alwaysPrompt && _allowAll)
+                return ToolAuthorizationDecision.Allow;
 
             var answer = promptContext is null
                 ? ToolConfirmationAnswer.No // fail closed when there is nothing to show/ask
@@ -167,12 +198,12 @@ internal sealed class ToolAuthorizationPolicy
         ct.ThrowIfCancellationRequested();
         var alwaysPrompt = AlwaysPromptTools.Contains(toolName);
         if (!alwaysPrompt && !SensitiveTools.Contains(toolName)) return ToolAuthorizationDecision.Allow;
-        if (!alwaysPrompt && _mode == ToolConfirmationMode.Never) return ToolAuthorizationDecision.Allow;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!alwaysPrompt && _allowAll) return ToolAuthorizationDecision.Allow;
             if (_denyAll) return ToolAuthorizationDecision.Deny(NoFurtherCallsReason);
+            if (!alwaysPrompt && _mode == ToolConfirmationMode.Never) return ToolAuthorizationDecision.Allow;
+            if (!alwaysPrompt && _allowAll) return ToolAuthorizationDecision.Allow;
             return Apply(answer, alwaysPrompt);
         }
         finally
@@ -181,7 +212,7 @@ internal sealed class ToolAuthorizationPolicy
         }
     }
 
-    private const string NoFurtherCallsReason = "The user declined all further tool calls in this session.";
+    internal const string NoFurtherCallsReason = "The user declined all further tool calls in this session.";
 
     private ToolAuthorizationDecision Apply(ToolConfirmationAnswer answer, bool alwaysPrompt)
     {
