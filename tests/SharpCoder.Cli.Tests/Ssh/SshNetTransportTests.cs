@@ -40,7 +40,7 @@ public sealed class SshNetTransportTests : IDisposable
             Warnings: Array.Empty<string>());
 
     [Fact]
-    public async Task TofuSaveAndKeyChangeMismatch_AbortsBeforeAuthAndPersistsAtomically()
+    public async Task TofuSaveAndKeyChangeMismatch_AbortsBeforeAuthSendsZeroStartupRenamesAndPersistsAtomically()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var server = new LoopbackSshServer { ExpectedPassword = "pw" };
@@ -48,7 +48,6 @@ public sealed class SshNetTransportTests : IDisposable
         var prompter = new ScriptedPrompter(SshHostKeyDecision.TrustAndSave, password: "pw");
         var transport = new SshNetTransport();
 
-        // 1. First connect: unknown host -> aborts KEX before auth, prompts TOFU [y], saves, then connects!
         var req = new SshConnectRequest(
             MakeConfig(server.Port),
             ExplicitIdentityFiles: [],
@@ -67,21 +66,43 @@ public sealed class SshNetTransportTests : IDisposable
         {
             Assert.Equal(1, prompter.TofuPrompts);
             Assert.True(ok.SftpAvailable);
-            Assert.True(ok.Session.SftpSupportsPosixRename);
+            // Zero mutating rename probes sent during connect!
+            Assert.False(server.PosixRenameObserved);
         }
 
-        // 2. Second connect: already trusted -> zero TOFU prompts!
+        // Second connect: already trusted -> zero TOFU prompts!
         var outcome2 = await transport.ConnectAsync(req, generationId: 2, ct);
         var ok2 = Assert.IsType<SshConnectOutcome.Succeeded>(outcome2);
         await ok2.Session.DisposeAsync();
         Assert.Equal(1, prompter.TofuPrompts);
 
-        // 3. Third connect with rotated/MITM server key -> hard security refusal!
+        // Third connect with rotated/MITM server key -> hard security refusal BEFORE any USERAUTH!
+        var authBefore = server.UserAuthAttemptsObserved;
         server.UseAltKeyOnNextConnection = true;
         var outcome3 = await transport.ConnectAsync(req, generationId: 3, ct);
         var fail3 = Assert.IsType<SshConnectOutcome.Failed>(outcome3);
         Assert.True(fail3.IsSecurityFailure);
         Assert.Equal(1, prompter.ConflictAlerts);
+        Assert.Equal(authBefore, server.UserAuthAttemptsObserved); // zero auth packets sent!
+    }
+
+    [Fact]
+    public async Task NonInteractiveUnknownHost_RefusesEvenIfPrompterClaimsCanPrompt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackSshServer { ExpectedPassword = "pw" };
+        var store = new AppOwnedKnownHostsStore(_homeDir, canSave: true, systemKnownHostsPaths: []);
+        var prompter = new ScriptedPrompter(SshHostKeyDecision.TrustAndSave, password: "pw");
+        var transport = new SshNetTransport();
+
+        var req = new SshConnectRequest(
+            MakeConfig(server.Port), [], new OpenSshAgentClient(null), prompter, store,
+            DisableAgent: true, IsInteractive: false, DefaultIdentityPathsOverride: []);
+
+        var outcome = await transport.ConnectAsync(req, generationId: 1, ct);
+        var failed = Assert.IsType<SshConnectOutcome.Failed>(outcome);
+        Assert.Equal(0, prompter.TofuPrompts);
+        Assert.Equal(0, server.UserAuthAttemptsObserved);
     }
 
     [Fact]
@@ -111,7 +132,7 @@ public sealed class SshNetTransportTests : IDisposable
         {
             Assert.Equal(SshAuthMethodKind.MultiFactor, ok.AuthMethod);
             Assert.False(ok.SftpAvailable);
-            Assert.Equal(1, server.ConnectionsAccepted); // Single TCP connection; NO second 2FA prompt!
+            Assert.Equal(1, server.ConnectionsAccepted);
             Assert.Equal(1, prompter.KiPrompts);
             Assert.Contains("interactive/2FA", ok.SftpNotice, StringComparison.OrdinalIgnoreCase);
         }
@@ -146,7 +167,7 @@ public sealed class SshNetTransportTests : IDisposable
     }
 
     [Fact]
-    public async Task RekeyWithChangedKey_FiresTransportLostAndAbortsSession()
+    public async Task RekeyWithChangedKey_MustFailSecurityCheckOrFireTransportLost()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var server = new LoopbackSshServer
@@ -156,34 +177,70 @@ public sealed class SshNetTransportTests : IDisposable
             TriggerRekeyAfterAuth = true,
             UseAltKeyOnRekey = true,
         };
+        // Trust BOTH keys in known_hosts under exact [127.0.0.1]:port so ONLY the lifetime generation pin catches the rekey key swap!
+        File.WriteAllText(
+            Path.Combine(_sshDir, "known_hosts"),
+            $"[127.0.0.1]:{server.Port} {server.HostKeyType} {Convert.ToBase64String(server.HostKeyBlob)}\n" +
+            $"[127.0.0.1]:{server.Port} {server.HostKeyType} {Convert.ToBase64String(server.AltHostKeyBlob)}\n");
+
         var store = new AppOwnedKnownHostsStore(_homeDir, canSave: true, systemKnownHostsPaths: []);
         var cfg = MakeConfig(server.Port);
-        await store.TrustAndSaveAsync(cfg, server.HostKeyType, server.HostKeyBlob, ct);
-
         var prompter = new ScriptedPrompter(SshHostKeyDecision.Deny, password: "pw");
         var transport = new SshNetTransport();
         var req = new SshConnectRequest(
             cfg, [], new OpenSshAgentClient(null), prompter, store, DisableAgent: true, IsInteractive: true, DefaultIdentityPathsOverride: []);
 
         var outcome = await transport.ConnectAsync(req, generationId: 7, ct);
-        if (outcome is SshConnectOutcome.Succeeded ok)
+        if (outcome is SshConnectOutcome.Failed fail)
         {
+            // Early rekey caught before session publication -> MUST be typed security failure!
+            Assert.True(fail.IsSecurityFailure);
+            Assert.NotNull(fail.SecurityFailureInfo);
+        }
+        else
+        {
+            var ok = Assert.IsType<SshConnectOutcome.Succeeded>(outcome);
             var lostTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
             ok.Session.TransportLost += (gen, _) => lostTcs.TrySetResult(gen);
             if (!ok.Session.IsConnected)
                 lostTcs.TrySetResult(7);
             var lostGen = await lostTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
             Assert.Equal(7, lostGen);
+            Assert.False(ok.Session.IsConnected);
             await ok.Session.DisposeAsync();
-        }
-        else
-        {
-            Assert.IsType<SshConnectOutcome.Failed>(outcome);
         }
     }
 
     [Fact]
-    public async Task SessionExecAndSftpOps_EnforceLimitsLazyListAndPosixRename()
+    public async Task CompanionHostKeyMismatch_DeterministicConn2AltKey_HardAbortsEntireConnection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new LoopbackSshServer { ExpectedPassword = "pw" };
+        // Connection 1 (primary SshClient) gets HostKeyBlob; Connection 2 (companion SftpClient) gets AltHostKeyBlob!
+        server.UseAltKeyOnConnectionNumbers.Add(2);
+
+        // Trust BOTH keys in known_hosts under exact [127.0.0.1]:port so ONLY the generation pin catches companion mismatch!
+        File.WriteAllText(
+            Path.Combine(_sshDir, "known_hosts"),
+            $"[127.0.0.1]:{server.Port} {server.HostKeyType} {Convert.ToBase64String(server.HostKeyBlob)}\n" +
+            $"[127.0.0.1]:{server.Port} {server.HostKeyType} {Convert.ToBase64String(server.AltHostKeyBlob)}\n");
+
+        var store = new AppOwnedKnownHostsStore(_homeDir, canSave: true, systemKnownHostsPaths: []);
+        var cfg = MakeConfig(server.Port);
+        var prompter = new ScriptedPrompter(SshHostKeyDecision.Deny, password: "pw");
+        var transport = new SshNetTransport();
+        var req = new SshConnectRequest(
+            cfg, [], new OpenSshAgentClient(null), prompter, store, DisableAgent: true, IsInteractive: true, DefaultIdentityPathsOverride: []);
+
+        var outcome = await transport.ConnectAsync(req, generationId: 9, ct);
+        var failed = Assert.IsType<SshConnectOutcome.Failed>(outcome);
+        Assert.True(failed.IsSecurityFailure);
+        Assert.Equal(2, server.ConnectionsAccepted); // Primary succeeded on #1, companion aborted on #2!
+        Assert.Equal(1, prompter.ConflictAlerts);
+    }
+
+    [Fact]
+    public async Task SessionExecAndSftpOps_EnforceLimitsPrivateStagingModeLazyListAndPosixRename()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var server = new LoopbackSshServer { ExpectedPassword = "pw" };
@@ -208,6 +265,7 @@ public sealed class SshNetTransportTests : IDisposable
         Assert.Equal(7, execRes.ExitCode);
         Assert.Equal("out-line\n", execRes.Stdout);
         Assert.Equal("err-line\n", execRes.Stderr);
+        Assert.False(execRes.StdoutCapped);
 
         // 2. Missing exit-status -> UnknownExitStatus
         server.OnExec = _ => (0, "partial\n", "", SendExitStatus: false, HangBeforeClose: false);
@@ -215,7 +273,7 @@ public sealed class SshNetTransportTests : IDisposable
         Assert.Equal(SshCommandOutcome.UnknownExitStatus, unkRes.Outcome);
         Assert.Null(unkRes.ExitCode);
 
-        // 3. Raw flood cap -> cancels and caps cleanly
+        // 3. Raw flood cap -> cancels and keeps draining cleanly
         server.OnExec = _ => (0, new string('A', 200_000), "", SendExitStatus: true, HangBeforeClose: false);
         var capRes = await session.ExecuteAsync("flood", TimeSpan.FromSeconds(5), 1_000, 50_000, ct);
         Assert.True(capRes.RawCapTriggered);
@@ -225,58 +283,22 @@ public sealed class SshNetTransportTests : IDisposable
         var (entries, truncated) = await session.SftpListDirectoryAsync("/srv", maxRawEntries: 75, TimeSpan.FromSeconds(5), ct);
         Assert.True(truncated);
         Assert.Equal(75, entries.Count);
-        Assert.Equal(2, server.ReadDirRequestsObserved); // 50 + 50, stopped before pages 3 & 4!
+        Assert.Equal(2, server.ReadDirRequestsObserved);
 
-        // 5. Create-new & posix-rename overwrite
+        // 5. Create-new sets 0600 mode BEFORE writing payload bytes!
         await session.SftpCreateNewAndRenameAsync("/srv/.tmp1", "/srv/new.txt", "hello"u8.ToArray(), TimeSpan.FromSeconds(5), ct);
+        Assert.True(server.SetStatBeforeWriteObserved);
+        Assert.Equal(0x180u /* 0600 */, server.LastSetStatModeObserved);
         Assert.Equal("hello", Encoding.UTF8.GetString(await session.SftpReadBytesAsync("/srv/new.txt", 1024, TimeSpan.FromSeconds(5), ct)));
 
-        await session.SftpOverwriteViaPosixRenameAsync("/srv/.tmp2", "/srv/existing.txt", "updated"u8.ToArray(), TimeSpan.FromSeconds(5), ct);
-        Assert.True(server.PosixRenameObserved);
+        // 6. Posix-rename overwrite targets the exact overwrite path (not a startup probe!)
+        await session.SftpOverwriteViaPosixRenameAsync("/srv/.tmp2", "/srv/existing.txt", "updated"u8.ToArray(), preserveUnixMode: null, TimeSpan.FromSeconds(5), ct);
+        Assert.Contains(("/srv/.tmp2", "/srv/existing.txt"), server.PosixRenamesObserved);
         Assert.Equal("updated", Encoding.UTF8.GetString(await session.SftpReadBytesAsync("/srv/existing.txt", 1024, TimeSpan.FromSeconds(5), ct)));
     }
 
     [Fact]
-    public async Task CompanionHostKeyMismatch_HardAbortsEntireConnectionInsteadOfDegradingToExecOnly()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        await using var server = new LoopbackSshServer { ExpectedPassword = "pw" };
-        var store = new AppOwnedKnownHostsStore(_homeDir, canSave: true, systemKnownHostsPaths: []);
-        var cfg = MakeConfig(server.Port);
-        await store.TrustAndSaveAsync(cfg, server.HostKeyType, server.HostKeyBlob, ct);
-
-        // Trust AltHostKey in store too, so ONLY the generation pin catches companion mismatch!
-        // Wait: store rejects different key for same host unless both in store; put both in store:
-        File.WriteAllText(
-            Path.Combine(_sshDir, "known_hosts"),
-            $"127.0.0.1 {server.HostKeyType} {Convert.ToBase64String(server.HostKeyBlob)}\n" +
-            $"127.0.0.1 {server.HostKeyType} {Convert.ToBase64String(server.AltHostKeyBlob)}\n");
-
-        // Primary gets HostKey; then flip server so companion SftpClient receives AltHostKey!
-        var prompter = new ScriptedPrompter(SshHostKeyDecision.Deny, password: "pw");
-        var transport = new SshNetTransport();
-        var req = new SshConnectRequest(
-            cfg, [], new OpenSshAgentClient(null), prompter, store, DisableAgent: true, IsInteractive: true, DefaultIdentityPathsOverride: []);
-
-        // Hook via server accepting connection #1 with HostKey, then #2 (companion SFTP) with AltHostKey:
-        server.UseAltKeyOnNextConnection = false;
-        var flipTask = Task.Run(async () =>
-        {
-            while (server.ConnectionsAccepted == 0 && !ct.IsCancellationRequested)
-                await Task.Delay(5, ct);
-            server.UseAltKeyOnNextConnection = true;
-        }, ct);
-
-        var outcome = await transport.ConnectAsync(req, generationId: 9, ct);
-        await flipTask;
-
-        var failed = Assert.IsType<SshConnectOutcome.Failed>(outcome);
-        Assert.True(failed.IsSecurityFailure);
-        Assert.Equal(1, prompter.ConflictAlerts);
-    }
-
-    [Fact]
-    public async Task SftpOverwrite_WhenPosixRenameUnsupported_RefusesWithoutTruncating()
+    public async Task SftpOverwrite_WhenPosixRenameUnsupported_RefusesWithoutTruncatingAndUpdatesFlag()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var server = new LoopbackSshServer
@@ -297,12 +319,30 @@ public sealed class SshNetTransportTests : IDisposable
 
         var ok = Assert.IsType<SshConnectOutcome.Succeeded>(await transport.ConnectAsync(req, 1, ct));
         await using var session = ok.Session;
-        Assert.False(session.SftpSupportsPosixRename);
 
         var ex = await Assert.ThrowsAsync<SshOperationException>(() =>
-            session.SftpOverwriteViaPosixRenameAsync("/srv/.tmp", "/srv/existing.txt", "overwrite"u8.ToArray(), TimeSpan.FromSeconds(5), ct));
+            session.SftpOverwriteViaPosixRenameAsync("/srv/.tmp", "/srv/existing.txt", "overwrite"u8.ToArray(), null, TimeSpan.FromSeconds(5), ct));
         Assert.True(ex.IsUnsupportedOperation);
+        Assert.False(session.SftpSupportsPosixRename);
         Assert.Equal("preserve-me\n"u8.ToArray(), server.SftpFiles["/srv/existing.txt"]);
+    }
+
+    [Fact]
+    public void BoundedStreamCollector_MarksCappedOnlyWhenCharsExceedMaxAndRetainsCrossingPrefix()
+    {
+        // Exactly at maxChars (10): NOT capped!
+        var c1 = new BoundedStreamCollector(maxChars: 10, maxRawBytes: 100);
+        Assert.True(c1.AddBytes("0123456789"u8));
+        var (text1, _, capped1) = c1.FinalizeText();
+        Assert.False(capped1);
+        Assert.Equal("0123456789", text1);
+
+        // Crossing maxRawBytes (8) with a 12-byte chunk retains the allowed 8-byte prefix!
+        var c2 = new BoundedStreamCollector(maxChars: 100, maxRawBytes: 8);
+        Assert.False(c2.AddBytes("abcdefghijkl"u8));
+        var (text2, _, capped2) = c2.FinalizeText();
+        Assert.False(capped2);
+        Assert.Equal("abcdefgh", text2);
     }
 
     private sealed class FakeAgentClient(byte[] dummyKeyBlob) : ISshAgentClient

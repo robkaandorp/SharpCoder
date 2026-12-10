@@ -30,6 +30,7 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     public string? ExpectedPassword { get; set; }
     public string? ExpectedOtp { get; set; } = "123456";
     public bool UseAltKeyOnNextConnection { get; set; }
+    public HashSet<int> UseAltKeyOnConnectionNumbers { get; } = [];
     public bool TriggerRekeyAfterAuth { get; set; }
     public bool UseAltKeyOnRekey { get; set; }
     public bool AllowSftpSubsystem { get; set; } = true;
@@ -41,7 +42,11 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
     public int ConnectionsAccepted { get; private set; }
     public int UserAuthAttemptsObserved { get; private set; }
     public bool PosixRenameObserved { get; private set; }
+    public List<(string OldPath, string NewPath)> PosixRenamesObserved { get; } = [];
+    public uint LastSetStatModeObserved { get; private set; }
+    public bool SetStatBeforeWriteObserved { get; private set; }
     public int ReadDirRequestsObserved { get; private set; }
+    private bool _seenWriteInSession;
 
     public LoopbackSshServer()
     {
@@ -77,14 +82,14 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 var tcp = await _listener.AcceptTcpClientAsync(ct);
-                ConnectionsAccepted++;
-                _clients.Add(Task.Run(() => HandleClientAsync(tcp, ct), ct));
+                var connNum = ++ConnectionsAccepted;
+                _clients.Add(Task.Run(() => HandleClientAsync(tcp, connNum, ct), ct));
             }
         }
         catch { }
     }
 
-    private async Task HandleClientAsync(TcpClient tcp, CancellationToken ct)
+    private async Task HandleClientAsync(TcpClient tcp, int connectionNumber, CancellationToken ct)
     {
         using var tcpScope = tcp;
         using var stream = tcp.GetStream();
@@ -103,8 +108,9 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
             if (clientKexInit[0] != 20)
                 return;
 
+            var useAltInitial = UseAltKeyOnNextConnection || UseAltKeyOnConnectionNumbers.Contains(connectionNumber);
             byte[]? sessionId = null;
-            sessionId = await PerformNistP256KexAsync(conn, clientKexInit, serverKexInit, sessionId, UseAltKeyOnNextConnection, ct);
+            sessionId = await PerformNistP256KexAsync(conn, clientKexInit, serverKexInit, sessionId, useAltInitial, ct);
 
             var pubKeyDone = false;
             var authenticated = false;
@@ -413,6 +419,7 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
                             break;
                         }
                         var hid = $"h{++_nextHandleId}";
+                        SftpFiles[p] = Array.Empty<byte>();
                         _openHandles[hid] = (p, new MemoryStream(), true);
                         await SendSftpHandleAsync(conn, chan, id, Encoding.UTF8.GetBytes(hid), ct);
                     }
@@ -449,10 +456,27 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
                     var hid = Encoding.UTF8.GetString(r.ReadBytes());
                     var offset = r.ReadUInt64();
                     var data = r.ReadBytes();
+                    _seenWriteInSession = true;
                     if (_openHandles.TryGetValue(hid, out var info))
                     {
                         info.Data.Position = (long)offset;
                         info.Data.Write(data);
+                    }
+                    await SendSftpStatusAsync(conn, chan, id, 0, "OK", ct);
+                    break;
+                }
+                case 9: // SETSTAT
+                {
+                    var id = r.ReadUInt32();
+                    _ = r.ReadString(); // path
+                    var attrFlags = r.ReadUInt32();
+                    if ((attrFlags & 0x01) != 0) _ = r.ReadUInt64(); // size
+                    if ((attrFlags & 0x02) != 0) { _ = r.ReadUInt32(); _ = r.ReadUInt32(); } // uid/gid
+                    if ((attrFlags & 0x04) != 0)
+                    {
+                        LastSetStatModeObserved = r.ReadUInt32() & 0x1FFu;
+                        if (!_seenWriteInSession)
+                            SetStatBeforeWriteObserved = true;
                     }
                     await SendSftpStatusAsync(conn, chan, id, 0, "OK", ct);
                     break;
@@ -526,6 +550,7 @@ internal sealed class LoopbackSshServer : IAsyncDisposable
                         PosixRenameObserved = true;
                         var oldP = r.ReadString();
                         var newP = r.ReadString();
+                        PosixRenamesObserved.Add((oldP, newP));
                         if (!SftpFiles.TryGetValue(oldP, out var bytes))
                             await SendSftpStatusAsync(conn, chan, id, 2, "Not found", ct);
                         else

@@ -1,4 +1,3 @@
-using System.Collections.Immutable;
 using Spectre.Console.Testing;
 
 namespace SharpCoder.Cli.Tests.Ssh;
@@ -40,7 +39,6 @@ public sealed class SshConnectionManagerTests : IDisposable
         var transport = new FakeTransport();
         await using var mgr = CreateManager(transport, globalReadOnly: true);
 
-        // Global --read-only rejects confirm mode connect
         var denied = await mgr.ConnectAsync(new SshConnectSpec("rob@prod", RequestedMode: SshAccessMode.Confirm), ct);
         Assert.False(denied.Succeeded);
 
@@ -49,10 +47,7 @@ public sealed class SshConnectionManagerTests : IDisposable
         Assert.Equal(SshConnectionState.Connected, mgr.Snapshot.State);
         Assert.Equal(SshAccessMode.ReadOnly, mgr.Snapshot.EffectiveMode);
 
-        // Cannot switch mode to Confirm/Full under global --read-only
         Assert.False((await mgr.SetModeAsync(SshAccessMode.Full, ct)).Succeeded);
-
-        // Already connected refuses second connect
         Assert.False((await mgr.ConnectAsync(new SshConnectSpec("rob@other", RequestedMode: SshAccessMode.ReadOnly), ct)).Succeeded);
 
         Assert.True((await mgr.DisconnectAsync("user", ct)).Succeeded);
@@ -68,30 +63,27 @@ public sealed class SshConnectionManagerTests : IDisposable
         await using var mgr = CreateManager(transport);
 
         var ok = await mgr.ConnectAsync(new SshConnectSpec("rob@prod", RemoteOnlyProfile: true), ct);
-        Assert.True(ok.Succeeded);
+        Assert.True(ok.Succeeded, ok.ErrorMessage);
         var gen1 = mgr.Snapshot.Generation!;
         var session1 = (FakeSession)gen1.Session;
 
-        // Fire TransportLost twice (idempotency check!) -> latches LostLocked once!
         session1.SimulateDrop("network reset");
         session1.SimulateDrop("duplicate");
 
         Assert.Equal(SshConnectionState.LostLocked, mgr.Snapshot.State);
         Assert.True(mgr.Snapshot.RemoteOnlyProfile);
-        Assert.True(mgr.CurrentStatusBarInfo?.State == SshConnectionState.LostLocked);
+        Assert.Equal(SshConnectionState.LostLocked, mgr.CurrentStatusBarInfo?.State);
         Assert.False(mgr.IsGenerationLive(gen1.GenerationId));
         var drops = mgr.DrainPendingDropNotices();
         Assert.Single(drops);
         Assert.True(drops[0].LockedOutLocalTools);
 
-        // Failed reconnect MUST keep LostLocked latch active!
         transport.FailNextConnect = true;
         var retryFail = await mgr.ConnectAsync(new SshConnectSpec("rob@prod"), ct);
         Assert.False(retryFail.Succeeded);
         Assert.Equal(SshConnectionState.LostLocked, mgr.Snapshot.State);
         Assert.True(mgr.Snapshot.RemoteOnlyProfile);
 
-        // Explicit /ssh sandbox off clears latch cleanly!
         var cleared = await mgr.SetRemoteOnlyProfileAsync(false, ct);
         Assert.True(cleared.Succeeded);
         Assert.Equal(SshConnectionState.Disconnected, mgr.Snapshot.State);
@@ -99,7 +91,7 @@ public sealed class SshConnectionManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task ObsoleteSessionDrop_DoesNotAffectNewGeneration()
+    public async Task CapturedObsoleteCallback_DoesNotAffectNewGeneration()
     {
         var ct = TestContext.Current.CancellationToken;
         var transport = new FakeTransport();
@@ -107,21 +99,89 @@ public sealed class SshConnectionManagerTests : IDisposable
 
         await mgr.ConnectAsync(new SshConnectSpec("rob@one"), ct);
         var session1 = (FakeSession)mgr.Snapshot.Generation!.Session;
+        var capturedHandler = session1.CapturedLastHandler!;
         await mgr.DisconnectAsync("user", ct);
 
         await mgr.ConnectAsync(new SshConnectSpec("rob@two"), ct);
         var gen2 = mgr.Snapshot.Generation!;
 
-        // Delayed callback from session1 must be ignored completely!
-        session1.SimulateDrop("late drop from session1");
+        // Invoke the ALREADY-CAPTURED old delegate directly to simulate an in-flight callback race!
+        capturedHandler(session1.GenerationId, "late race drop");
         Assert.Equal(SshConnectionState.Connected, mgr.Snapshot.State);
         Assert.True(mgr.IsGenerationLive(gen2.GenerationId));
         Assert.Empty(mgr.DrainPendingDropNotices());
     }
 
+    [Fact]
+    public async Task DropBeforePublishDuringWorkdirVerify_RefusesToPublishAndDisposesSession()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var transport = new FakeTransport
+        {
+            OnStat = session =>
+            {
+                session.SimulateDrop("dropped during workdir check");
+                return Task.FromResult(new SshDirectoryEntry("/srv", true, false, 0, "rwxr-xr-x", DateTime.UtcNow));
+            }
+        };
+        await using var mgr = CreateManager(transport);
+
+        var res = await mgr.ConnectAsync(new SshConnectSpec("rob@prod", InitialWorkDirectory: "/srv"), ct);
+        Assert.False(res.Succeeded);
+        Assert.Equal(SshConnectionState.Disconnected, mgr.Snapshot.State);
+        Assert.True(transport.LastCreatedSession!.Disposed);
+    }
+
+    [Fact]
+    public async Task CancellationDuringWorkdirVerify_DisposesUnpublishedSessionWithoutLeaking()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cancelCts = new CancellationTokenSource();
+        var transport = new FakeTransport
+        {
+            OnStat = _ =>
+            {
+                cancelCts.Cancel();
+                throw new OperationCanceledException(cancelCts.Token);
+            }
+        };
+        await using var mgr = CreateManager(transport);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            mgr.ConnectAsync(new SshConnectSpec("rob@prod", InitialWorkDirectory: "/srv"), cancelCts.Token));
+        Assert.Equal(SshConnectionState.Disconnected, mgr.Snapshot.State);
+        Assert.True(transport.LastCreatedSession!.Disposed);
+    }
+
+    [Fact]
+    public async Task ThrowingAndReentrantStateChangedSubscriber_DoesNotDeadlockOrMaskSuccess()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var transport = new FakeTransport();
+        await using var mgr = CreateManager(transport);
+
+        var reentrantResult = false;
+        mgr.StateChanged += snap =>
+        {
+            if (snap.State == SshConnectionState.Connected && snap.EffectiveMode == SshAccessMode.Confirm)
+            {
+                // Synchronous reentrant call into a transition method MUST NOT deadlock _transitionGate!
+                reentrantResult = mgr.SetModeAsync(SshAccessMode.ReadOnly, ct).GetAwaiter().GetResult().Succeeded;
+                throw new InvalidOperationException("Subscriber boom!");
+            }
+        };
+
+        var ok = await mgr.ConnectAsync(new SshConnectSpec("rob@prod", RequestedMode: SshAccessMode.Confirm), ct);
+        Assert.True(ok.Succeeded);
+        Assert.True(reentrantResult);
+        Assert.Equal(SshAccessMode.ReadOnly, mgr.Snapshot.EffectiveMode);
+    }
+
     private sealed class FakeTransport : ISshTransport
     {
         public bool FailNextConnect { get; set; }
+        public Func<FakeSession, Task<SshDirectoryEntry>>? OnStat { get; set; }
+        public FakeSession? LastCreatedSession { get; private set; }
 
         public Task<SshConnectOutcome> ConnectAsync(SshConnectRequest request, long generationId, CancellationToken ct)
         {
@@ -131,13 +191,17 @@ public sealed class SshConnectionManagerTests : IDisposable
                 return Task.FromResult<SshConnectOutcome>(new SshConnectOutcome.Failed("Simulated connect failure"));
             }
 
-            var session = new FakeSession(generationId, request.ResolvedConfig);
+            var session = new FakeSession(generationId, request.ResolvedConfig, OnStat);
+            LastCreatedSession = session;
             return Task.FromResult<SshConnectOutcome>(new SshConnectOutcome.Succeeded(
                 session, SshAuthMethodKind.SshAgent, SftpAvailable: true, SftpNotice: null, Warnings: []));
         }
     }
 
-    private sealed class FakeSession(long generationId, SshResolvedConfig config) : ISshSession
+    private sealed class FakeSession(
+        long generationId,
+        SshResolvedConfig config,
+        Func<FakeSession, Task<SshDirectoryEntry>>? onStat) : ISshSession
     {
         public long GenerationId => generationId;
         public SshPinnedHostKey PinnedHostKey { get; } =
@@ -147,13 +211,20 @@ public sealed class SshConnectionManagerTests : IDisposable
         public bool IsConnected { get; private set; } = true;
         public bool SftpAvailable => IsConnected;
         public bool SftpSupportsPosixRename => true;
+        public bool Disposed { get; private set; }
+        public Action<long, string>? CapturedLastHandler { get; private set; }
 
-        public event Action<long, string>? TransportLost;
+        private event Action<long, string>? _transportLost;
+        public event Action<long, string>? TransportLost
+        {
+            add { CapturedLastHandler = value; _transportLost += value; }
+            remove { _transportLost -= value; }
+        }
 
         public void SimulateDrop(string reason)
         {
             IsConnected = false;
-            TransportLost?.Invoke(generationId, reason);
+            _transportLost?.Invoke(generationId, reason);
         }
 
         public Task<SshExecResult> ExecuteAsync(string command, TimeSpan timeout, int maxCharsPerStream, int maxRawBytesPerStream, CancellationToken ct) =>
@@ -165,15 +236,16 @@ public sealed class SshConnectionManagerTests : IDisposable
         public Task<SshDirectoryEntry?> TrySftpLStatAsync(string remotePath, TimeSpan timeout, CancellationToken ct) =>
             throw new NotImplementedException();
         public Task<SshDirectoryEntry> SftpStatAsync(string remotePath, TimeSpan timeout, CancellationToken ct) =>
-            Task.FromResult(new SshDirectoryEntry(remotePath, IsDirectory: true, false, 0, "rwxr-xr-x", DateTime.UtcNow));
+            onStat is not null
+                ? onStat(this)
+                : Task.FromResult(new SshDirectoryEntry(remotePath, IsDirectory: true, false, 0, "rwxr-xr-x", DateTime.UtcNow));
         public Task<(IReadOnlyList<SshDirectoryEntry> Entries, bool Truncated)> SftpListDirectoryAsync(string remotePath, int maxRawEntries, TimeSpan timeout, CancellationToken ct) =>
             throw new NotImplementedException();
         public Task SftpCreateNewAndRenameAsync(string tempPath, string finalPath, byte[] bytes, TimeSpan timeout, CancellationToken ct) =>
             throw new NotImplementedException();
-        public Task SftpOverwriteViaPosixRenameAsync(string tempPath, string finalPath, byte[] bytes, TimeSpan timeout, CancellationToken ct) =>
+        public Task SftpOverwriteViaPosixRenameAsync(string tempPath, string finalPath, byte[] bytes, short? preserveUnixMode, TimeSpan timeout, CancellationToken ct) =>
             throw new NotImplementedException();
-        public Task TrySftpDeleteTempAsync(string tempPath, TimeSpan timeout) => Task.CompletedTask;
-        public void RevokeAndAbort() => IsConnected = false;
-        public ValueTask DisposeAsync() { IsConnected = false; return ValueTask.CompletedTask; }
+        public void RevokeAndAbort() { IsConnected = false; Disposed = true; }
+        public ValueTask DisposeAsync() { IsConnected = false; Disposed = true; return ValueTask.CompletedTask; }
     }
 }

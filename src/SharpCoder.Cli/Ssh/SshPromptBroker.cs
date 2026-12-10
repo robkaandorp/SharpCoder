@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Channels;
 using Spectre.Console;
 
@@ -51,9 +52,9 @@ internal interface ISshInteractivePromptChannel
 }
 
 /// <summary>
-/// Exclusive foreground prompt broker that pumps bounded <see cref="ISshInteractivePromptChannel"/>
-/// requests from an async transport worker on the foreground terminal owner without ever letting
-/// background callbacks acquire <see cref="InputOwnershipGate"/> or read <see cref="Console"/>.
+/// Exclusive foreground prompt broker allocating a fresh bounded channel per run so transport
+/// workers never acquire <see cref="InputOwnershipGate"/> or read <see cref="Console"/> directly,
+/// while coupling pump and worker cancellation cleanly in both directions.
 /// </summary>
 internal sealed class SshForegroundPromptBroker
 {
@@ -61,9 +62,6 @@ internal sealed class SshForegroundPromptBroker
         SshKeyboardInteractivePrompt Prompt,
         TaskCompletionSource<char[][]?> ReplyTcs,
         CancellationToken RequestCt);
-
-    private readonly Channel<PromptWork> _channel = Channel.CreateBounded<PromptWork>(
-        new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = false });
 
     public async Task<T> RunWithBrokerAsync<T>(
         ISshAuthPrompter prompter,
@@ -73,10 +71,13 @@ internal sealed class SshForegroundPromptBroker
         ArgumentNullException.ThrowIfNull(prompter);
         ArgumentNullException.ThrowIfNull(connectWork);
 
-        var workerChannel = new WorkerChannel(_channel.Writer);
-        using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var workTask = Task.Run(() => connectWork(workerChannel), ct);
-        var pumpTask = PumpPromptsAsync(prompter, workTask, pumpCts.Token);
+        var channel = Channel.CreateBounded<PromptWork>(
+            new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = false });
+        var workerChannel = new WorkerChannel(channel.Writer);
+
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var workTask = Task.Run(() => connectWork(workerChannel), runCts.Token);
+        var pumpTask = PumpPromptsAsync(channel.Reader, prompter, workTask, runCts.Token);
 
         try
         {
@@ -84,52 +85,71 @@ internal sealed class SshForegroundPromptBroker
         }
         finally
         {
-            _channel.Writer.TryComplete();
-            pumpCts.Cancel();
+            channel.Writer.TryComplete();
+            try { runCts.Cancel(); } catch { }
             try { await pumpTask.ConfigureAwait(false); } catch { }
         }
     }
 
-    private async Task PumpPromptsAsync(
+    private static async Task PumpPromptsAsync(
+        ChannelReader<PromptWork> reader,
         ISshAuthPrompter prompter,
         Task workTask,
-        CancellationToken ct)
+        CancellationToken runCt)
     {
-        while (!workTask.IsCompleted)
+        try
         {
-            var readTask = _channel.Reader.WaitToReadAsync(ct).AsTask();
-            var completed = await Task.WhenAny(workTask, readTask).ConfigureAwait(false);
-            if (completed == workTask)
-                break;
-
-            if (!await readTask.ConfigureAwait(false))
-                break;
-
-            while (_channel.Reader.TryRead(out var item))
+            while (!workTask.IsCompleted && !runCt.IsCancellationRequested)
             {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, item.RequestCt);
-                try
+                var readTask = reader.WaitToReadAsync(runCt).AsTask();
+                var completed = await Task.WhenAny(workTask, readTask).ConfigureAwait(false);
+                if (completed == workTask)
+                    break;
+
+                if (!await readTask.ConfigureAwait(false))
+                    break;
+
+                while (reader.TryRead(out var item))
                 {
-                    var reply = await prompter.PromptKeyboardInteractiveAsync(item.Prompt, linked.Token)
-                        .ConfigureAwait(false);
-                    item.ReplyTcs.TrySetResult(reply);
-                }
-                catch (OperationCanceledException ex)
-                {
-                    item.ReplyTcs.TrySetCanceled(ex.CancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    item.ReplyTcs.TrySetException(ex);
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(runCt, item.RequestCt);
+                    char[][]? reply = null;
+                    try
+                    {
+                        reply = await prompter.PromptKeyboardInteractiveAsync(item.Prompt, linked.Token)
+                            .ConfigureAwait(false);
+                        if (!item.ReplyTcs.TrySetResult(reply) && reply is not null)
+                            ClearSecrets(reply);
+                    }
+                    catch (OperationCanceledException ex)
+                    {
+                        if (reply is not null)
+                            ClearSecrets(reply);
+                        item.ReplyTcs.TrySetCanceled(ex.CancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (reply is not null)
+                            ClearSecrets(reply);
+                        item.ReplyTcs.TrySetException(ex);
+                    }
                 }
             }
         }
-
-        // Drain any remaining queued prompt items cleanly as cancelled.
-        while (_channel.Reader.TryRead(out var leftover))
+        catch (OperationCanceledException)
         {
-            leftover.ReplyTcs.TrySetCanceled(ct);
+            // Clean shutdown on cancellation; finally drains any queued items.
         }
+        finally
+        {
+            while (reader.TryRead(out var leftover))
+                leftover.ReplyTcs.TrySetCanceled(runCt);
+        }
+    }
+
+    private static void ClearSecrets(char[][] arrays)
+    {
+        foreach (var arr in arrays)
+            Array.Clear(arr);
     }
 
     private sealed class WorkerChannel(ChannelWriter<PromptWork> writer) : ISshInteractivePromptChannel
@@ -141,7 +161,17 @@ internal sealed class SshForegroundPromptBroker
             var tcs = new TaskCompletionSource<char[][]?>(TaskCreationOptions.RunContinuationsAsynchronously);
             var item = new PromptWork(prompt, tcs, ct);
             await writer.WriteAsync(item, ct).ConfigureAwait(false);
-            return await tcs.Task.ConfigureAwait(false);
+            try
+            {
+                return await tcs.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // If the prompt completes right as we cancel, clear any undelivered secrets.
+                if (tcs.Task.IsCompletedSuccessfully && tcs.Task.Result is { } late)
+                    ClearSecrets(late);
+                throw;
+            }
         }
     }
 }
@@ -155,7 +185,7 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
 {
     public const int MaxSecretChars = 1024;
     public const int MaxKeyboardInteractiveFields = 8;
-    public const int MaxKeyboardInteractiveTotalChars = 4096;
+    public const int MaxKeyboardInteractiveTotalUtf8Bytes = 4096;
     private static readonly TimeSpan KeyPollSlice = TimeSpan.FromMilliseconds(15);
     private static readonly TimeSpan DefaultPromptTimeout = TimeSpan.FromSeconds(60);
 
@@ -215,7 +245,7 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
             var lines = new List<string>
             {
                 $"The authenticity of host '[bold]{Markup.Escape(hostLabel)}[/]' (port {info.Port}) cannot be established.",
-                $"{Markup.Escape(keyType)} ({algo}, {info.KeyLengthBits} bits) fingerprint:",
+                $"{Markup.Escape(keyType)} ({Markup.Escape(algo)}, {info.KeyLengthBits} bits) fingerprint:",
                 $"  [bold yellow]{Markup.Escape(fp)}[/]",
                 string.Empty,
                 "[dim]Note: First-use trust does not defend against an active MITM unless verified out of band.[/]"
@@ -246,11 +276,22 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
                 : "[yellow]Trust this host key?[/] [bold][[o]][/]nce (this session)  [bold][[n]][/]o (default): ";
             SpectreWidgets.WriteMarkup(_console, promptMarkup);
 
+            // One absolute deadline so ignored keys never extend the prompt indefinitely.
+            var deadline = Environment.TickCount64 + (long)_promptTimeout.TotalMilliseconds;
             while (true)
             {
-                var key = ReadKeyWakeable(_promptTimeout, ct);
+                var remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0)
+                {
+                    DrainPendingKeys();
+                    SpectreWidgets.WriteMarkupLine(_console, "[dim]no (timed out)[/]");
+                    return SshHostKeyDecision.Deny;
+                }
+
+                var key = ReadKeyWakeable(TimeSpan.FromMilliseconds(remainingMs), ct);
                 if (key is null)
                 {
+                    DrainPendingKeys();
                     SpectreWidgets.WriteMarkupLine(_console, "[dim]no (timed out)[/]");
                     return SshHostKeyDecision.Deny;
                 }
@@ -349,7 +390,7 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
         {
             var safeLabel = TerminalSanitizer.SanitizeSingleLine(promptLabel, 160);
             SpectreWidgets.WriteMarkup(_console, $"[yellow]{Markup.Escape(safeLabel)}[/]");
-            return ReadMaskedSecret(_promptTimeout, MaxSecretChars, ct);
+            return ReadMaskedSecret(_promptTimeout, MaxSecretChars, MaxKeyboardInteractiveTotalUtf8Bytes, ct);
         });
     }
 
@@ -392,7 +433,7 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
             SpectreWidgets.WriteWidgetLine(_console, panel);
 
             var responses = new List<char[]>(prompt.Prompts.Count);
-            var remainingBudget = MaxKeyboardInteractiveTotalChars;
+            var remainingUtf8Budget = MaxKeyboardInteractiveTotalUtf8Bytes;
             try
             {
                 foreach (var p in prompt.Prompts)
@@ -404,15 +445,14 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
                         fieldLabel += " ";
 
                     SpectreWidgets.WriteMarkup(_console, $"[yellow]{Markup.Escape(fieldLabel)}[/]");
-                    var fieldMax = Math.Min(MaxSecretChars, remainingBudget);
-                    var answer = ReadMaskedSecret(_promptTimeout, fieldMax, ct);
+                    var answer = ReadMaskedSecret(_promptTimeout, MaxSecretChars, remainingUtf8Budget, ct);
                     if (answer is null)
                     {
                         foreach (var prev in responses)
                             Array.Clear(prev);
                         return null;
                     }
-                    remainingBudget -= answer.Length;
+                    remainingUtf8Budget -= Encoding.UTF8.GetByteCount(answer);
                     responses.Add(answer);
                 }
                 return responses.ToArray();
@@ -438,11 +478,22 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
 
         return RunUnderForegroundOwnership(ct, () =>
         {
+            var deadline = Environment.TickCount64 + (long)_promptTimeout.TotalMilliseconds;
             while (true)
             {
-                var key = ReadKeyWakeable(_promptTimeout, ct);
-                if (key is null)
+                var remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0)
+                {
+                    DrainPendingKeys();
                     return (char?)defaultLowerChar;
+                }
+
+                var key = ReadKeyWakeable(TimeSpan.FromMilliseconds(remainingMs), ct);
+                if (key is null)
+                {
+                    DrainPendingKeys();
+                    return (char?)defaultLowerChar;
+                }
 
                 var k = key.Value;
                 if (IsCtrlC(k))
@@ -471,39 +522,48 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
     private Task<T> RunUnderForegroundOwnership<T>(CancellationToken ct, Func<T> action)
     {
         var lease = _inputOwnership?.Invoke()?.EnterForeground(ct);
-        var prevTreatCtrlC = false;
-        var modifiedCtrlC = false;
         try
         {
-            _pauseStatus?.Invoke();
-            if (_useNativeConsoleControl)
+            var prevTreatCtrlC = false;
+            var modifiedCtrlC = false;
+            try
             {
-                try
+                _pauseStatus?.Invoke();
+                if (_useNativeConsoleControl)
                 {
-                    prevTreatCtrlC = Console.TreatControlCAsInput;
-                    Console.TreatControlCAsInput = true;
-                    modifiedCtrlC = true;
+                    try
+                    {
+                        prevTreatCtrlC = Console.TreatControlCAsInput;
+                        Console.TreatControlCAsInput = true;
+                        modifiedCtrlC = true;
+                    }
+                    catch (IOException) { }
                 }
-                catch (IOException) { }
-            }
 
-            return Task.FromResult(action());
+                return Task.FromResult(action());
+            }
+            finally
+            {
+                if (modifiedCtrlC)
+                {
+                    try { Console.TreatControlCAsInput = prevTreatCtrlC; } catch (IOException) { }
+                }
+                _resumeStatus?.Invoke();
+            }
         }
         finally
         {
-            if (modifiedCtrlC)
-            {
-                try { Console.TreatControlCAsInput = prevTreatCtrlC; } catch (IOException) { }
-            }
-            _resumeStatus?.Invoke();
+            // Outer finally guarantees lease release even if _resumeStatus throws!
             lease?.Dispose();
         }
     }
 
-    private char[]? ReadMaskedSecret(TimeSpan timeout, int maxChars, CancellationToken ct)
+    private char[]? ReadMaskedSecret(TimeSpan timeout, int maxChars, int maxUtf8Bytes, CancellationToken ct)
     {
         var buffer = new char[Math.Max(1, maxChars)];
         var len = 0;
+        var utf8Bytes = 0;
+        var overflowed = false;
         var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
 
         try
@@ -545,6 +605,14 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
                 if (k.Key == ConsoleKey.Enter)
                 {
                     SpectreWidgets.WriteBlankLine(_console);
+                    if (overflowed)
+                    {
+                        DrainPendingKeys();
+                        SpectreWidgets.WriteMarkupLine(
+                            _console,
+                            $"[red]error:[/] Secret input exceeded maximum length ({maxChars} chars / {maxUtf8Bytes} bytes) and was rejected.");
+                        return null;
+                    }
                     var copy = new char[len];
                     Array.Copy(buffer, copy, len);
                     return copy;
@@ -554,7 +622,9 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
                 {
                     if (len > 0)
                     {
-                        buffer[--len] = '\0';
+                        var removed = buffer[--len];
+                        buffer[len] = '\0';
+                        utf8Bytes = Math.Max(0, utf8Bytes - Encoding.UTF8.GetByteCount(new ReadOnlySpan<char>(in removed)));
                         SpectreWidgets.WriteText(_console, "\b \b");
                     }
                     continue;
@@ -567,13 +637,24 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
                         SpectreWidgets.WriteText(_console, string.Concat(Enumerable.Repeat("\b \b", len)));
                         Array.Clear(buffer, 0, len);
                         len = 0;
+                        utf8Bytes = 0;
                     }
+                    overflowed = false;
                     continue;
                 }
 
-                if (!char.IsControl(k.KeyChar) && len < maxChars)
+                if (!char.IsControl(k.KeyChar))
                 {
+                    var ch = k.KeyChar;
+                    var charBytes = Encoding.UTF8.GetByteCount(new ReadOnlySpan<char>(in ch));
+                    if (len >= maxChars || utf8Bytes + charBytes > maxUtf8Bytes)
+                    {
+                        // Reject overlength secret explicitly on Enter rather than silently truncating!
+                        overflowed = true;
+                        continue;
+                    }
                     buffer[len++] = k.KeyChar;
+                    utf8Bytes += charBytes;
                     SpectreWidgets.WriteText(_console, "*");
                 }
             }
@@ -635,13 +716,9 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
         try
         {
             if (OperatingSystem.IsLinux())
-            {
                 _ = PosixTcFlush(0, 0 /* TCIFLUSH */);
-            }
             else if (OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())
-            {
                 _ = PosixTcFlush(0, 1 /* TCIFLUSH on BSD/macOS */);
-            }
             else if (OperatingSystem.IsWindows())
             {
                 const int StdInputHandle = -10;
@@ -652,7 +729,7 @@ internal sealed class TerminalSshAuthPrompter : ISshAuthPrompter
         }
         catch
         {
-            // Best-effort OS input flush; bounded reader drain still runs below.
+            // Best-effort OS input flush; bounded reader drain still runs.
         }
     }
 

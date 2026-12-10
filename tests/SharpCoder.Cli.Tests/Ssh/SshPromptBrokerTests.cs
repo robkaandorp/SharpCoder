@@ -158,6 +158,53 @@ public sealed class SshPromptBrokerTests
 
         Assert.Equal("98", result);
         Assert.False(ownership.IsOwned);
+
+        // Broker must be reusable across multiple runs (per-run channel)!
+        reader.Enqueue(Key('7'));
+        reader.Enqueue(Special(ConsoleKey.Enter));
+        var result2 = await broker.RunWithBrokerAsync(prompter, async ch =>
+        {
+            var ans = await ch.RequestKeyboardInteractiveAsync(
+                new SshKeyboardInteractivePrompt("MFA", "Code2", ["OTP: "]),
+                TestContext.Current.CancellationToken);
+            return ans is { Length: 1 } ? new string(ans[0]) : null;
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal("7", result2);
+    }
+
+    [Fact]
+    public async Task ForegroundBroker_CancelledWhileWorkerPromptActive_UnblocksWorkerCleanly()
+    {
+        var console = new TestConsole();
+        var reader = new FakeRawKeyReader(); // never yields a key
+        var prompter = new TerminalSshAuthPrompter(
+            console, () => true, keyReader: reader, useNativeConsoleControl: false, promptTimeout: TimeSpan.FromSeconds(30));
+
+        using var cts = new CancellationTokenSource(120);
+        var broker = new SshForegroundPromptBroker();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            broker.RunWithBrokerAsync<object?>(prompter, async ch =>
+            {
+                await ch.RequestKeyboardInteractiveAsync(
+                    new SshKeyboardInteractivePrompt("MFA", "Code", ["OTP: "]),
+                    cts.Token);
+                return null;
+            }, cts.Token));
+    }
+
+    [Fact]
+    public async Task PromptSecretAsync_OverlengthSecret_RejectsExplicitlyInsteadOfSilentlyTruncating()
+    {
+        var console = new TestConsole();
+        var keys = Enumerable.Repeat(Key('a'), TerminalSshAuthPrompter.MaxSecretChars + 5)
+            .Append(Special(ConsoleKey.Enter))
+            .ToArray();
+        var prompter = new TerminalSshAuthPrompter(
+            console, () => true, keyReader: new FakeRawKeyReader(keys), useNativeConsoleControl: false);
+
+        var secret = await prompter.PromptSecretAsync("Password: ", TestContext.Current.CancellationToken);
+        Assert.Null(secret);
+        Assert.Contains("exceeded maximum length", console.Output, StringComparison.OrdinalIgnoreCase);
     }
 
     private static ConsoleKeyInfo Key(char ch)

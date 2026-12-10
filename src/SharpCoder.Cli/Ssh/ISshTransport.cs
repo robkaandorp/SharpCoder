@@ -50,7 +50,8 @@ internal sealed record SshExecResult(
     bool StdoutCapped,
     bool StderrCapped,
     bool RawCapTriggered,
-    string? Signal = null);
+    string? Signal = null,
+    string? Diagnostic = null);
 
 /// <summary>Sanitized metadata for one remote SFTP entry.</summary>
 internal sealed record SshDirectoryEntry(
@@ -59,9 +60,13 @@ internal sealed record SshDirectoryEntry(
     bool IsSymbolicLink,
     long Size,
     string Permissions,
-    DateTime LastWriteTimeUtc);
+    DateTime LastWriteTimeUtc,
+    short RawUnixMode = 0);
 
-/// <summary>Safe, sanitized transport exception whose message never leaks secrets or raw control sequences.</summary>
+/// <summary>
+/// Control-sanitized transport exception for locally authored SSH diagnostics. Callers must pass
+/// locally authored messages at user/model/history boundaries rather than echoing raw credentials.
+/// </summary>
 internal sealed class SshOperationException : Exception
 {
     public bool IsTransportLost { get; }
@@ -117,10 +122,9 @@ internal interface ISshSession : IAsyncDisposable
         string tempPath,
         string finalPath,
         byte[] bytes,
+        short? preserveUnixMode,
         TimeSpan timeout,
         CancellationToken ct);
-
-    Task TrySftpDeleteTempAsync(string tempPath, TimeSpan timeout);
 
     /// <summary>Immediately closes/aborts the underlying transport on hung cleanup or security fault.</summary>
     void RevokeAndAbort();
