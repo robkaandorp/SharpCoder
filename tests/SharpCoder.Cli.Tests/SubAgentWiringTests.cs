@@ -179,7 +179,7 @@ public class SubAgentWiringTests
             ArtifactTools = artifacts,
         };
         await using var _ = factory;
-        var (agent, _) = await factory.CreateAsync(active.Session);
+        var (agent, _) = await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(active.Session, "hello", TestContext.Current.CancellationToken);
 
         var manager = agent.ActiveSubAgentManager!;
@@ -227,7 +227,7 @@ public class SubAgentWiringTests
             ArtifactTools = artifacts,
         };
         await using var _ = factory;
-        var (agent, _) = await factory.CreateAsync(active.Session);
+        var (agent, _) = await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(active.Session, "hello", TestContext.Current.CancellationToken);
         var manager = agent.ActiveSubAgentManager!;
 
@@ -265,7 +265,7 @@ public class SubAgentWiringTests
             ArtifactTools = new SessionArtifactTools(sessions, options),
         };
         await using var _ = factory;
-        var (agent, _) = await factory.CreateAsync(active.Session);
+        var (agent, _) = await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
         await agent.ExecuteAsync(active.Session, "hello", TestContext.Current.CancellationToken);
         var manager = agent.ActiveSubAgentManager!;
 
@@ -299,7 +299,7 @@ public class SubAgentWiringTests
             modelCatalog: catalog);
         await using var _ = factory;
 
-        await factory.CheckStartupSubAgentModelsAsync();
+        await factory.CheckStartupSubAgentModelsAsync(TestContext.Current.CancellationToken);
         var health = factory.SubAgentTracker.GetModelHealth().ToDictionary(h => h.Id);
         Assert.Equal(SubAgentModelHealth.Ok, health["ok"].Health);
         Assert.Equal(SubAgentModelHealth.Unavailable, health["missing"].Health);
@@ -321,7 +321,7 @@ public class SubAgentWiringTests
             modelCatalog: catalog);
         await using var _ = factory;
 
-        await factory.CheckStartupSubAgentModelsAsync();
+        await factory.CheckStartupSubAgentModelsAsync(TestContext.Current.CancellationToken);
         var health = Assert.Single(factory.SubAgentTracker.GetModelHealth());
         Assert.Equal(SubAgentModelHealth.Unchecked, health.Health);
     }
@@ -338,7 +338,7 @@ public class SubAgentWiringTests
             modelCatalog: new FakeModelCatalog());
         await using var _ = factory;
 
-        await factory.CheckStartupSubAgentModelsAsync();
+        await factory.CheckStartupSubAgentModelsAsync(TestContext.Current.CancellationToken);
         var health = Assert.Single(factory.SubAgentTracker.GetModelHealth());
         Assert.Equal(SubAgentModelHealth.Unchecked, health.Health);
     }
@@ -470,7 +470,7 @@ public class SubAgentWiringTests
             modelCatalog: catalog);
         await using var _ = factory;
 
-        await factory.CheckStartupSubAgentModelsAsync();
+        await factory.CheckStartupSubAgentModelsAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(0, catalog.ListCalls);
         Assert.Empty(factory.SubAgentTracker.GetModelHealth());

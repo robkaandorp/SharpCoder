@@ -56,4 +56,38 @@ public class StartupErrorHintsTests
         Assert.Contains("--help", hint, StringComparison.Ordinal);
         Assert.Contains("/config save", hint, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void For_SshHints_RespectPrecedenceDistinguishHostKeyFailuresAndAvoidFalsePositives()
+    {
+        // --ssh-sandbox + container conflict does NOT fall into generic docker runtime hint
+        var sandboxConflict = StartupErrorHints.For("Cannot combine container --sandbox with --ssh-sandbox.")!;
+        Assert.Contains("--ssh-sandbox", sandboxConflict, StringComparison.Ordinal);
+        Assert.DoesNotContain("Ensure Docker", sandboxConflict, StringComparison.Ordinal);
+
+        // SSH host key error on host named 'pwsh.example' does NOT match generic shell hint
+        var pwshHost = StartupErrorHints.For("SSH host key mismatch for pwsh.example")!;
+        Assert.Contains("out of band", pwshHost, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("--shell auto", pwshHost, StringComparison.Ordinal);
+
+        // StrictHostKeyChecking=yes does NOT recommend interactive TOFU
+        var strict = StartupErrorHints.For("StrictHostKeyChecking=yes rejected unknown key")!;
+        Assert.Contains("StrictHostKeyChecking=yes", strict, StringComparison.Ordinal);
+        Assert.DoesNotContain("TOFU", strict, StringComparison.OrdinalIgnoreCase);
+
+        // No usable SSH tools covers read-only, confirm, and explicit CLI -y for full
+        var noTools = StartupErrorHints.For("SSH connection succeeded, but no usable SSH tools can run")!;
+        Assert.Contains("--ssh-mode read-only", noTools, StringComparison.Ordinal);
+        Assert.Contains("--ssh-mode confirm", noTools, StringComparison.Ordinal);
+        Assert.Contains("-y", noTools, StringComparison.Ordinal);
+
+        // Startup SSH hint names --ssh-key (not REPL-only -i)
+        var sshConn = StartupErrorHints.For("SSH connection failed: connection refused")!;
+        Assert.Contains("--ssh-key", sshConn, StringComparison.Ordinal);
+        Assert.DoesNotContain("-i /", sshConn, StringComparison.Ordinal);
+
+        // Unrelated file path mentioning 'ssh' or 'host key' does NOT falsely trigger SSH hints
+        Assert.Null(StartupErrorHints.For("Could not open /tmp/my-ssh-notes.txt"));
+        Assert.Null(StartupErrorHints.For("Invalid host key column in CSV"));
+    }
 }

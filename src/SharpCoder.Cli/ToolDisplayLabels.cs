@@ -34,7 +34,14 @@ internal static class ToolDisplayLabels
         "get_sub_agent_status" => "Sub-Agent Status",
         "list_sub_agent_models" => "Sub-Agent Models",
         "cancel_sub_agent" => "Sub-Agent Cancel",
-        _ => name,
+        "ssh_exec" => "SSH Exec",
+        "ssh_read_file" => "SSH Read",
+        "ssh_list_dir" => "SSH List",
+        "ssh_write_file" => "SSH Write",
+        "ssh_edit_file" => "SSH Edit",
+        "ssh_upload" => "SSH Upload",
+        "ssh_download" => "SSH Download",
+        _ => TerminalSanitizer.SanitizeSingleLine(name, 80),
     };
 
     /// <summary>Returns the friendly label escaped for direct use inside Spectre markup.</summary>

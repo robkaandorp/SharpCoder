@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,799 passed, 0 failed, 0 skipped (1,023 core, 583 provider, 1,193 CLI). To run a targeted class:
+3,216 passed, 0 failed, 0 skipped (1,130 core, 587 provider, 1,499 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -276,11 +276,16 @@ description in sync; never expose a model-controlled bypass.
   `ConfigManager` must distinguish "no live settings" from a live `null` reasoning level (an
   explicit reset by `/reasoning default`). `Program` must read `factory.Agent`
   before every turn, never cache a `CodingAgent` across the REPL. Settings are never written
-  to `config.yaml` automatically (`/config save` only), apply to every session switched to,
-  and with managed history add one bounded `settings_changed` row via
-  `SessionManager.RecordSettingsChangeAsync`. A session's `session.json` records the live
-  model only after it ran a turn (`SaveLatestAsync` with `recordLiveModel`) or a compaction,
-  never merely because the session was opened or resumed.
+  to `config.yaml` automatically (`/config save` only), are persisted per managed session in
+  `session.json` (`model`, `reasoning` using `"default"` for provider default vs `null` on legacy
+  manifests, and `contextTokens` via `SessionModelSettings`) on `/model`, `/reasoning`,
+  `/context-window` (`SessionManager.RecordSettingsChangeAsync`), turns (`SaveLatestAsync` with
+  `recordLiveModel: true`), and compactions (never on a plain finalize), and are restored on
+  startup resume/`--open`/`--fork` and REPL `/session open` (precedence: explicit CLI flags
+  `ModelFromExplicitCli`/`ReasoningFromExplicitCli`/`ContextTokensFromExplicitCli` > saved
+  session > `config.yaml` > built-in/provider defaults; `/new` resets to startup/config defaults;
+  unavailable saved models warn and fall back rather than blocking session access; `/config`
+  source priority is `repl` > `session` > `cli` > `config` > `default`).
 - **Provider model lists are untrusted, read-only data:** `ChatClientFactory.ListModelsAsync`/
   `GetModelAsync`/`CheckReasoning` (`ProviderModelCatalog`, `ProviderModelInfo`) fetch Copilot
   `/models` and Ollama `/api/tags` + `/api/show` through their own `HttpClient` (no redirects,
@@ -399,10 +404,48 @@ description in sync; never expose a model-controlled bypass.
   and disable in raw/redirected/non-interactive/non-ANSI/no-color/narrow
   terminals. Never use `DECSTBM` scroll regions or add status-bar hooks to the
   core library.
+- **CLI remote SSH access (`/ssh`) is CLI-only:** `SSH.NET 2026.0.1` belongs strictly in
+  `Directory.Packages.props` and `src/SharpCoder.Cli/SharpCoder.Cli.csproj` (never in
+  `src/SharpCoder/`). Seven SSH tools (`ssh_exec`, `ssh_read_file`, `ssh_list_dir`,
+  `ssh_write_file`, `ssh_edit_file`, `ssh_upload`, `ssh_download`) consume single-use serial
+  leases from `SshTurnStream`/`SshTurnChannel` bound to `(ToolName, GenerationId, ProfileRevision,
+  GenerationToken)` and approval-time target metadata via `SshAuthorizationGate`; sub-agents never
+  receive `ssh_*` tools (`BuildChildCustomTools` omission + `SubAgentId is not null` denial).
+  `ssh_upload`/`ssh_download` use `SshLocalTransferPolicy` (`WorkDirectory` confinement matched
+  to `FileTools`'s local threat model, sensitive + symlink-referent denylist,
+  `TryOpenRegularFileNoFollow`, `PublishNoReplace`/`PublishReplaceVerifiedAsync`), are
+  omitted under `--ssh-sandbox`, container `--sandbox`, and global `--read-only`, and require
+  one-time interactive confirmation for actual `ssh_download` overwrites and workspace-instruction
+  targets. Human-only Git-native sync (`/ssh push` and `/ssh pull`, disabled under container
+  `--sandbox`; `/ssh shell` remains allowed) keeps local `.git/` 100% read-only via
+  `PreDotenvProcessBaseline` + `SshLocalGitRunner` (bounded no-follow metadata audit, cleared child
+  env, `GIT_NO_LAZY_FETCH=1`), uses `fast-import` single-commit snapshots + `SCPULL01` validated
+  manifests (isolated remote scratch gitdir; zero remote `.git` writes for pre-approval/
+  `--no-advance`/`--save`; preserves non-colliding ignored files), and lands pulled changes locally
+  as uncommitted edits.
+  Capture `SSH_AUTH_SOCK`, OS user profile (`~`), `PreDotenvProcessBaseline`, and trusted
+  `SharpCoderHome` **before** `EnvFile.Load` so `.env` cannot redirect `ssh-agent`, OpenSSH
+  config/keys, local `git`, or `<trusted-home>/ssh_known_hosts` (OpenSSH `known_hosts` stay
+  read-only; `--no-session-history` reads pins and disallows saving).
+  In `AgentFactory`, `--ssh-sandbox` / `/ssh sandbox on` is a remote-only tool profile (not OS
+  isolation) that hides local Bash/files/transfers/skills/workspace instructions/digest/host
+  Git/sub-agents and sets a remote-only `SystemPrompt` while retaining `ask_user`, session
+  artifacts, and web tools; `SyncSshProfileAsync` and `PreparedAgentRebind` publish atomically
+  under `_agentPublishLock` → `SshConnectionManager.ReadSnapshotUnderLock` (retiring sub-agents
+  before entering remote-only, keeping `Commit()` infallible, preserving `/reasoning default`, and
+  checking container mount overlap before container startup and on resolved `/ssh connect` configs).
+  Unattended/no-prompt `full`-mode SSH actions require explicit CLI `-y`/`--confirm-tools never`
+  (`ConfirmToolsFromExplicitCli`, never YAML `confirm-tools: never` or redirected `Auto`),
+  `/ssh` commands intercept before `ReplHistory`/model dispatch (rejected `ssh://user:pass@`
+  submissions are not re-emitted in diagnostics, stored in `ReplHistory`, exported via `Ctrl+E`,
+  or sent to the model), and `StreamingPresentationSanitizer`/`MarkdownRenderer`/
+  `StructuredToolCallRenderer`/`SessionHistoryReplay` sanitize all untrusted display boundaries.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
-  The full suite is 2,939 tests (1,054 core, 583 provider, 1,302 CLI).
+  Run `dotnet test --configuration Release` for the live pass count across core,
+  provider, and CLI suites (six-RID release validation cross-publishes all six
+  RIDs and runs native binary smoke tests on `linux-x64`).
 - **Changelog discipline:** every user-visible change is recorded in
   `CHANGELOG.md` under a Keep-a-Changelog heading with
   Added/Changed/Fixed sections. Bump `<VersionPrefix>` in

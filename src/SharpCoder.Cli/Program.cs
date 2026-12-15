@@ -75,8 +75,17 @@ internal static class Program
         CliOptions options;
         ConfigLoadResult? config = null;
         SharpCoderHome home = new(SharpCoderHome.DefaultPath, SharpCoderHomeSource.Default);
+        var preDotenvSshAuthSock = Environment.GetEnvironmentVariable("SSH_AUTH_SOCK");
+        var preDotenvUserProfile = EnvFile.ResolvePath("~");
+        var preDotenvProcessBaseline = PreDotenvProcessBaseline.Capture(Environment.CurrentDirectory);
+        SharpCoderHome preDotenvHome = home;
         try
         {
+            // Capture pre-dotenv SSH_AUTH_SOCK, OS user profile (~), and trusted SharpCoder home
+            // BEFORE any dotenv file is loaded so .env entries can never redirect OpenSSH config,
+            // default identity keys, ssh-agent, or ssh_known_hosts.
+            preDotenvHome = SharpCoderHome.Resolve(args);
+
             // A command-line env file can supply SHARPCODER_HOME, so apply it before resolving
             // the home and loading the default YAML config. Config env files are loaded below.
             var cliEnvPath = EnvFile.FindCommandLinePath(args);
@@ -100,7 +109,8 @@ internal static class Program
                 home,
                 noSessionHistory,
                 Environment.GetEnvironmentVariable(SharpCoderHome.SessionRetentionDaysVariable),
-                Environment.GetEnvironmentVariable(SharpCoderHome.SessionMaxCheckpointsVariable));
+                Environment.GetEnvironmentVariable(SharpCoderHome.SessionMaxCheckpointsVariable),
+                explicitCliArgStartIndex: configArgs.Count);
             if (parsed is null)
             {
                 SpectreWidgets.WriteTextLine(console, CliOptions.HelpText);
@@ -148,6 +158,7 @@ internal static class Program
         // never read a key that belongs to the foreground UI.
         var inputOwnership = new InputOwnershipGate();
         ui.InputOwnership = inputOwnership;
+        AgentFactory? factoryRef = null;
         var configManager = new ConfigManager(
             options,
             ui,
@@ -155,11 +166,13 @@ internal static class Program
             args,
             path => ConfigFile.ResolveConfigPath(path, home.Path),
             settings: modelSettings,
-            inputOwnership: inputOwnership);
+            inputOwnership: inputOwnership,
+            isRemoteOnlySsh: () => factoryRef?.IsRemoteOnlySshProfile == true);
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
-            LiveModel = () => modelSettings.Current.ConfiguredModel,
+            LiveModel = () => modelSettings.Current.DisplayModel,
+            LiveModelSettings = () => modelSettings.Current,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
         // Publish immutable baselines on the session-owning thread so 80 ms heartbeat repaints
@@ -206,7 +219,12 @@ internal static class Program
             ModelSettings = modelSettings,
             InputOwnership = inputOwnership,
             SubAgentOriginSessionProvider = () => sessions.Active,
+            PreDotenvSshAuthSock = preDotenvSshAuthSock,
+            TrustedSshHomePath = preDotenvHome.Path,
+            PreDotenvUserProfile = preDotenvUserProfile,
+            RequestSshCancel = () => { TryCancelActiveTurn(); },
         };
+        factoryRef = factory;
         factory.OnSubAgentEventsDrained = sessions.DrainPendingEventWritesAsync;
         var sessionCommands = new SessionCommandHandler(
             sessions,
@@ -218,15 +236,22 @@ internal static class Program
             retireSubAgents: factory.QuiesceSubAgentsAsync,
             rebindAgent: factory.RebindAgentToActiveSessionAsync,
             inputOwnership: inputOwnership,
-            prepareRebind: factory.PrepareRebindForSession);
+            prepareRebind: factory.PrepareRebindForSession,
+            applySessionModelSettings: (target, isNew, ct) => factory.ApplySessionModelSettingsAsync(
+                target,
+                isNew,
+                configManager.ApplySessionModelSources,
+                sessions.RecordInitialModelAsync,
+                ct));
         var subAgentCommands = new SubAgentCommandHandler(
             ui,
             () => options.SubAgents,
             () => factory.SubAgentTracker,
-            () => factory.Agent.ActiveSubAgentManager);
-        // The status bar reads the live running count on every repaint, so a sub-agent
-        // transition does not need to mark the baseline dirty.
+            () => factory.Agent.ActiveSubAgentManager,
+            isSuppressedByRemoteOnlySsh: () => factory.IsRemoteOnlySshProfile);
+        // The status bar reads the live running count and lock-free SSH overlay on every repaint.
         statusBarCache.RunningSubAgentsProvider = () => factory.SubAgentTracker.RunningCount;
+        statusBarCache.SshStatusProvider = () => factory.SshManager.CurrentStatusBarInfo;
         // Completion notices and event logging are non-blocking observers of core transitions.
         factory.OnSubAgentChanged = (info, origin) =>
         {
@@ -247,7 +272,7 @@ internal static class Program
             modelSettings,
             switchModel: factory.SwitchModelAsync,
             setReasoning: factory.SetReasoning,
-            setContextWindow: factory.SetContextWindow,
+            setContextWindow: tokens => factory.SetContextWindow(tokens),
             currentContextTokens: () => sessions.Active?.Session is { } live
                 ? Math.Max(live.LastKnownContextTokens, live.EstimatedContextTokens)
                 : 0,
@@ -257,34 +282,41 @@ internal static class Program
             markLive: configManager.MarkLive,
             catalog: factory.Catalog,
             picker: modelPicker);
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => factory.DisposeSandboxSyncBestEffort();
-
-        AgentSession session;
-        ManagedSession active;
-        try
+        using var localGitRunner = new SshLocalGitRunner(preDotenvProcessBaseline);
+        var sshGitSync = new SshGitSyncService(
+            factory.SshManager,
+            localGitRunner,
+            factory.SshPrompter,
+            ui,
+            options.WorkDirectory,
+            isContainerSandboxActive: () => factory.IsContainerSandboxActive,
+            canPromptInteractive: () => ui.CanPromptInteractive && !Console.IsInputRedirected && !Console.IsOutputRedirected,
+            sensitivePathsProvider: factory.BuildSshSensitivePathsContext,
+            syncProfile: ct => factory.SyncSshProfileAsync(ct),
+            recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct));
+        var sshCommands = new SshCommandHandler(
+            factory.SshManager,
+            factory.SshConfigParser,
+            ui,
+            syncProfile: ct => factory.SyncSshProfileAsync(ct),
+            canPromptInteractive: () => ui.CanPromptInteractive && !Console.IsInputRedirected && !Console.IsOutputRedirected,
+            isContainerSandboxActive: () => factory.IsContainerSandboxActive,
+            validateResolvedConfigForContainer: factory.ValidateResolvedConfigForContainer,
+            clearBlanketGrant: () => factory.SshGate?.ClearBlanketGrant(),
+            recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct),
+            gitSync: sshGitSync);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
-            // Resolve managed state before any provider credentials or clients are touched.
-            active = await sessions.LoadOrCreateAsync().ConfigureAwait(false);
-            factory.SetSubAgentOriginSession(active);
-            (_, session) = await factory.CreateAsync(active.Session).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            ui.Error(ex.Message);
-            if (StartupErrorHints.For(ex.Message) is { } hint)
-                ui.Info($"hint: {hint}");
-            return 1;
-        }
+            factory.DisposeSandboxSyncBestEffort();
+            factory.DisposeSshSyncBestEffort();
+        };
 
-        factory.ShowConfiguration(active.Info);
-        ui.SessionActive(active.Info, session);
-        SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+        ManagedSession? activeTurnOrigin = null;
+        var reconciledDropIds = new HashSet<long>();
+        factory.SshManager.CaptureDropOrigin = () => Volatile.Read(ref activeTurnOrigin) ?? sessions.Active;
 
-        // Ctrl+C requests cancellation. The normal run/REPL path performs the single orderly
-        // shutdown: cancel the current operation, join sub-agents, then save and release the
-        // session lock. The signal handler never performs I/O or calls Environment.Exit directly —
-        // doing so would bypass child quiescence and could release a lock while a child is still
-        // finishing into that session.
+        // Ctrl+C requests cancellation. Register BEFORE LoadOrCreateAsync / CreateAsync / --ssh
+        // so startup catalog calls, container setup, or SSH TOFU/auth prompts can cancel cleanly.
         var shutdownSignalled = 0;
         Console.CancelKeyPress += (_, e) =>
         {
@@ -300,9 +332,6 @@ internal static class Program
             {
                 ui.RestoreCursor();
                 ui.Info("shutting down…");
-                // Wake any blocked plain-input read or foreground input-ownership wait.
-                // Environment.Exit is intentionally avoided; the outer finally below quiesces,
-                // saves latest.json and releases the session lock cleanly.
                 RequestShutdown();
             }
         };
@@ -310,21 +339,95 @@ internal static class Program
         int exitCode;
         try
         {
+            AgentSession session;
+            ManagedSession active;
+            using (var startupCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token))
+            {
+                SetActiveTurn(startupCts);
+                try
+                {
+                    // Resolve managed state before any provider credentials or clients are touched.
+                    active = await sessions.LoadOrCreateAsync(startupCts.Token).ConfigureAwait(false);
+                    factory.SetSubAgentOriginSession(active);
+                    var restoreFromSession = active.Info.Restored || options.ForkSessionRequested;
+                    var startupModelSettings = SessionModelSettings.ResolveForStartup(
+                        options,
+                        active.Manifest,
+                        restoreFromSession);
+                    (_, session) = await factory.CreateAsync(active.Session, startupModelSettings, startupCts.Token)
+                        .ConfigureAwait(false);
+                    configManager.ApplySessionModelSources(
+                        factory.StartupModelFromSession,
+                        startupModelSettings.ReasoningFromSession,
+                        startupModelSettings.ContextTokensFromSession);
+                    if (!active.Info.Restored &&
+                        active.Manifest is not null &&
+                        string.IsNullOrWhiteSpace(active.Manifest.Model) &&
+                        !string.IsNullOrWhiteSpace(factory.ResolvedModel))
+                    {
+                        await sessions.RecordInitialModelAsync(active, factory.ResolvedModel, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (startupCts.IsCancellationRequested || shutdownCts.IsCancellationRequested)
+                {
+                    SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+                    ui.Info("cancelled.");
+                    return 130;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    ui.Error(ex.Message);
+                    if (StartupErrorHints.For(ex.Message) is { } hint)
+                        ui.Info($"hint: {hint}");
+                    return 1;
+                }
+                finally
+                {
+                    SetActiveTurn(null);
+                }
+            }
+
+            if (options.SshTarget is not null &&
+                factory.SshManager.Snapshot is { State: SshConnectionState.Connected, Generation: { } startupGen } startupSnap)
+            {
+                var sftpState = startupGen.Session.SftpAvailable ? "sftp=on" : "sftp=off";
+                var detail = $"mode={startupSnap.EffectiveMode.ToString().ToLowerInvariant()}; {sftpState}; sandbox={(startupSnap.RemoteOnlyProfile ? "on" : "off")}";
+                await sessions.RecordSshEventAsync(active, "ssh_connected", startupGen.DisplayTarget, detail, "startup", CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
+            factory.ShowConfiguration(active.Info);
+            ui.SessionActive(active.Info, session);
+            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+
             exitCode = options.Command == Command.Run
-                ? await RunOnceAsync(factory, options, ui, sessions, statusBarCache).ConfigureAwait(false)
+                ? await RunOnceAsync(
+                        factory, options, ui, sessions, statusBarCache,
+                        setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
+                        reconciledDropIds)
+                    .ConfigureAwait(false)
                 : await ChatAsync(
                         factory, options, ui, configManager, sessions, sessionCommands,
-                        modelCommands, statusBarCache, keySource, subAgentCommands, shutdownCts.Token)
+                        modelCommands, subAgentCommands, sshCommands, statusBarCache, keySource,
+                        setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
+                        reconciledDropIds, shutdownCts.Token)
                     .ConfigureAwait(false);
         }
         finally
         {
             _shutdownCts = null;
-            // Stop and join sub-agents before the final save: their last usage events are
-            // forwarded into the active in-memory session and must be persisted too.
+            // Reconcile any final SSH drops, quiesce sub-agents, save latest.json, and restore cursor;
+            // `await using var factory` and `using var sessions` own final resource disposal once.
+            try
+            {
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
+            }
+            catch { }
             await QuiesceForShutdownAsync(factory, sessions).ConfigureAwait(false);
             SaveLatestToDisk(ui, sessions);
-            ui.RestoreCursor();
+            try { ui.RestoreCursor(); } catch { }
         }
         return exitCode;
     }
@@ -357,17 +460,33 @@ internal static class Program
         CliOptions options,
         ConsoleUi ui,
         SessionManager sessions,
-        StatusBarSnapshotCache statusBarCache)
+        StatusBarSnapshotCache statusBarCache,
+        Action<ManagedSession?> setActiveTurnOrigin,
+        HashSet<long> reconciledDropIds)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
         try
         {
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                .ConfigureAwait(false);
             factory.RefreshCustomInstructions();
+            if (!ui.IsStatusBarActive)
+                ShowActiveSshReminder(factory.SshManager.Snapshot, ui);
             statusBarCache.RefreshIfEligible(
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                 factory.ModelSettings);
-            exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+            setActiveTurnOrigin(sessions.Active);
+            try
+            {
+                exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+            }
+            finally
+            {
+                setActiveTurnOrigin(null);
+            }
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                .ConfigureAwait(false);
             ui.FlushPendingSubAgentNotices();
             // Managed per-turn saves are silent; latest.json remains loadable if the run is interrupted.
             await SaveLatestAsync(ui, sessions, options.Task).ConfigureAwait(false);
@@ -388,9 +507,12 @@ internal static class Program
         SessionManager sessions,
         SessionCommandHandler sessionCommands,
         ModelCommandHandler modelCommands,
+        SubAgentCommandHandler subAgentCommands,
+        SshCommandHandler sshCommands,
         StatusBarSnapshotCache statusBarCache,
         ConsoleReplKeySource keySource,
-        SubAgentCommandHandler subAgentCommands,
+        Action<ManagedSession?> setActiveTurnOrigin,
+        HashSet<long> reconciledDropIds,
         CancellationToken shutdownToken)
     {
         // Show the trailing viewport of an existing conversation so resuming looks like where
@@ -403,11 +525,25 @@ internal static class Program
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
             {
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
                 factory.RefreshCustomInstructions();
+                if (!ui.IsStatusBarActive)
+                    ShowActiveSshReminder(factory.SshManager.Snapshot, ui);
                 statusBarCache.RefreshIfEligible(
                     ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                     factory.ModelSettings);
-                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                setActiveTurnOrigin(sessions.Active);
+                try
+                {
+                    await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                }
+                finally
+                {
+                    setActiveTurnOrigin(null);
+                }
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
             }
@@ -423,6 +559,7 @@ internal static class Program
         var replHistory = new ReplHistory();
         replHistory.SeedFromSession(sessions.Active?.Session);
         var activeSessionId = sessions.Active?.Session.SessionId;
+        var sshSwitchReminderPending = false;
         var inputOwnership = ui.InputOwnership;
         Task<ExternalEditorLauncher.EditResult> OpenExternalEditorAsync(string initial, CancellationToken ct) =>
             ExternalEditorLauncher.EditAsync(
@@ -444,6 +581,8 @@ internal static class Program
 
         while (!shutdownToken.IsCancellationRequested)
         {
+            await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                .ConfigureAwait(false);
             statusBarCache.RefreshIfEligible(
                 ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                 factory.ModelSettings);
@@ -494,10 +633,6 @@ internal static class Program
                     }
                     else
                     {
-                        // High-level Spectre prompts repaint their own prompt line and reprompt on
-                        // invalid input; redirected/plain REPL input needs piped stdin/EOF and the
-                        // custom ANSI input row while distinguishing Enter from EOF/Ctrl+D.
-                        // ReadReplLineAsync keeps the read wakeable on Linux TERM=dumb PTY Ctrl+C.
                         (line, endedWithNewline) = await ReadReplLineAsync(Console.In, shutdownToken)
                             .ConfigureAwait(false);
                         displayLine = line;
@@ -511,9 +646,6 @@ internal static class Program
                 }
                 finally
                 {
-                    // Only Enter creates a new echoed row; EOF at an empty prompt blanks the bar 1 row
-                    // above without a blank separator, while EOF after pending text stays non-destructive
-                    // so upward erasure can never delete the preceding output row.
                     if (readSucceeded)
                         ui.EndReplInput(line is not null, displayLine, endedWithNewline, renderedRows);
                     else
@@ -542,6 +674,25 @@ internal static class Program
                 if (input.Length == 0)
                     continue;
 
+                // Intercept /ssh (including multiline, tab-separated, or malformed submissions)
+                // BEFORE replHistory.Record and BEFORE model dispatch!
+                if (SshCommandHandler.IsSshSlashCommand(input))
+                {
+                    var recordHistory = false;
+                    await DispatchCancellableCommandAsync(ui, async token =>
+                    {
+                        recordHistory = await sshCommands.HandleAsync(input, token).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                    if (recordHistory && !SshCommandHandler.ContainsSshUriUserinfoPassword(input))
+                        replHistory.Record(input);
+                    await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                        .ConfigureAwait(false);
+                    statusBarCache.MarkDirty();
+                    sshSwitchReminderPending = false;
+                    ui.FlushPendingSubAgentNotices();
+                    continue;
+                }
+
                 replHistory.Record(input);
 
                 if (input.StartsWith('/') && !input.Contains('\n', StringComparison.Ordinal))
@@ -555,9 +706,6 @@ internal static class Program
                         }
 
                         ui.BeginReplInput();
-                        // The editor inherits the terminal. Hold foreground ownership across
-                        // terminal setup and restoration so a background child authorization
-                        // prompt cannot draw over it or consume a key intended for the editor.
                         IDisposable? editorInputLease;
                         try
                         {
@@ -605,6 +753,8 @@ internal static class Program
                     {
                         activeSessionId = currentSessionId;
                         replHistory.SeedFromSession(sessions.Active?.Session);
+                        if (factory.SshManager.Snapshot.State != SshConnectionState.Disconnected)
+                            sshSwitchReminderPending = true;
                     }
                     if (SlashCommandMayAffectStatusBar(input))
                         statusBarCache.MarkDirty();
@@ -612,13 +762,31 @@ internal static class Program
                 }
 
                 // Session switches replace the active AgentSession and artifact folder; refresh
-                // both before the next model turn. /model rebuilds the agent, so read the
-                // current one here rather than holding it for the whole REPL.
+                // both before the next model turn.
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
                 factory.RefreshCustomInstructions();
+                var preTurnSsh = factory.SshManager.Snapshot;
+                if (preTurnSsh.State != SshConnectionState.Disconnected &&
+                    (sshSwitchReminderPending || !ui.IsStatusBarActive))
+                {
+                    ShowActiveSshReminder(preTurnSsh, ui);
+                    sshSwitchReminderPending = false;
+                }
                 statusBarCache.RefreshIfEligible(
                     ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                     factory.ModelSettings);
-                await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                setActiveTurnOrigin(sessions.Active);
+                try
+                {
+                    await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                }
+                finally
+                {
+                    setActiveTurnOrigin(null);
+                }
+                await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
+                    .ConfigureAwait(false);
                 statusBarCache.MarkDirty();
                 // Managed per-turn saves are silent; /save is gone because persistence is automatic.
                 await SaveLatestAsync(ui, sessions, input).ConfigureAwait(false);
@@ -634,6 +802,61 @@ internal static class Program
         return 0;
     }
 
+    internal static async Task ReconcileSshDropsAsync(
+        AgentFactory factory,
+        SessionManager sessions,
+        ConsoleUi ui,
+        StatusBarSnapshotCache statusBarCache,
+        HashSet<long> reconciledDropIds)
+    {
+        var notices = factory.SshManager.DrainPendingDropNotices();
+
+        // Always verify committed profile revision against live SSH state independently of the
+        // drop queue so a stale agent can never be admitted for the next turn.
+        await factory.EnsureSshProfileSyncedAsync(CancellationToken.None).ConfigureAwait(false);
+
+        if (notices.Count == 0)
+            return;
+
+        statusBarCache.MarkDirty();
+
+        foreach (var notice in notices)
+        {
+            if (!reconciledDropIds.Add(notice.GenerationId))
+                continue;
+
+            var msg = notice.LockedOutLocalTools
+                ? $"SSH connection to '{notice.Target}' lost ({notice.Reason}). Remote-only lock active — run /ssh disconnect or /ssh sandbox off to restore local tools."
+                : $"SSH connection to '{notice.Target}' lost ({notice.Reason}).";
+            ui.Warning(msg);
+
+            if (notice.OriginSession is { } capturedOrigin)
+            {
+                await sessions.RecordSshEventAsync(
+                    capturedOrigin,
+                    "ssh_lost",
+                    notice.Target,
+                    notice.Reason,
+                    notice.LockedOutLocalTools ? "locked" : "disconnected",
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void ShowActiveSshReminder(SshProfileSnapshot snap, ConsoleUi ui)
+    {
+        if (snap.State == SshConnectionState.LostLocked)
+        {
+            ui.Warning("SSH connection lost — remote-only lock active until /ssh disconnect or /ssh sandbox off.");
+        }
+        else if (snap.State == SshConnectionState.Connected && snap.Generation is { } gen)
+        {
+            var mode = snap.EffectiveMode.ToString().ToLowerInvariant();
+            var profile = snap.RemoteOnlyProfile ? "remote-only" : "side-by-side";
+            ui.Info($"SSH active: {gen.DisplayTarget} [{mode}, {profile}]");
+        }
+    }
+
     /// <summary>Runs one agent turn with streaming output. Returns a process exit code (0 success, 1 error, 2 max steps, 130 cancelled).</summary>
     private static async Task<int> ExecuteTurnAsync(CodingAgent agent, AgentSession session, string input, ConsoleUi ui)
     {
@@ -641,8 +864,12 @@ internal static class Program
         SetActiveTurn(turnCts);
         try
         {
-            var stream = SessionArtifactFactsStream.Wrap(
-                agent.ExecuteStreamingAsync(session, input, turnCts.Token),
+            var sshChannel = new SshTurnChannel(sessionId: session.SessionId);
+            var stream = SshTurnStream.Wrap(
+                SessionArtifactFactsStream.Wrap(
+                    agent.ExecuteStreamingAsync(session, input, turnCts.Token),
+                    turnCts.Token),
+                sshChannel,
                 turnCts.Token);
             var result = await ui.RenderStreamAsync(stream, turnCts.Token).ConfigureAwait(false);
             if (result is null)

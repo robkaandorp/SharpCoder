@@ -15,6 +15,7 @@ internal sealed class ConfigManager
     private readonly ConsoleUi _ui;
     private readonly HashSet<string> _cliKeys;
     private readonly HashSet<string> _configKeys;
+    private readonly HashSet<string> _sessionKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _liveKeys = new(StringComparer.Ordinal);
     private readonly Func<string?, string> _resolveSavePath;
     private readonly Func<string, bool> _confirmCreateFolder;
@@ -23,6 +24,7 @@ internal sealed class ConfigManager
     private readonly RuntimeModelSettings? _settings;
     private readonly bool? _cliSubAgentsEnabled;
     private readonly InputOwnershipGate? _inputOwnership;
+    private readonly Func<bool>? _isRemoteOnlySsh;
     private string _activePath;
     private bool _configFileLoaded;
 
@@ -41,12 +43,14 @@ internal sealed class ConfigManager
         Func<bool>? canPromptInteractively = null,
         Func<char?>? readCreateFolderKey = null,
         RuntimeModelSettings? settings = null,
-        InputOwnershipGate? inputOwnership = null)
+        InputOwnershipGate? inputOwnership = null,
+        Func<bool>? isRemoteOnlySsh = null)
     {
         _options = options;
         _ui = ui;
         _settings = settings;
         _inputOwnership = inputOwnership ?? ui.InputOwnership;
+        _isRemoteOnlySsh = isRemoteOnlySsh;
         _activePath = config?.Path ?? options.ConfigPath ?? ConfigFile.DefaultConfigPath(options.HomePath);
         _configFileLoaded = config?.File is not null || options.ConfigFileLoaded;
         _configKeys = config?.File?.GetSpecifiedKeys() ?? new HashSet<string>(StringComparer.Ordinal);
@@ -61,6 +65,39 @@ internal sealed class ConfigManager
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
     public void MarkLive(string key) => _liveKeys.Add(key);
+
+    /// <summary>
+    /// Updates source attribution for the per-session model settings (<c>model.name</c>,
+    /// <c>model.reasoning</c>, <c>model.context-tokens</c>) after startup session restoration,
+    /// <c>/session open</c>, or <c>/new</c>.
+    /// </summary>
+    public void ApplySessionModelSources(
+        bool modelFromSession,
+        bool reasoningFromSession,
+        bool contextTokensFromSession,
+        bool keepModelSource = false)
+    {
+        if (!keepModelSource)
+        {
+            _liveKeys.Remove("model.name");
+            if (modelFromSession)
+                _sessionKeys.Add("model.name");
+            else
+                _sessionKeys.Remove("model.name");
+        }
+
+        _liveKeys.Remove("model.reasoning");
+        if (reasoningFromSession)
+            _sessionKeys.Add("model.reasoning");
+        else
+            _sessionKeys.Remove("model.reasoning");
+
+        _liveKeys.Remove("model.context-tokens");
+        if (contextTokensFromSession)
+            _sessionKeys.Add("model.context-tokens");
+        else
+            _sessionKeys.Remove("model.context-tokens");
+    }
 
     /// <summary>Model name from the live settings when present, else from the startup options.</summary>
     private string? LiveModelName => _settings is null ? _options.Model : _settings.Current.ConfiguredModel;
@@ -138,10 +175,13 @@ internal sealed class ConfigManager
         AddSetting(table, "show-cursor", _options.HideCursor ? "[dim]off[/]" : "on", "show-cursor");
         AddSetting(table, "status-bar", EffectiveStatusBarEnabled ? "on" : "[dim]off[/]", "status-bar");
         var subAgents = _options.SubAgents;
+        var remoteOnlySsh = _isRemoteOnlySsh?.Invoke() == true;
         AddSetting(table, "sub-agents", subAgents.Enabled
-            ? (subAgents.Models.Count == 0
-                ? "on [dim](main model)[/]"
-                : $"on [dim]({subAgents.Models.Count} model(s))[/]")
+            ? remoteOnlySsh
+                ? "[yellow]disabled (remote-only SSH)[/]"
+                : (subAgents.Models.Count == 0
+                    ? "on [dim](main model)[/]"
+                    : $"on [dim]({subAgents.Models.Count} model(s))[/]")
             : "[dim]off[/]", "sub-agents.enabled");
         if (subAgents.Enabled || subAgents.Models.Count > 0)
         {
@@ -224,6 +264,7 @@ internal sealed class ConfigManager
         _configKeys.Clear();
         _configKeys.UnionWith(file.GetSpecifiedKeys());
         _cliKeys.Clear();
+        _sessionKeys.Clear();
         _liveKeys.Clear();
         _ui.Info($"config saved: {path}");
     }
@@ -355,11 +396,13 @@ internal sealed class ConfigManager
     {
         var source = _liveKeys.Contains(sourceKey)
             ? "repl"
-            : _cliKeys.Contains(sourceKey)
-                ? "cli"
-                : _configKeys.Contains(sourceKey)
-                    ? "config"
-                    : "default";
+            : _sessionKeys.Contains(sourceKey)
+                ? "session"
+                : _cliKeys.Contains(sourceKey)
+                    ? "cli"
+                    : _configKeys.Contains(sourceKey)
+                        ? "config"
+                        : "default";
         table.AddRow(Markup.Escape(key), value, $"[dim]{source}[/]");
     }
 

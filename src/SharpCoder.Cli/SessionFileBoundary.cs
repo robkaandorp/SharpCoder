@@ -19,7 +19,165 @@ namespace SharpCoder.Cli;
 internal static class SessionFileBoundary
 {
     private const int PosixErrnoNoEntry = 2; // ENOENT on Linux, macOS and FreeBSD
+    private const int PosixErrnoLoopLinux = 40;
+    private const int PosixErrnoLoopBsd = 62; // macOS and FreeBSD ELOOP
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// Opens a single regular file at <paramref name="fullPath"/> without following a leaf symlink or
+    /// reparse point and without blocking on Unix FIFOs, sockets, or device nodes.
+    /// </summary>
+    public static bool TryOpenRegularFileNoFollow(
+        string fullPath,
+        out FileStream? stream,
+        out bool isMissing,
+        out string? refusalReason,
+        int bufferSize = 65_536)
+    {
+        stream = null;
+        isMissing = false;
+        refusalReason = null;
+
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            refusalReason = "Local file path cannot be empty.";
+            return false;
+        }
+
+        try
+        {
+            var canonical = Path.GetFullPath(fullPath);
+            if (TryGetUnixFlags(out var u))
+            {
+                var fd = PosixOpen(canonical, u.OpenReadNoFollow);
+                if (fd < 0)
+                {
+                    var errno = Marshal.GetLastPInvokeError();
+                    if (errno == PosixErrnoNoEntry)
+                    {
+                        isMissing = true;
+                        refusalReason = "Local file does not exist.";
+                    }
+                    else if (errno == PosixErrnoLoopLinux || errno == PosixErrnoLoopBsd)
+                    {
+                        refusalReason = "Refusing symlink or special file.";
+                    }
+                    else
+                    {
+                        refusalReason = $"Cannot open local file safely (errno {errno}).";
+                    }
+                    return false;
+                }
+
+                SafeFileHandle? fileHandle = null;
+                try
+                {
+                    fileHandle = new SafeFileHandle((nint)fd, ownsHandle: true);
+                    if (fileHandle.Type != FileHandleType.RegularFile)
+                    {
+                        refusalReason = "Refusing non-regular local file (directory, FIFO, socket, or device).";
+                        fileHandle.Dispose();
+                        return false;
+                    }
+
+                    stream = new FileStream(fileHandle, FileAccess.Read, bufferSize: bufferSize, isAsync: false);
+                    fileHandle = null;
+                    return true;
+                }
+                catch
+                {
+                    fileHandle?.Dispose();
+                    throw;
+                }
+            }
+
+            FileAttributes attrs;
+            try
+            {
+                attrs = File.GetAttributes(canonical);
+            }
+            catch (FileNotFoundException)
+            {
+                isMissing = true;
+                refusalReason = "Local file does not exist.";
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                isMissing = true;
+                refusalReason = "Local file or parent directory does not exist.";
+                return false;
+            }
+
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                refusalReason = "Refusing symlink or reparse point.";
+                return false;
+            }
+            if ((attrs & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            {
+                refusalReason = "Refusing directory or device path.";
+                return false;
+            }
+
+            SafeFileHandle? winHandle = null;
+            try
+            {
+                winHandle = File.OpenHandle(
+                    canonical,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    FileOptions.SequentialScan);
+                if (winHandle.Type != FileHandleType.RegularFile)
+                {
+                    refusalReason = "Refusing non-regular local file.";
+                    winHandle.Dispose();
+                    return false;
+                }
+
+                if (OperatingSystem.IsWindows())
+                {
+                    var finalPath = TryGetWindowsFinalPath(winHandle);
+                    if (finalPath is null ||
+                        !string.Equals(NormalizeWindowsFinalPath(finalPath), canonical, StringComparison.OrdinalIgnoreCase))
+                    {
+                        refusalReason = "Refusing redirected or symlinked local file.";
+                        winHandle.Dispose();
+                        return false;
+                    }
+                }
+
+                stream = new FileStream(winHandle, FileAccess.Read, bufferSize: bufferSize, isAsync: false);
+                winHandle = null;
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                winHandle?.Dispose();
+                isMissing = true;
+                refusalReason = "Local file does not exist.";
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                winHandle?.Dispose();
+                isMissing = true;
+                refusalReason = "Local file or parent directory does not exist.";
+                return false;
+            }
+            catch
+            {
+                winHandle?.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex) when (IsBoundaryError(ex))
+        {
+            refusalReason = $"Cannot open local file safely: {ex.Message}";
+            return false;
+        }
+    }
 
     /// <summary>
     /// Pinned handle to an owned session directory (or direct child directory such as
@@ -267,6 +425,7 @@ internal static class SessionFileBoundary
                         await using var fs = new FileStream(tempHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
                         await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
                         await fs.FlushAsync(ct).ConfigureAwait(false);
+                        _ = PosixFsync(tempFd);
                     }
 
                     EnsureTargetAbsentOrRegular(fileName);
@@ -275,6 +434,7 @@ internal static class SessionFileBoundary
                         var errno = Marshal.GetLastPInvokeError();
                         throw new IOException($"Failed to atomically replace session file '{fileName}' (errno {errno}).");
                     }
+                    _ = PosixFsync(_dirFd);
                     moved = true;
                 }
                 finally
@@ -343,6 +503,175 @@ internal static class SessionFileBoundary
                 return false;
             File.Delete(fullPath);
             return true;
+        }
+
+        /// <summary>
+        /// Verifies that the pinned directory handle is owned by the current user and does not
+        /// grant write permissions to group/other (Unix) or non-owner/non-admin principals (Windows).
+        /// </summary>
+        public bool TryVerifyDirectoryOwnershipAndMode(out string? error)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_dirFd >= 0)
+                return TryVerifyUnixFdOwnershipAndMode(_dirFd, _pinnedPath, isDirectory: true, out error);
+
+            return TryVerifyWindowsPathOwnershipAndAcl(_pinnedPath, isDirectory: true, out error);
+        }
+
+        /// <summary>
+        /// Verifies that an already-opened regular file handle inside the pinned directory is owned
+        /// by the current user and has no group/other (Unix) or untrusted (Windows) write access.
+        /// </summary>
+        public bool TryVerifyFileHandleOwnershipAndMode(SafeFileHandle fileHandle, string displayPath, out string? error)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(fileHandle);
+            if (fileHandle.Type != FileHandleType.RegularFile)
+            {
+                error = $"File '{displayPath}' is not a regular file.";
+                return false;
+            }
+
+            if (_dirFd >= 0)
+                return TryVerifyUnixFdOwnershipAndMode((int)fileHandle.DangerousGetHandle(), displayPath, isDirectory: false, out error);
+
+            if (!VerifyWindowsHandleWithinDirectory(fileHandle, _canonicalPrefix))
+            {
+                error = $"File '{displayPath}' escaped the pinned directory.";
+                return false;
+            }
+            return TryVerifyWindowsPathOwnershipAndAcl(displayPath, isDirectory: false, out error);
+        }
+
+        /// <summary>
+        /// Acquires an exclusive, non-following cross-process lock handle for <paramref name="fileName"/>
+        /// inside the pinned directory. Returns <see langword="false"/> with <paramref name="contended"/>
+        /// set ONLY when another process holds the lock; all other I/O or security errors throw.
+        /// </summary>
+        public bool TryAcquireExclusiveLock(
+            string fileName,
+            out IDisposable? lockHandle,
+            out bool contended)
+        {
+            lockHandle = null;
+            contended = false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!IsSingleSegmentName(fileName))
+                throw new IOException($"Invalid lock file name '{fileName}'.");
+
+            if (_dirFd >= 0 && TryGetUnixFlags(out var u))
+            {
+                // Open existing lock file without O_CREAT first; only create exclusively on ENOENT
+                // (so we never blindly fchmod an existing lock file before holding the lock).
+                var createdNew = false;
+                var fd = PosixOpenAt(_dirFd, fileName, u.OpenLockExistingNoFollow);
+                if (fd < 0)
+                {
+                    var openErr = Marshal.GetLastPInvokeError();
+                    if (openErr == PosixErrnoNoEntry)
+                    {
+                        fd = PosixOpenAtCreate(_dirFd, fileName, u.OpenLockCreateExclNoFollow, 0x180);
+                        if (fd >= 0)
+                        {
+                            createdNew = true;
+                        }
+                        else
+                        {
+                            var createErr = Marshal.GetLastPInvokeError();
+                            if (createErr == 17) // EEXIST: concurrent opener created it; retry existing open
+                                fd = PosixOpenAt(_dirFd, fileName, u.OpenLockExistingNoFollow);
+                        }
+                    }
+
+                    if (fd < 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        throw new IOException($"Failed to open lock file '{fileName}' (errno {errno}).");
+                    }
+                }
+
+                SafeFileHandle? handle = null;
+                try
+                {
+                    handle = new SafeFileHandle((nint)fd, ownsHandle: true);
+                    if (handle.Type != FileHandleType.RegularFile)
+                        throw new IOException($"Lock file '{fileName}' is not a regular file.");
+                    if (createdNew)
+                        PosixFchmod(fd, 0x180);
+
+                    if (!TryVerifyUnixFdOwnershipAndMode(fd, fileName, isDirectory: false, out var modeErr))
+                        throw new IOException(modeErr ?? $"Lock file '{fileName}' failed ownership/mode verification.");
+
+                    const int LockExNb = 2 | 4; // LOCK_EX | LOCK_NB on Linux/macOS/FreeBSD
+                    if (PosixFlock(fd, LockExNb) != 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        if (errno is 11 or 35) // EAGAIN / EWOULDBLOCK
+                        {
+                            contended = true;
+                            handle.Dispose();
+                            return false;
+                        }
+                        throw new IOException($"Failed to flock '{fileName}' (errno {errno}).");
+                    }
+
+                    lockHandle = new UnixFlockLease(handle);
+                    handle = null;
+                    return true;
+                }
+                catch
+                {
+                    handle?.Dispose();
+                    throw;
+                }
+            }
+
+            VerifyWindowsDirectoryPinned();
+            var fullPath = Path.Combine(_pinnedPath, fileName);
+            if (File.Exists(fullPath) && IsReparsePointOrLink(fullPath))
+                throw new IOException($"Lock file '{fileName}' must not be a symlink or reparse point.");
+
+            SafeFileHandle? winHandle = null;
+            try
+            {
+                winHandle = File.OpenHandle(
+                    fullPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+                if (winHandle.Type != FileHandleType.RegularFile ||
+                    !VerifyWindowsHandleWithinDirectory(winHandle, _canonicalPrefix))
+                {
+                    throw new IOException($"Lock file '{fileName}' escaped the owned directory.");
+                }
+
+                lockHandle = winHandle;
+                winHandle = null;
+                return true;
+            }
+            catch (IOException ex) when (IsWindowsSharingViolation(ex))
+            {
+                winHandle?.Dispose();
+                contended = true;
+                return false;
+            }
+            catch
+            {
+                winHandle?.Dispose();
+                throw;
+            }
+        }
+
+        private sealed class UnixFlockLease(SafeFileHandle handle) : IDisposable
+        {
+            private bool _disposed;
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { PosixFlock((int)handle.DangerousGetHandle(), 8 /* LOCK_UN */); } catch { }
+                handle.Dispose();
+            }
         }
 
         private void EnsureTargetAbsentOrRegular(string fileName)
@@ -539,7 +868,9 @@ internal static class SessionFileBoundary
     private readonly record struct UnixFlags(
         int OpenDirNoFollow,
         int OpenReadNoFollow,
-        int OpenWriteCreateExclNoFollow);
+        int OpenWriteCreateExclNoFollow,
+        int OpenLockExistingNoFollow,
+        int OpenLockCreateExclNoFollow);
 
     private static bool TryGetUnixFlags(out UnixFlags flags)
     {
@@ -547,6 +878,7 @@ internal static class SessionFileBoundary
         {
             // Linux asm-generic uses different O_DIRECTORY / O_NOFOLLOW values on x86_64 vs arm64.
             const int O_WRONLY = 0x1;
+            const int O_RDWR = 0x2;
             const int O_CREAT = 0x40;
             const int O_EXCL = 0x80;
             const int O_NONBLOCK = 0x800;
@@ -558,7 +890,9 @@ internal static class SessionFileBoundary
                 flags = new UnixFlags(
                     OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                     OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
-                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    OpenLockExistingNoFollow: O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                    OpenLockCreateExclNoFollow: O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
                 return true;
             }
             if (RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm)
@@ -568,7 +902,9 @@ internal static class SessionFileBoundary
                 flags = new UnixFlags(
                     OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                     OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
-                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                    OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    OpenLockExistingNoFollow: O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                    OpenLockCreateExclNoFollow: O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
                 return true;
             }
         }
@@ -576,6 +912,7 @@ internal static class SessionFileBoundary
         if (OperatingSystem.IsMacOS())
         {
             const int O_WRONLY = 0x1;
+            const int O_RDWR = 0x2;
             const int O_NONBLOCK = 0x0004;
             const int O_NOFOLLOW = 0x0100;
             const int O_CREAT = 0x0200;
@@ -585,13 +922,16 @@ internal static class SessionFileBoundary
             flags = new UnixFlags(
                 OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                 OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
-                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                OpenLockExistingNoFollow: O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                OpenLockCreateExclNoFollow: O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             return true;
         }
 
         if (OperatingSystem.IsFreeBSD())
         {
             const int O_WRONLY = 0x1;
+            const int O_RDWR = 0x2;
             const int O_NONBLOCK = 0x0004;
             const int O_NOFOLLOW = 0x0100;
             const int O_CREAT = 0x0200;
@@ -601,12 +941,173 @@ internal static class SessionFileBoundary
             flags = new UnixFlags(
                 OpenDirNoFollow: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
                 OpenReadNoFollow: O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
-                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC);
+                OpenWriteCreateExclNoFollow: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                OpenLockExistingNoFollow: O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                OpenLockCreateExclNoFollow: O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             return true;
         }
 
         flags = default;
         return false;
+    }
+
+    private static bool IsWindowsSharingViolation(IOException ex) =>
+        ex.HResult == unchecked((int)0x80070020) || // ERROR_SHARING_VIOLATION
+        ex.HResult == unchecked((int)0x80070021);   // ERROR_LOCK_VIOLATION
+
+    private static bool TryVerifyUnixFdOwnershipAndMode(int fd, string displayPath, bool isDirectory, out string? error)
+    {
+        error = null;
+        if (OperatingSystem.IsLinux() &&
+            RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
+        {
+            try
+            {
+                var buf = new byte[256];
+                if (PosixFstat(fd, buf) != 0)
+                {
+                    var errno = Marshal.GetLastPInvokeError();
+                    error = $"fstat failed on '{displayPath}' (errno {errno}).";
+                    return false;
+                }
+
+                uint mode, uid;
+                if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+                {
+                    // x86_64 struct stat: st_mode @ 24, st_uid @ 28
+                    mode = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(24, 4));
+                    uid = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(28, 4));
+                }
+                else
+                {
+                    // arm64 asm-generic struct stat: st_mode @ 16, st_uid @ 24
+                    mode = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(16, 4));
+                    uid = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(24, 4));
+                }
+
+                var euid = PosixGetEuid();
+                if (uid != euid)
+                {
+                    error = $"Trusted {(isDirectory ? "directory" : "file")} '{displayPath}' is owned by uid {uid}, expected {euid}.";
+                    return false;
+                }
+
+                if ((mode & 0x12u /* 0022: group/other write */) != 0)
+                {
+                    error = $"Trusted {(isDirectory ? "directory" : "file")} '{displayPath}' grants group/other write permissions (0{Convert.ToString(mode & 0x1FFu, 8)}).";
+                    return false;
+                }
+
+                return true;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Fall through to managed mode check on unusual libc builds.
+            }
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())
+        {
+            try
+            {
+                var mode = File.GetUnixFileMode(displayPath);
+                if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+                {
+                    error = $"Trusted {(isDirectory ? "directory" : "file")} '{displayPath}' grants group/other write permissions ({mode}).";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex) when (IsBoundaryError(ex))
+            {
+                error = $"Failed to verify Unix permissions on '{displayPath}': {ex.Message}";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryVerifyWindowsPathOwnershipAndAcl(string path, bool isDirectory, out string? error)
+    {
+        error = null;
+        if (!OperatingSystem.IsWindows())
+            return true;
+
+        try
+        {
+            System.Security.AccessControl.FileSystemSecurity acl;
+            if (isDirectory)
+            {
+                var di = new DirectoryInfo(path);
+                if (di.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    error = $"Trusted directory '{path}' must not be a symlink or junction.";
+                    return false;
+                }
+                acl = di.GetAccessControl();
+            }
+            else
+            {
+                var fi = new FileInfo(path);
+                if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    error = $"Trusted file '{path}' must not be a symlink or reparse point.";
+                    return false;
+                }
+                acl = fi.GetAccessControl();
+            }
+
+            var currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+            var ownerSid = acl.GetOwner(typeof(System.Security.Principal.SecurityIdentifier))
+                as System.Security.Principal.SecurityIdentifier;
+            if (currentSid is null || ownerSid is null || !ownerSid.Equals(currentSid))
+            {
+                error = $"Trusted {(isDirectory ? "directory" : "file")} '{path}' is not owned by the current user.";
+                return false;
+            }
+
+            var systemSid = new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+            var adminsSid = new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+
+            // Exact mutation/write bits ONLY (do NOT include FullControl or Modify composite flags
+            // because those include ReadData/ReadPermissions and would reject read-only ACEs!).
+            const System.Security.AccessControl.FileSystemRights MutationRights =
+                System.Security.AccessControl.FileSystemRights.WriteData |
+                System.Security.AccessControl.FileSystemRights.AppendData |
+                System.Security.AccessControl.FileSystemRights.WriteExtendedAttributes |
+                System.Security.AccessControl.FileSystemRights.DeleteSubdirectoriesAndFiles |
+                System.Security.AccessControl.FileSystemRights.WriteAttributes |
+                System.Security.AccessControl.FileSystemRights.Delete |
+                System.Security.AccessControl.FileSystemRights.ChangePermissions |
+                System.Security.AccessControl.FileSystemRights.TakeOwnership;
+
+            foreach (System.Security.AccessControl.FileSystemAccessRule rule in
+                     acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != System.Security.AccessControl.AccessControlType.Allow)
+                    continue;
+                if (rule.IdentityReference is not System.Security.Principal.SecurityIdentifier sid)
+                    continue;
+                if (sid.Equals(currentSid) || sid.Equals(systemSid) || sid.Equals(adminsSid))
+                    continue;
+
+                if ((rule.FileSystemRights & MutationRights) != 0)
+                {
+                    error = $"Trusted {(isDirectory ? "directory" : "file")} '{path}' grants write access to another principal ({sid.Value}).";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (IsBoundaryError(ex) || ex is PlatformNotSupportedException)
+        {
+            error = $"Failed to verify ACL on '{path}': {ex.Message}";
+            return false;
+        }
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
@@ -652,6 +1153,18 @@ internal static class SessionFileBoundary
 
     [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
     private static extern int PosixFchmod(int fd, uint mode);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int PosixFsync(int fd);
+
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int PosixFstat(int fd, [Out] byte[] statBuf);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint PosixGetEuid();
+
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int PosixFlock(int fd, int operation);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern SafeFileHandle CreateFileW(

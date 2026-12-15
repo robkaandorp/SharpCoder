@@ -22,7 +22,8 @@ internal sealed record StatusBarSnapshot(
     SandboxMode Sandbox = SandboxMode.Off,
     string Activity = "idle",
     TimeSpan? ActivityElapsed = null,
-    int RunningSubAgents = 0)
+    int RunningSubAgents = 0,
+    SshStatusBarInfo? Ssh = null)
 {
     /// <summary>Returns a copy with the current live activity and optional elapsed time.</summary>
     public StatusBarSnapshot WithActivity(string activity, TimeSpan? elapsed = null) =>
@@ -45,6 +46,7 @@ internal sealed class StatusBarSnapshotCache
     private volatile Entry? _entry;
     private volatile bool _dirty = true;
     private Func<int>? _runningSubAgents;
+    private Func<SshStatusBarInfo?>? _sshStatusProvider;
 
     /// <summary>
     /// Live sub-agent count folded into <see cref="Current"/> without marking the baseline dirty.
@@ -54,6 +56,16 @@ internal sealed class StatusBarSnapshotCache
     {
         get => _runningSubAgents;
         set => _runningSubAgents = value;
+    }
+
+    /// <summary>
+    /// Lock-free SSH status bar overlay folded into <see cref="Current"/> without blocking or
+    /// enumerating session history.
+    /// </summary>
+    public Func<SshStatusBarInfo?>? SshStatusProvider
+    {
+        get => _sshStatusProvider;
+        set => _sshStatusProvider = value;
     }
 
     /// <summary>Marks the cached baseline stale so the next eligible boundary recomputes it.</summary>
@@ -101,6 +113,9 @@ internal sealed class StatusBarSnapshotCache
             Math.Max(lastKnown, estimated),
             resolvedModel,
             settings);
+        var ssh = _sshStatusProvider?.Invoke();
+        if (ssh is not null)
+            snapshot = snapshot with { Ssh = ssh };
         _entry = new Entry(snapshot, session, estimated);
         _dirty = false;
         return snapshot;
@@ -139,8 +154,11 @@ internal sealed class StatusBarSnapshotCache
             ? entry.Baseline
             : entry.Baseline with { ContextTokens = contextTokens };
         var runningSubAgents = _runningSubAgents?.Invoke() ?? 0;
-        return runningSubAgents == snapshot.RunningSubAgents
-            ? snapshot
-            : snapshot with { RunningSubAgents = runningSubAgents };
+        if (runningSubAgents != snapshot.RunningSubAgents)
+            snapshot = snapshot with { RunningSubAgents = runningSubAgents };
+        var ssh = _sshStatusProvider?.Invoke();
+        if (!Equals(ssh, snapshot.Ssh))
+            snapshot = snapshot with { Ssh = ssh };
+        return snapshot;
     }
 }

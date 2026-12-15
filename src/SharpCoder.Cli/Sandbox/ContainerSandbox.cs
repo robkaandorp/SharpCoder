@@ -280,6 +280,7 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             ct).ConfigureAwait(false);
 
         onStatus?.Invoke($"Starting {runtime.RuntimeName} sandbox container ({imageDisplay})...");
+        var reservedContainerName = $"sharpcoder-sbx-{Guid.NewGuid():N}";
         var runArgs = BuildRunArguments(
             runtime,
             options.WorkDirectory,
@@ -291,7 +292,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             nugetConfigHostPath: generatedNuGetConfigHostPath,
             nugetCacheHostDir: hostNuGetCacheDir,
             enableHostGateway: nugetProxy is not null,
-            imageUser: imageUser);
+            imageUser: imageUser,
+            containerName: reservedContainerName);
 
         ContainerProcessResult runResult;
         try
@@ -304,12 +306,38 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         }
         catch
         {
+            // If cancellation landed after the daemon created the container but before run returned
+            // its ID, remove the reserved container name with a bounded best-effort call.
+            try
+            {
+                await processRunner.RunAsync(
+                    runtime.Executable,
+                    ["rm", "-f", reservedContainerName],
+                    CleanupTimeoutMs,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup only.
+            }
             await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
             throw;
         }
 
         if (runResult.TimedOut || runResult.ExitCode != 0)
         {
+            try
+            {
+                await processRunner.RunAsync(
+                    runtime.Executable,
+                    ["rm", "-f", reservedContainerName],
+                    CleanupTimeoutMs,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cleanup only.
+            }
             await CleanupNuGetResourcesAsync(nugetProxy, nugetTempDir).ConfigureAwait(false);
             var detail = FirstNonEmpty(runResult.StandardError, runResult.StandardOutput, "container start failed");
             throw new InvalidOperationException(
@@ -651,7 +679,8 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
         string? nugetConfigHostPath = null,
         string? nugetCacheHostDir = null,
         bool enableHostGateway = false,
-        string? imageUser = null)
+        string? imageUser = null,
+        string? containerName = null)
     {
         var fullWorkDir = Path.GetFullPath(hostWorkDirectory);
         var workspaceHash = ComputeShortHash(fullWorkDir);
@@ -671,6 +700,12 @@ internal sealed class ContainerSandbox : ICommandExecutor, IAsyncDisposable
             "--label", $"sharpcoder.workspace={workspaceHash}",
             "-e", $"HOME={ContainerHomeDir}",
         };
+
+        if (!string.IsNullOrWhiteSpace(containerName))
+        {
+            args.Add("--name");
+            args.Add(containerName);
+        }
 
         if (devContainer is not null)
         {

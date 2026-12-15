@@ -5,9 +5,8 @@ namespace SharpCoder.Cli;
 
 /// <summary>
 /// Immutable snapshot of the model settings the REPL can change while the process runs:
-/// the model, the reasoning effort and the context window. The settings describe the model,
-/// not the conversation, so they apply to every session switched to during the run and are
-/// not stored in a session file.
+/// the model, the reasoning effort and the context window. Managed sessions persist these
+/// values in <c>session.json</c> and restore them when reopened (overriding <c>config.yaml</c>).
 /// </summary>
 internal sealed record ModelSettingsSnapshot(
     string? ConfiguredModel,
@@ -66,12 +65,12 @@ internal sealed class RuntimeModelSettings
     public ModelSettingsSnapshot SetReasoning(ReasoningEffort? level)
         => Publish(current => current with { Reasoning = level });
 
-    /// <summary>Changes the context window; the value is explicit, never the built-in default.</summary>
-    public ModelSettingsSnapshot SetContextWindow(int tokens)
+    /// <summary>Changes the context window; pass <paramref name="isDefault"/> = <see langword="true"/> only when resetting to the built-in default.</summary>
+    public ModelSettingsSnapshot SetContextWindow(int tokens, bool isDefault = false)
         => Publish(current => current with
         {
             MaxContextTokens = tokens,
-            ContextTokensIsDefault = false,
+            ContextTokensIsDefault = isDefault,
         });
 
     /// <summary>Changes the model; <see langword="null"/> selects the provider default.</summary>

@@ -184,7 +184,7 @@ internal sealed class InteractiveReplReader
                         continue;
                     }
 
-                    var display = buffer.BuildDisplay().Text;
+                    var display = SshCommandHandler.MaskSshDraftForDisplay(buffer.BuildDisplay().Text);
                     FinishSubmittedPrompt();
                     return new ReplReadResult(
                         buffer.Expand(),
@@ -366,6 +366,12 @@ internal sealed class InteractiveReplReader
     private async Task HandleExternalEditorAsync(ReplInputBuffer buffer, CancellationToken cancellationToken)
     {
         var expanded = buffer.Expand();
+        if (SshCommandHandler.IsSshSlashCommand(expanded.TrimStart()) &&
+            SshCommandHandler.ContainsSshUriUserinfoPassword(expanded))
+        {
+            _ui.Warning("Refusing to write an inline ssh:// password to a temporary external-editor file.");
+            return;
+        }
         _ui.EndBracketedPaste();
         _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
         _setTreatControlCAsInput?.Invoke(false);
@@ -423,7 +429,11 @@ internal sealed class InteractiveReplReader
     {
         var console = _ui.RenderConsole;
         var width = Math.Max(4, console.Profile.Width);
-        var display = buffer.BuildDisplay();
+        var rawDisplay = buffer.BuildDisplay();
+        var maskedText = SshCommandHandler.MaskSshDraftForDisplay(rawDisplay.Text);
+        var display = ReferenceEquals(maskedText, rawDisplay.Text)
+            ? rawDisplay
+            : rawDisplay with { Text = maskedText };
         var layout = LayoutVisualLines(display, width);
         var background = console.Profile.Capabilities.ColorSystem == ColorSystem.TrueColor
             ? TrueColorReplInputBackground

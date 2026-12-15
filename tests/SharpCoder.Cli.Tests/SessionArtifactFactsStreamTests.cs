@@ -198,7 +198,7 @@ public class SessionArtifactFactsStreamTests
         {
             ArtifactTools = new SessionArtifactTools(manager, options),
         };
-        var (agent, session) = await factory.CreateAsync(active.Session);
+        var (agent, session) = await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var stream = SessionArtifactFactsStream.Wrap(
             agent.ExecuteStreamingAsync(session, "write and read artifact", TestContext.Current.CancellationToken),

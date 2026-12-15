@@ -114,17 +114,20 @@ internal static class BashToolLineFormatter
         var effectiveWidth = Math.Max(40, width);
 
         var commandWidth = Math.Max(20, effectiveWidth - 14);
+        var sanitizedCommand = string.IsNullOrWhiteSpace(command)
+            ? string.Empty
+            : TerminalSanitizer.SanitizeSingleLine(command, 400);
         // Clip escapes its text for Spectre markup. Keep that escaped form for MarkupLine while
         // unwrapping it once for the raw ANSI writer; both paths then show the same plain command.
-        var clippedCommandMarkup = ToolDisplayFormatters.Clip(command, commandWidth);
+        var clippedCommandMarkup = ToolDisplayFormatters.Clip(sanitizedCommand, commandWidth);
         var clippedCommandPlain = Markup.Remove(clippedCommandMarkup);
-        var commandPlain = string.IsNullOrWhiteSpace(command)
+        var commandPlain = string.IsNullOrWhiteSpace(sanitizedCommand)
             ? string.Empty
             : "     " + clippedCommandPlain;
-        var commandAnsi = string.IsNullOrWhiteSpace(command)
+        var commandAnsi = string.IsNullOrWhiteSpace(sanitizedCommand)
             ? string.Empty
             : "     \x1b[2m" + clippedCommandPlain + "\x1b[0m";
-        var commandMarkup = string.IsNullOrWhiteSpace(command)
+        var commandMarkup = string.IsNullOrWhiteSpace(sanitizedCommand)
             ? string.Empty
             : "     [dim]" + clippedCommandMarkup + "[/]";
 

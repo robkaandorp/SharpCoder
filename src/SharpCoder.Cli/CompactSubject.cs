@@ -13,35 +13,25 @@ internal readonly struct CompactSubject
     private readonly string _plain;
     private readonly SubjectStyle _style;
 
-    private CompactSubject(string plain, SubjectStyle style)
+    private CompactSubject(string plain, SubjectStyle style, bool normalizeBackslashes = true)
     {
         // Tool names, model ids and task text are untrusted. Keep the compact line to one row
-        // and never pass terminal-control characters through to Spectre markup or raw ANSI.
-        _plain = SanitizeControls(plain.Replace('\\', '/').Replace("\r\n", "\n").Split('\n')[0]).TrimEnd();
+        // and never pass terminal-control characters, ANSI sequences, or bidi overrides through
+        // to Spectre markup or raw ANSI.
+        var normalized = normalizeBackslashes ? plain.Replace('\\', '/') : plain;
+        var firstLine = normalized.Replace("\r\n", "\n").Split('\n')[0];
+        _plain = TerminalSanitizer.SanitizeForDisplay(firstLine, preserveNewlines: false).TrimEnd();
         _style = style;
     }
 
-    private static string SanitizeControls(string text)
-    {
-        if (text.IndexOfAny(ControlChars) < 0)
-            return text;
+    public static CompactSubject Path(string? path) => new(path ?? "(no path)", SubjectStyle.Path, normalizeBackslashes: true);
 
-        var buffer = new System.Text.StringBuilder(text.Length);
-        foreach (var ch in text)
-            buffer.Append(char.IsControl(ch) ? ' ' : ch);
-        return buffer.ToString();
-    }
+    /// <summary>POSIX/remote path subject that preserves literal backslashes in filenames.</summary>
+    public static CompactSubject RemotePath(string? path) => new(path ?? "(no path)", SubjectStyle.Path, normalizeBackslashes: false);
 
-    private static readonly char[] ControlChars = Enumerable.Range(0, 32)
-        .Select(value => (char)value)
-        .Concat([(char)127])
-        .ToArray();
+    public static CompactSubject Bold(string text) => new(text, SubjectStyle.Bold, normalizeBackslashes: false);
 
-    public static CompactSubject Path(string? path) => new(path ?? "(no path)", SubjectStyle.Path);
-
-    public static CompactSubject Bold(string text) => new(text, SubjectStyle.Bold);
-
-    public static CompactSubject Plain(string text) => new(text, SubjectStyle.Plain);
+    public static CompactSubject Plain(string text) => new(text, SubjectStyle.Plain, normalizeBackslashes: false);
 
     /// <summary>Clips to <paramref name="maxWidth"/> visible cells and returns both forms.</summary>
     public (string Plain, string Markup) Clip(int maxWidth)

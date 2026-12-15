@@ -25,7 +25,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("Summary of earlier turns.");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(active.Session);
+        await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,
@@ -99,7 +99,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("In-memory summary.");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(active.Session);
+        await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,
@@ -130,7 +130,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("Manual summary.");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(active.Session);
+        await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,
@@ -175,7 +175,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("Switched session summary.");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(first.Session);
+        await factory.CreateAsync(first.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,
@@ -223,7 +223,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("Should not be called.");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(active.Session);
+        await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,
@@ -254,7 +254,7 @@ public class ManualCompactionCommandTests
 
         var client = new SummaryClient("   ");
         await using var factory = CreateFactory(options, ui, manager, client);
-        await factory.CreateAsync(active.Session);
+        await factory.CreateAsync(active.Session, TestContext.Current.CancellationToken);
 
         var handler = new SessionCommandHandler(
             manager,

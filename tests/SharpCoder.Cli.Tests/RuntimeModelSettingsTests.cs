@@ -414,7 +414,7 @@ public class RuntimeModelSettingsTests
     }
 
     [Fact]
-    public async Task RecordSettingsChangeAsync_WritesEventRow_UpdatesManifest_AndSkipsOtherSettings()
+    public async Task RecordSettingsChangeAsync_WritesEventRow_AndUpdatesManifestForModelReasoningAndContext()
     {
         using var root = new SessionTestRoot();
         var options = root.Options();
@@ -424,6 +424,7 @@ public class RuntimeModelSettingsTests
 
         await manager.RecordSettingsChangeAsync("reasoning", "high", "low", TestContext.Current.CancellationToken);
         await manager.RecordSettingsChangeAsync("model", "copilot/test", "ollama-cloud/gpt-4.1", TestContext.Current.CancellationToken);
+        await manager.RecordSettingsChangeAsync("context-window", "1000000", "256000", TestContext.Current.CancellationToken);
 
         // Session creation writes its own lifecycle rows; only the settings rows matter here.
         var records = File.ReadAllLines(eventsPath)
@@ -431,13 +432,16 @@ public class RuntimeModelSettingsTests
             .Select(line => JsonSerializer.Deserialize<SessionEventRecord>(line, SessionJson.Options)!)
             .Where(record => record.Kind == "settings_changed")
             .ToList();
-        Assert.Equal(2, records.Count);
+        Assert.Equal(3, records.Count);
         Assert.Equal("reasoning: high → low", records[0].Detail);
         Assert.Equal("model: copilot/test → ollama-cloud/gpt-4.1", records[1].Detail);
+        Assert.Equal("context-window: 1000000 → 256000", records[2].Detail);
         Assert.Equal(active.Session.SessionId, records[0].SessionId);
         var manifest = JsonSerializer.Deserialize<SessionManifest>(
             File.ReadAllText(Path.Combine(active.Directory!, "session.json")), SessionJson.Options)!;
         Assert.Equal("ollama-cloud/gpt-4.1", manifest.Model);
+        Assert.Equal("low", manifest.Reasoning);
+        Assert.Equal(256_000, manifest.ContextTokens);
     }
 
     [Fact]
@@ -455,7 +459,7 @@ public class RuntimeModelSettingsTests
     }
 
     [Fact]
-    public async Task NewSession_RecordsTheLiveModel()
+    public async Task NewSession_RecordsStartupDefaultModelSettings()
     {
         using var root = new SessionTestRoot();
         var options = root.Options();
@@ -464,11 +468,13 @@ public class RuntimeModelSettingsTests
             LiveModel = () => "ollama-local/llama3",
         };
 
-        var created = await manager.NewAsync("live-model", TestContext.Current.CancellationToken);
+        var created = await manager.NewAsync("default-model", TestContext.Current.CancellationToken);
 
         var manifest = JsonSerializer.Deserialize<SessionManifest>(
             File.ReadAllText(Path.Combine(created.Directory!, "session.json")), SessionJson.Options)!;
-        Assert.Equal("ollama-local/llama3", manifest.Model);
+        Assert.Equal(options.Model, manifest.Model);
+        Assert.Equal(SessionModelSettings.DefaultReasoningToken, manifest.Reasoning);
+        Assert.Equal(CliOptions.DefaultContextTokens, manifest.ContextTokens);
     }
 
     [Fact]
@@ -482,11 +488,11 @@ public class RuntimeModelSettingsTests
         };
         var active = await manager.LoadOrCreateAsync(TestContext.Current.CancellationToken);
 
-        // The user switches the model, then opens an older session that still records its
-        // original model: opening (and finalizing without a turn) must not rewrite it.
+        // Plain finalize (recordLiveModel: false) preserves the session's recorded model without
+        // stamping live changes until a turn actually runs (recordLiveModel: true).
         manager.LiveModel = () => "ollama-local/b";
         await manager.SaveLatestAsync(active.Session, TestContext.Current.CancellationToken);
-        Assert.Equal("ollama-local/a", ReadManifestModel(active));
+        Assert.Equal(options.Model, ReadManifestModel(active));
 
         await manager.SaveLatestAsync(active.Session, TestContext.Current.CancellationToken, recordLiveModel: true);
         Assert.Equal("ollama-local/b", ReadManifestModel(active));

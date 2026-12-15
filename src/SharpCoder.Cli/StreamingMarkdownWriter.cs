@@ -22,6 +22,8 @@ internal sealed class StreamingMarkdownWriter
     /// <summary>Complete markdown lines waiting for enough context to render them as blocks.</summary>
     private readonly StringBuilder _markdown = new();
 
+    private readonly TerminalSanitizer.StreamingPresentationSanitizer _sanitizer = new();
+
     private bool _wroteAnything;
     private bool _expectingToolResult;
 
@@ -48,13 +50,17 @@ internal sealed class StreamingMarkdownWriter
 
         AnyContent = true;
 
+        var safe = _sanitizer.SanitizeChunk(text);
+        if (safe.Length == 0)
+            return;
+
         if (_mode == MarkdownMode.Raw)
         {
-            SpectreWidgets.WriteText(_console, text);
+            SpectreWidgets.WriteText(_console, safe);
             return;
         }
 
-        _pending.Append(text);
+        _pending.Append(safe);
         if (_mode == MarkdownMode.Live)
             DrainLines(flushAll: false);
     }
@@ -62,6 +68,16 @@ internal sealed class StreamingMarkdownWriter
     /// <summary>Flushes everything still buffered. Call at the end of the turn.</summary>
     public void Flush()
     {
+        var tail = _sanitizer.Flush();
+        if (tail.Length > 0)
+        {
+            if (_mode == MarkdownMode.Raw)
+            {
+                SpectreWidgets.WriteText(_console, tail);
+                return;
+            }
+            _pending.Append(tail);
+        }
         DrainLines(flushAll: true);
         FlushMarkdown();
     }
@@ -73,6 +89,16 @@ internal sealed class StreamingMarkdownWriter
     /// </summary>
     public void FlushPending()
     {
+        var tail = _sanitizer.Flush();
+        if (tail.Length > 0)
+        {
+            if (_mode == MarkdownMode.Raw)
+            {
+                SpectreWidgets.WriteText(_console, tail);
+                return;
+            }
+            _pending.Append(tail);
+        }
         DrainLines(flushAll: true);
         FlushMarkdown();
     }

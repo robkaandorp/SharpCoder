@@ -85,11 +85,12 @@ internal static class ToolDisplayFormatters
     /// <summary>Formats a millisecond timeout in the same compact style as <see cref="Duration"/>.</summary>
     public static string Timeout(long milliseconds) => Duration(TimeSpan.FromMilliseconds(milliseconds));
 
-    /// <summary>Escapes and truncates arbitrary text to a visible width, adding an ellipsis when cut.</summary>
+    /// <summary>Sanitizes, escapes, and truncates arbitrary text to a visible width, adding an ellipsis when cut.</summary>
     public static string Clip(string? text, int maxWidth)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-        var singleLine = text.Replace("\r\n", "\n").Split('\n')[0].TrimEnd();
+        var firstLine = text.Replace("\r\n", "\n").Split('\n')[0];
+        var singleLine = TerminalSanitizer.SanitizeForDisplay(firstLine, preserveNewlines: false).TrimEnd();
         if (singleLine.Length > maxWidth)
             singleLine = singleLine[..Math.Max(1, maxWidth - 1)] + "…";
         return Markup.Escape(singleLine);
