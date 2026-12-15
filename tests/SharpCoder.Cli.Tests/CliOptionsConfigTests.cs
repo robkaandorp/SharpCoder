@@ -185,7 +185,7 @@ public class CliOptionsConfigTests
         Assert.Contains("/config save [file]", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("single-key y/N prompt", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("no Enter needed", CliOptions.HelpText, StringComparison.Ordinal);
-        Assert.Contains("repl, cli, env, config or default", CliOptions.HelpText, StringComparison.Ordinal);
+        Assert.Contains("repl, session, cli, env, config or default", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("Bare --config", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("k/m suffixes", CliOptions.HelpText, StringComparison.Ordinal);
         Assert.Contains("relative to the config file's directory", CliOptions.HelpText, StringComparison.Ordinal);

@@ -45,6 +45,9 @@ public sealed class CliOptions
     /// <summary>Provider-prefixed model string (e.g. <c>ollama-local/llama3</c>), or a bare model id.</summary>
     public string? Model { get; init; }
 
+    /// <summary>True when <see cref="Model"/> was supplied explicitly via <c>-m</c>/<c>--model</c> on the command line (not from <c>config.yaml</c>).</summary>
+    internal bool ModelFromExplicitCli { get; init; }
+
     /// <summary>Working directory the agent operates in. Defaults to the current directory.</summary>
     public string WorkDirectory { get; init; } = Directory.GetCurrentDirectory();
 
@@ -115,11 +118,17 @@ public sealed class CliOptions
     /// <summary>Reasoning effort for models with extended thinking; <c>null</c> leaves the provider default.</summary>
     public ReasoningEffort? ReasoningEffort { get; init; }
 
+    /// <summary>True when <see cref="ReasoningEffort"/> was supplied explicitly via <c>--reasoning</c> on the command line (not from <c>config.yaml</c>).</summary>
+    internal bool ReasoningFromExplicitCli { get; init; }
+
     /// <summary>
     /// Context window size in tokens for the model, from <c>--context-tokens</c>; <c>null</c> keeps the library default.
     /// Used for compaction decisions (automatic compaction triggers at 80% of this value).
     /// </summary>
     public int? ContextTokens { get; init; }
+
+    /// <summary>True when <see cref="ContextTokens"/> was supplied explicitly via <c>--context-tokens</c> on the command line (not from <c>config.yaml</c>).</summary>
+    internal bool ContextTokensFromExplicitCli { get; init; }
 
     /// <summary>
     /// Token budget for the verbatim tail kept during compaction, from <c>--retain-tokens</c>;
@@ -494,7 +503,7 @@ public sealed class CliOptions
             stored. System-wide session retention policy IS stored as session-retention-days
             and session-max-checkpoints (0 disables a rule); explicit CLI flags win over
             environment variables, which win over config.yaml. Use /config in the REPL to show
-            effective values with their source (repl, cli, env, config or default), and
+            effective values with their source (repl, session, cli, env, config or default), and
             /config save [file] to write only non-default settings. A missing folder gets a
             single-key y/N prompt on the same line (default: no; no Enter needed).
 
@@ -510,8 +519,10 @@ public sealed class CliOptions
             running sub-agents.
             In the REPL, a bare /model opens a keyboard model picker on interactive terminals;
             /model <name> [reasoning], /reasoning <level> and /context-window
-            <tokens> change the model, reasoning effort and context window for the running
-            process; /config save can persist them. /models lists what every configured provider
+            <tokens> change the model, reasoning effort and context window and save them in the
+            active session's session.json (restored when reopening the session, overriding
+            config.yaml; explicit CLI flags still override for that run, /new resets to defaults,
+            and /config save updates config.yaml). /models lists what every configured provider
             offers (copilot, ollama-cloud, ollama-local); name one to list only that provider. At startup a model that Copilot or Ollama
             does not offer exits with code 1; a list that cannot be fetched only warns.
             Token counts accept plain numbers or k/m suffixes.
@@ -616,6 +627,7 @@ public sealed class CliOptions
         var command = Command.Chat;
         var commandSeen = false;
         var model = (string?)null;
+        var modelFromExplicitCli = false;
         var workDirectory = Directory.GetCurrentDirectory();
         var maxSteps = 25;
         var enableBash = false;
@@ -631,7 +643,9 @@ public sealed class CliOptions
         var readOnly = false;
         var shell = SharpCoder.ShellPreference.Auto;
         ReasoningEffortLevel? reasoning = null;
+        var reasoningFromExplicitCli = false;
         int? contextTokens = null;
+        var contextTokensFromExplicitCli = false;
         int? retainTokens = null;
         int? bashTimeoutMs = null;
         string? homePath = null;
@@ -701,8 +715,13 @@ public sealed class CliOptions
                     break;
                 case "-m":
                 case "--model":
+                {
+                    var fromCli = i >= explicitCliArgStartIndex;
                     model = RequireValue(args, ref i, arg);
+                    if (fromCli)
+                        modelFromExplicitCli = true;
                     break;
+                }
                 case "-w":
                 case "--workdir":
                     workDirectory = RequireValue(args, ref i, arg);
@@ -714,14 +733,24 @@ public sealed class CliOptions
                     maxSteps = steps;
                     break;
                 case "--context-tokens":
+                {
+                    var fromCli = i >= explicitCliArgStartIndex;
                     contextTokens = ParseContextTokens(RequireValue(args, ref i, arg), "--context-tokens");
+                    if (fromCli)
+                        contextTokensFromExplicitCli = true;
                     break;
+                }
                 case "--retain-tokens":
                     retainTokens = ParseContextTokens(RequireValue(args, ref i, arg), "--retain-tokens");
                     break;
                 case "--reasoning":
+                {
+                    var fromCli = i >= explicitCliArgStartIndex;
                     reasoning = ParseReasoning(RequireValue(args, ref i, arg));
+                    if (fromCli)
+                        reasoningFromExplicitCli = true;
                     break;
+                }
                 case "--markdown":
                     markdown = ParseMarkdownMode(RequireValue(args, ref i, arg));
                     break;
@@ -1071,6 +1100,7 @@ public sealed class CliOptions
             Command = command,
             Task = task,
             Model = model,
+            ModelFromExplicitCli = modelFromExplicitCli,
             WorkDirectory = workDirectory,
             MaxSteps = maxSteps,
             EnableBash = enableBash,
@@ -1084,6 +1114,7 @@ public sealed class CliOptions
             ReadOnly = readOnly,
             Shell = shell,
             ReasoningEffort = reasoning,
+            ReasoningFromExplicitCli = reasoningFromExplicitCli,
             Markdown = markdown,
             VerboseToolResults = verboseToolResults,
             NoEnvContext = noEnvContext,
@@ -1095,6 +1126,7 @@ public sealed class CliOptions
             NoWebTools = noWebTools,
             WebToolsEnabled = !noWebTools && !string.IsNullOrWhiteSpace(ollamaApiKey),
             ContextTokens = contextTokens,
+            ContextTokensFromExplicitCli = contextTokensFromExplicitCli,
             RetainTokens = retainTokens,
             BashTimeoutMs = bashTimeoutMs,
             HomePath = effectiveHome.Path,

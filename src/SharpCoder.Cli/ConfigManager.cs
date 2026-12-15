@@ -15,6 +15,7 @@ internal sealed class ConfigManager
     private readonly ConsoleUi _ui;
     private readonly HashSet<string> _cliKeys;
     private readonly HashSet<string> _configKeys;
+    private readonly HashSet<string> _sessionKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _liveKeys = new(StringComparer.Ordinal);
     private readonly Func<string?, string> _resolveSavePath;
     private readonly Func<string, bool> _confirmCreateFolder;
@@ -64,6 +65,39 @@ internal sealed class ConfigManager
 
     /// <summary>Marks a setting as changed by a REPL slash command.</summary>
     public void MarkLive(string key) => _liveKeys.Add(key);
+
+    /// <summary>
+    /// Updates source attribution for the per-session model settings (<c>model.name</c>,
+    /// <c>model.reasoning</c>, <c>model.context-tokens</c>) after startup session restoration,
+    /// <c>/session open</c>, or <c>/new</c>.
+    /// </summary>
+    public void ApplySessionModelSources(
+        bool modelFromSession,
+        bool reasoningFromSession,
+        bool contextTokensFromSession,
+        bool keepModelSource = false)
+    {
+        if (!keepModelSource)
+        {
+            _liveKeys.Remove("model.name");
+            if (modelFromSession)
+                _sessionKeys.Add("model.name");
+            else
+                _sessionKeys.Remove("model.name");
+        }
+
+        _liveKeys.Remove("model.reasoning");
+        if (reasoningFromSession)
+            _sessionKeys.Add("model.reasoning");
+        else
+            _sessionKeys.Remove("model.reasoning");
+
+        _liveKeys.Remove("model.context-tokens");
+        if (contextTokensFromSession)
+            _sessionKeys.Add("model.context-tokens");
+        else
+            _sessionKeys.Remove("model.context-tokens");
+    }
 
     /// <summary>Model name from the live settings when present, else from the startup options.</summary>
     private string? LiveModelName => _settings is null ? _options.Model : _settings.Current.ConfiguredModel;
@@ -230,6 +264,7 @@ internal sealed class ConfigManager
         _configKeys.Clear();
         _configKeys.UnionWith(file.GetSpecifiedKeys());
         _cliKeys.Clear();
+        _sessionKeys.Clear();
         _liveKeys.Clear();
         _ui.Info($"config saved: {path}");
     }
@@ -361,11 +396,13 @@ internal sealed class ConfigManager
     {
         var source = _liveKeys.Contains(sourceKey)
             ? "repl"
-            : _cliKeys.Contains(sourceKey)
-                ? "cli"
-                : _configKeys.Contains(sourceKey)
-                    ? "config"
-                    : "default";
+            : _sessionKeys.Contains(sourceKey)
+                ? "session"
+                : _cliKeys.Contains(sourceKey)
+                    ? "cli"
+                    : _configKeys.Contains(sourceKey)
+                        ? "config"
+                        : "default";
         table.AddRow(Markup.Escape(key), value, $"[dim]{source}[/]");
     }
 

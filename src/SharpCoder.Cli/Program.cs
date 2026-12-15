@@ -171,7 +171,8 @@ internal static class Program
         using var sessions = new SessionManager(home, options, Version)
         {
             WarningSink = ui.Warning,
-            LiveModel = () => modelSettings.Current.ConfiguredModel,
+            LiveModel = () => modelSettings.Current.DisplayModel,
+            LiveModelSettings = () => modelSettings.Current,
         };
         var artifactTools = new SessionArtifactTools(sessions, options);
         // Publish immutable baselines on the session-owning thread so 80 ms heartbeat repaints
@@ -235,7 +236,13 @@ internal static class Program
             retireSubAgents: factory.QuiesceSubAgentsAsync,
             rebindAgent: factory.RebindAgentToActiveSessionAsync,
             inputOwnership: inputOwnership,
-            prepareRebind: factory.PrepareRebindForSession);
+            prepareRebind: factory.PrepareRebindForSession,
+            applySessionModelSettings: (target, isNew, ct) => factory.ApplySessionModelSettingsAsync(
+                target,
+                isNew,
+                configManager.ApplySessionModelSources,
+                sessions.RecordInitialModelAsync,
+                ct));
         var subAgentCommands = new SubAgentCommandHandler(
             ui,
             () => options.SubAgents,
@@ -265,7 +272,7 @@ internal static class Program
             modelSettings,
             switchModel: factory.SwitchModelAsync,
             setReasoning: factory.SetReasoning,
-            setContextWindow: factory.SetContextWindow,
+            setContextWindow: tokens => factory.SetContextWindow(tokens),
             currentContextTokens: () => sessions.Active?.Session is { } live
                 ? Math.Max(live.LastKnownContextTokens, live.EstimatedContextTokens)
                 : 0,
@@ -342,7 +349,25 @@ internal static class Program
                     // Resolve managed state before any provider credentials or clients are touched.
                     active = await sessions.LoadOrCreateAsync(startupCts.Token).ConfigureAwait(false);
                     factory.SetSubAgentOriginSession(active);
-                    (_, session) = await factory.CreateAsync(active.Session, startupCts.Token).ConfigureAwait(false);
+                    var restoreFromSession = active.Info.Restored || options.ForkSessionRequested;
+                    var startupModelSettings = SessionModelSettings.ResolveForStartup(
+                        options,
+                        active.Manifest,
+                        restoreFromSession);
+                    (_, session) = await factory.CreateAsync(active.Session, startupModelSettings, startupCts.Token)
+                        .ConfigureAwait(false);
+                    configManager.ApplySessionModelSources(
+                        factory.StartupModelFromSession,
+                        startupModelSettings.ReasoningFromSession,
+                        startupModelSettings.ContextTokensFromSession);
+                    if (!active.Info.Restored &&
+                        active.Manifest is not null &&
+                        string.IsNullOrWhiteSpace(active.Manifest.Model) &&
+                        !string.IsNullOrWhiteSpace(factory.ResolvedModel))
+                    {
+                        await sessions.RecordInitialModelAsync(active, factory.ResolvedModel, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException) when (startupCts.IsCancellationRequested || shutdownCts.IsCancellationRequested)
                 {

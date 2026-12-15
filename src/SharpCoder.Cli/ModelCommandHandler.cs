@@ -13,10 +13,11 @@ namespace SharpCoder.Cli;
 /// REPL commands that change the model settings while the process runs:
 /// <c>/model [name] [reasoning]</c>, <c>/reasoning [level]</c> and <c>/context-window [tokens]</c>,
 /// plus <c>/models</c>, which lists what a provider offers.
-/// Used without an argument each command shows its current value. The settings are live for
-/// the whole process: they are not written to <c>config.yaml</c> (use <c>/config save</c>) and
-/// are never stored in a session file. Errors are reported through the injected console so a
-/// failed command never terminates the REPL.
+/// Used without an argument each command shows its current value. Changes are persisted in
+/// the active managed session's <c>session.json</c> (and restored when reopening the session,
+/// overriding <c>config.yaml</c>), but are not written to <c>config.yaml</c> unless the user
+/// runs <c>/config save</c>. Errors are reported through the injected console so a failed command
+/// never terminates the REPL.
 /// </summary>
 internal sealed class ModelCommandHandler(
     ConsoleUi ui,

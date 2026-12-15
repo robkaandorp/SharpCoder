@@ -56,6 +56,19 @@ internal sealed class SessionManifest
 
     public string? Model { get; set; }
 
+    /// <summary>
+    /// Last reasoning effort active for this session (<c>none</c>, <c>low</c>, <c>medium</c>,
+    /// <c>high</c>, <c>extra-high</c>, or <c>default</c> for provider default). <see langword="null"/>
+    /// only on legacy manifests created before per-session model settings were stored.
+    /// </summary>
+    public string? Reasoning { get; set; }
+
+    /// <summary>
+    /// Last context window size (in tokens) active for this session. <see langword="null"/> only on
+    /// legacy manifests created before per-session model settings were stored.
+    /// </summary>
+    public int? ContextTokens { get; set; }
+
     public string CliVersion { get; set; } = string.Empty;
 
     public string Latest { get; set; } = "latest.json";

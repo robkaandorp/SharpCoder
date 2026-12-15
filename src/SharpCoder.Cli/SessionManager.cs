@@ -37,16 +37,23 @@ internal sealed class SessionManager : IDisposable
 
     /// <summary>
     /// Supplies the model currently selected in the REPL (which <c>/model</c> may have
-    /// changed after startup). When null or it returns null, <see cref="CliOptions.Model"/>
-    /// is recorded for new sessions and forks instead.
+    /// changed after startup). Prefer <see cref="LiveModelSettings"/> when all three model
+    /// settings (model, reasoning, context window) are available.
     /// </summary>
     public Func<string?>? LiveModel { get; set; }
 
     /// <summary>
+    /// Supplies the full live model settings snapshot (<c>/model</c>, <c>/reasoning</c>,
+    /// <c>/context-window</c>) currently active in the REPL. Recorded into <c>session.json</c>
+    /// on turns, compactions and REPL forks.
+    /// </summary>
+    public Func<ModelSettingsSnapshot>? LiveModelSettings { get; set; }
+
+    /// <summary>
     /// Records one REPL model-settings change (<c>/model</c>, <c>/reasoning</c>,
     /// <c>/context-window</c>) as a bounded <c>settings_changed</c> row in
-    /// <c>events.jsonl</c>. A model change also updates <c>session.json</c> so later
-    /// checkpoint rows and listings show the model that was actually active. No-op without
+    /// <c>events.jsonl</c> and updates <c>session.json</c> so reopening the session restores
+    /// the last model, reasoning level and context window that were in use. No-op without
     /// managed history; I/O failures only warn.
     /// </summary>
     public async Task RecordSettingsChangeAsync(
@@ -67,10 +74,28 @@ internal sealed class SessionManager : IDisposable
                 $"{setting}: {previous ?? "default"} → {current ?? "default"}", SessionEventLog.MaxDetailChars),
         }, active.EventsPath).ConfigureAwait(false);
 
+        var manifest = active.Manifest;
+        var manifestUpdated = false;
         if (string.Equals(setting, "model", StringComparison.Ordinal))
         {
-            var manifest = active.Manifest;
-            manifest.Model = current;
+            manifest.Model = string.IsNullOrWhiteSpace(current) ? null : current.Trim();
+            manifestUpdated = true;
+        }
+        else if (string.Equals(setting, "reasoning", StringComparison.Ordinal))
+        {
+            manifest.Reasoning = SessionModelSettings.NormalizeManifestReasoning(current);
+            manifestUpdated = true;
+        }
+        else if (string.Equals(setting, "context-window", StringComparison.Ordinal) &&
+                 int.TryParse(current, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var tokens) &&
+                 tokens > 0)
+        {
+            manifest.ContextTokens = tokens;
+            manifestUpdated = true;
+        }
+
+        if (manifestUpdated)
+        {
             manifest.UpdatedAt = _utcNow();
             try
             {
@@ -79,8 +104,38 @@ internal sealed class SessionManager : IDisposable
             }
             catch (Exception ex) when (IsMetadataError(ex))
             {
-                TryWarn($"failed to record the session model: {ex.Message}");
+                TryWarn($"failed to record the session model settings: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Records the provider-resolved initial model into a newly created session's manifest when
+    /// no explicit model was configured before client construction. Non-fatal on I/O errors.
+    /// </summary>
+    public async Task RecordInitialModelAsync(
+        ManagedSession session, string? resolvedModel, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (!HistoryEnabled ||
+            session.Manifest is null ||
+            session.ManifestPath is null ||
+            !string.IsNullOrWhiteSpace(session.Manifest.Model) ||
+            string.IsNullOrWhiteSpace(resolvedModel))
+        {
+            return;
+        }
+
+        session.Manifest.Model = resolvedModel.Trim();
+        session.Manifest.UpdatedAt = _utcNow();
+        try
+        {
+            await AtomicFile.WriteJsonAsync(session.ManifestPath, session.Manifest, SessionJson.Options, ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsMetadataError(ex))
+        {
+            TryWarn($"failed to record the session model: {ex.Message}");
         }
     }
 
@@ -999,7 +1054,29 @@ internal sealed class SessionManager : IDisposable
             manifest.UpdatedAt = now;
             manifest.WorkDirectory = _workDirectory;
             manifest.WorkDirectoryKey = _workDirectoryKey;
-            manifest.Model = LiveModel?.Invoke() ?? _options.Model;
+            if (ReferenceEquals(source, _active))
+            {
+                if (LiveModelSettings is { } liveSettings)
+                {
+                    var snap = liveSettings();
+                    manifest.Model = snap.DisplayModel ?? _options.Model;
+                    manifest.Reasoning = SessionModelSettings.FormatManifestReasoning(snap.Reasoning);
+                    manifest.ContextTokens = snap.MaxContextTokens;
+                }
+                else if (LiveModel is { } live)
+                {
+                    manifest.Model = live() ?? _options.Model;
+                }
+            }
+            else
+            {
+                // Startup --fork preserves the source session's model settings unless overridden
+                // by explicit CLI flags, falling back to config/defaults for legacy manifests.
+                var inherited = SessionModelSettings.ResolveForStartup(_options, sourceManifest, restoreFromSession: true);
+                manifest.Model = inherited.Model;
+                manifest.Reasoning = SessionModelSettings.FormatManifestReasoning(inherited.Reasoning);
+                manifest.ContextTokens = inherited.MaxContextTokens;
+            }
             manifest.CliVersion = _cliVersion;
             manifest.Latest = "latest.json";
             manifest.NextCheckpoint = checkpointNumber + 1;
@@ -2207,11 +2284,20 @@ internal sealed class SessionManager : IDisposable
         HistoryEnabled && _active?.Manifest is not null && _active.Info.Directory is not null;
 
     /// <summary>
-    /// Sets the manifest's model to the model currently selected in the REPL (the startup model
-    /// when no <c>/model</c> switch happened). No-op when no live model supplier is configured.
+    /// Stamps the live REPL model settings (model, reasoning level and context window) into the
+    /// manifest. Falls back to <see cref="LiveModel"/> when only a model supplier is configured.
     /// </summary>
     private void StampLiveModel(SessionManifest manifest)
     {
+        if (LiveModelSettings is { } liveSettings)
+        {
+            var snap = liveSettings();
+            manifest.Model = snap.DisplayModel ?? _options.Model;
+            manifest.Reasoning = SessionModelSettings.FormatManifestReasoning(snap.Reasoning);
+            manifest.ContextTokens = snap.MaxContextTokens;
+            return;
+        }
+
         if (LiveModel is { } live)
             manifest.Model = live() ?? _options.Model;
     }
@@ -2669,7 +2755,9 @@ internal sealed class SessionManager : IDisposable
                 UpdatedAt = now,
                 WorkDirectory = _workDirectory,
                 WorkDirectoryKey = _workDirectoryKey,
-                Model = LiveModel?.Invoke() ?? _options.Model,
+                Model = _options.Model,
+                Reasoning = SessionModelSettings.FormatManifestReasoning(_options.ReasoningEffort),
+                ContextTokens = _options.ContextTokens ?? CliOptions.DefaultContextTokens,
                 CliVersion = _cliVersion,
                 Latest = "latest.json",
                 NextCheckpoint = 1,

@@ -92,6 +92,10 @@ public sealed class AgentFactory : IAsyncDisposable
     private string? _subAgentEnvironmentDigest;
     private string? _resolvedShell;
     private string? _resolvedModel;
+    private string? _effectiveStartupModel;
+    private ReasoningEffort? _effectiveStartupReasoning;
+    private int? _effectiveStartupContextTokens;
+    private bool _effectiveStartupCaptured;
     private CopilotEndpointKind? _activeEndpointKind;
     private ContainerSandbox? _sandbox;
     private HostGitTools? _hostGitTools;
@@ -114,6 +118,13 @@ public sealed class AgentFactory : IAsyncDisposable
     /// defaults in the CLI.
     /// </summary>
     internal string? ResolvedModel => _resolvedModel;
+
+    /// <summary>
+    /// True when <see cref="CreateAsync(AgentSession?, ResolvedSessionModelSettings?, CancellationToken)"/>
+    /// actually started with the resumed session's saved model (false when it used CLI/config/default
+    /// or fell back because the saved model was unavailable).
+    /// </summary>
+    internal bool StartupModelFromSession { get; private set; }
 
     /// <summary>Overall deadline of the startup model-list fetch (D11); tests shorten it.</summary>
     internal static TimeSpan StartupFetchTimeout { get; set; } = TimeSpan.FromSeconds(5);
@@ -142,6 +153,9 @@ public sealed class AgentFactory : IAsyncDisposable
     /// updated. The CLI uses it for completion notices and session event logging.
     /// </summary>
     internal Action<SubAgentInfo, ManagedSession?>? OnSubAgentChanged { get; set; }
+
+    /// <summary>The current agent options snapshot (used by diagnostics and tests).</summary>
+    internal AgentOptions? CurrentAgentOptions => _agentOptions;
 
     /// <summary>Verbatim-tail token budget of the active agent options (0 before creation).</summary>
     internal int CompactionRetainTokens => _agentOptions?.CompactionRetainTokens ?? 0;
@@ -221,9 +235,13 @@ public sealed class AgentFactory : IAsyncDisposable
         // The same model is a no-op, unless the Copilot catalog has since changed which endpoint it
         // is sent to (a startup fetch that failed, then a /models that succeeded): the active client
         // would otherwise stay on the wrong endpoint while the command reports "unchanged".
-        if (IsSameModel(_resolvedModel, requested) && newEndpointKind == _activeEndpointKind)
+        // When resetting to the provider default (requested is null), compare against the resolved
+        // default model so resetting onto the already-active default does not rebuild unnecessarily.
+        if (IsSameModel(_resolvedModel, requested ?? resolved) && newEndpointKind == _activeEndpointKind)
         {
             (newClient as IDisposable)?.Dispose();
+            if (requested is null && ModelSettings?.Current.ConfiguredModel is not null)
+                ModelSettings.SetModel(null, _resolvedModel);
             return false;
         }
 
@@ -713,7 +731,7 @@ public sealed class AgentFactory : IAsyncDisposable
         => SubAgentOriginSession = session;
 
     /// <summary>Sets the context window used by the next compaction check.</summary>
-    internal void SetContextWindow(int tokens)
+    internal void SetContextWindow(int tokens, bool isDefault = false)
     {
         if (tokens <= 0)
             throw new ArgumentOutOfRangeException(nameof(tokens));
@@ -723,7 +741,98 @@ public sealed class AgentFactory : IAsyncDisposable
                 throw new InvalidOperationException("Agent has not been created yet.");
             _liveMaxContextTokens = tokens;
             _agentOptions.MaxContextTokens = tokens;
-            ModelSettings?.SetContextWindow(tokens);
+            ModelSettings?.SetContextWindow(tokens, isDefault);
+        }
+    }
+
+    /// <summary>
+    /// Applies model settings after a REPL session switch (<c>/session open</c> restores the target
+    /// session's saved model, reasoning and context window; <c>/new</c> resets to the process's
+    /// startup/config defaults). Failures to switch models only warn and keep the working active model.
+    /// </summary>
+    internal async Task ApplySessionModelSettingsAsync(
+        ManagedSession target,
+        bool isNewSession,
+        Action<bool, bool, bool, bool>? updateConfigSources = null,
+        Func<ManagedSession, string?, CancellationToken, Task>? recordInitialModel = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        var resolved = SessionModelSettings.ResolveForSwitch(_options, target.Manifest, isNewSession);
+        foreach (var warning in resolved.Warnings)
+            _ui.Warning(warning);
+
+        var before = ModelSettings?.Current;
+        var beforeModel = before?.DisplayModel ?? _resolvedModel;
+        var beforeReasoning = before is not null
+            ? before.Reasoning
+            : (_liveReasoningSet ? _liveReasoning : _options.ReasoningEffort);
+        var beforeContext = before?.MaxContextTokens
+            ?? _liveMaxContextTokens
+            ?? (_options.ContextTokens ?? CliOptions.DefaultContextTokens);
+
+        var modelSwitchFailed = false;
+        var modelChanged = false;
+        var targetModel = resolved.Model;
+
+        if (!IsSameModel(_resolvedModel, targetModel) && !string.IsNullOrWhiteSpace(targetModel))
+        {
+            var unavailableReason = await CheckSwitchModelUnavailableAsync(targetModel, ct).ConfigureAwait(false);
+            if (unavailableReason is not null)
+            {
+                var sourceLabel = resolved.ModelFromSession ? "saved session model" : "configured model";
+                _ui.Warning(
+                    $"{sourceLabel} '{ModelListFormatter.Clean(targetModel)}' is unavailable ({unavailableReason}); " +
+                    $"keeping current model '{ModelListFormatter.Clean(beforeModel ?? "default")}'.");
+                modelSwitchFailed = true;
+            }
+        }
+
+        if (!modelSwitchFailed)
+        {
+            try
+            {
+                modelChanged = await SwitchModelAsync(targetModel, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException)
+            {
+                var label = string.IsNullOrWhiteSpace(targetModel)
+                    ? "configured default model"
+                    : $"model '{ModelListFormatter.Clean(targetModel)}'";
+                _ui.Warning(
+                    $"could not switch to {label} ({ex.Message}); " +
+                    $"keeping current model '{ModelListFormatter.Clean(beforeModel ?? "default")}'.");
+                modelSwitchFailed = true;
+            }
+        }
+
+        var reasoningChanged = beforeReasoning != resolved.Reasoning;
+        SetReasoning(resolved.Reasoning);
+
+        var contextChanged = beforeContext != resolved.MaxContextTokens;
+        SetContextWindow(resolved.MaxContextTokens, resolved.ContextTokensIsDefault);
+
+        updateConfigSources?.Invoke(
+            !modelSwitchFailed && resolved.ModelFromSession,
+            resolved.ReasoningFromSession,
+            resolved.ContextTokensFromSession,
+            modelSwitchFailed);
+
+        if (isNewSession &&
+            recordInitialModel is not null &&
+            string.IsNullOrWhiteSpace(target.Manifest?.Model) &&
+            !string.IsNullOrWhiteSpace(_resolvedModel))
+        {
+            await recordInitialModel(target, _resolvedModel, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        var afterModel = ModelSettings?.Current.DisplayModel ?? _resolvedModel ?? targetModel ?? "default";
+        if (modelChanged || reasoningChanged || contextChanged)
+        {
+            var prefix = isNewSession ? "model settings reset to defaults" : "model settings restored from session";
+            _ui.Info(
+                $"{prefix}: {afterModel} · reasoning: {RuntimeModelSettings.FormatReasoning(resolved.Reasoning)} · " +
+                $"context: {resolved.MaxContextTokens:n0}");
         }
     }
 
@@ -884,16 +993,65 @@ public sealed class AgentFactory : IAsyncDisposable
     /// Creates the chat client and agent around an already-loaded managed session with startup
     /// cancellation support across catalog checks, container startup, and optional <c>--ssh</c>.
     /// </summary>
-    public async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync(AgentSession? session, CancellationToken ct)
+    public Task<(CodingAgent Agent, AgentSession Session)> CreateAsync(AgentSession? session, CancellationToken ct) =>
+        CreateAsync(session, startupModelSettings: null, ct);
+
+    /// <summary>
+    /// Creates the chat client and agent around an already-loaded managed session, applying any
+    /// per-session model settings resolved at startup (with fallback to the configured default
+    /// model if a saved session model is unavailable).
+    /// </summary>
+    internal async Task<(CodingAgent Agent, AgentSession Session)> CreateAsync(
+        AgentSession? session,
+        ResolvedSessionModelSettings? startupModelSettings,
+        CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         session ??= AgentSession.Create();
 
+        var effectiveModel = startupModelSettings is not null ? startupModelSettings.Model : _options.Model;
+        var modelFromSession = startupModelSettings?.ModelFromSession == true;
+        var effectiveReasoning = startupModelSettings is not null ? startupModelSettings.Reasoning : _options.ReasoningEffort;
+        var effectiveContextTokens = startupModelSettings is not null
+            ? startupModelSettings.MaxContextTokens
+            : (_options.ContextTokens ?? CliOptions.DefaultContextTokens);
+        var contextTokensIsDefault = startupModelSettings is not null
+            ? startupModelSettings.ContextTokensIsDefault
+            : _options.ContextTokens is null;
+
+        if (startupModelSettings is not null)
+        {
+            foreach (var warning in startupModelSettings.Warnings)
+                _ui.Warning(warning);
+        }
+
         var sshManager = EnsureSshInitialized();
 
         // First step (Q21c): learn what the provider offers and reject a configured model it does not
-        // know, before a container is started for a configuration that cannot work.
-        await CheckStartupModelAsync(ct).ConfigureAwait(false);
+        // know, before a container is started for a configuration that cannot work. When the model
+        // came from a saved session manifest, warn and fall back to the configured default instead
+        // of locking the user out of resuming their workspace.
+        var checkedModel = effectiveModel;
+        if (modelFromSession)
+        {
+            try
+            {
+                await CheckStartupModelAsync(effectiveModel, ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                _ui.Warning(
+                    $"saved session model '{ModelListFormatter.Clean(effectiveModel!)}' is unavailable ({ex.Message}); falling back to configured default model.");
+                effectiveModel = _options.Model;
+                modelFromSession = false;
+                checkedModel = effectiveModel;
+                await CheckStartupModelAsync(effectiveModel, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            await CheckStartupModelAsync(effectiveModel, ct).ConfigureAwait(false);
+        }
         await CheckStartupSubAgentModelsAsync(ct).ConfigureAwait(false);
 
         // Start the container sandbox before the provider client is constructed so a
@@ -926,10 +1084,34 @@ public sealed class AgentFactory : IAsyncDisposable
 
         ct.ThrowIfCancellationRequested();
 
-        _client = _clientFactory(_options.Model);
-        _activeEndpointKind = EndpointKindFor(_options.Model);
-        _resolvedModel = ResolveClientModel(_client, _options.Model);
-        ModelSettings?.SetModel(_options.Model, _resolvedModel);
+        try
+        {
+            _client = _clientFactory(effectiveModel);
+        }
+        catch (Exception ex) when (modelFromSession && ex is InvalidOperationException or ArgumentException)
+        {
+            _ui.Warning(
+                $"saved session model '{ModelListFormatter.Clean(effectiveModel!)}' could not be initialized ({ex.Message}); falling back to configured default model.");
+            effectiveModel = _options.Model;
+            modelFromSession = false;
+            if (!string.Equals(checkedModel, effectiveModel, StringComparison.Ordinal))
+                await CheckStartupModelAsync(effectiveModel, ct).ConfigureAwait(false);
+            _client = _clientFactory(effectiveModel);
+        }
+
+        StartupModelFromSession = modelFromSession;
+        _effectiveStartupModel = effectiveModel;
+        _effectiveStartupReasoning = effectiveReasoning;
+        _effectiveStartupContextTokens = contextTokensIsDefault ? null : effectiveContextTokens;
+        _effectiveStartupCaptured = true;
+        _activeEndpointKind = EndpointKindFor(effectiveModel);
+        _resolvedModel = ResolveClientModel(_client, effectiveModel);
+        ModelSettings?.Publish(_ => new ModelSettingsSnapshot(
+            ConfiguredModel: string.IsNullOrWhiteSpace(effectiveModel) ? null : effectiveModel.Trim(),
+            ResolvedModel: string.IsNullOrWhiteSpace(_resolvedModel) ? null : _resolvedModel.Trim(),
+            Reasoning: effectiveReasoning,
+            MaxContextTokens: effectiveContextTokens,
+            ContextTokensIsDefault: contextTokensIsDefault));
 
         // Host-side guarded Git tools are enabled only when a container sandbox is active on a
         // writable Git workspace.
@@ -1002,10 +1184,10 @@ public sealed class AgentFactory : IAsyncDisposable
             BashShell: _options.Shell,
             BashCommandExecutor: _sandbox,
             BashTimeoutMs: _options.BashTimeoutMs ?? new SharpCoder.AgentOptions().BashTimeoutMs,
-            MaxContextTokens: _options.ContextTokens ?? CliOptions.DefaultContextTokens,
+            MaxContextTokens: effectiveContextTokens,
             CompactionRetainTokens: _options.RetainTokens ?? new SharpCoder.AgentOptions().CompactionRetainTokens,
             ForceBoundedCompaction: _options.RetainTokens is not null,
-            ReasoningEffort: _options.ReasoningEffort,
+            ReasoningEffort: effectiveReasoning,
             SubAgentOptions: baselineSubAgents,
             HostGitTools: _hostGitTools,
             BaseCustomInstructions: _baseCustomInstructions,
@@ -1643,10 +1825,10 @@ public sealed class AgentFactory : IAsyncDisposable
     /// overall deadline, warns and continues when it cannot be fetched, and throws when a fetched list
     /// proves the configured model unusable (the CLI turns that into an error, a hint and exit code 1).
     /// </summary>
-    private async Task CheckStartupModelAsync(CancellationToken ct = default)
+    private async Task CheckStartupModelAsync(string? configuredModel, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(_options.Model);
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(configuredModel);
         if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
             return;
 
@@ -1707,6 +1889,51 @@ public sealed class AgentFactory : IAsyncDisposable
                 throw new InvalidOperationException(
                     $"model '{ModelListFormatter.Clean(model)}' is not available on {where}.{closest}");
         }
+    }
+
+    /// <summary>
+    /// Fail-open catalog check used when switching models during <c>/session open</c> or <c>/new</c>.
+    /// Returns a human-readable unavailability reason only when a fetched provider list proves the
+    /// model absent or non-chat; fetch failures, timeouts and unconfigured/non-listable providers
+    /// return <see langword="null"/> so the switch proceeds.
+    /// </summary>
+    private async Task<string?> CheckSwitchModelUnavailableAsync(string requestedModel, CancellationToken ct)
+    {
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requestedModel);
+        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+            return null;
+
+        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        if (string.IsNullOrWhiteSpace(model))
+            return null;
+
+        IReadOnlyList<ProviderModelInfo> list;
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            deadline.CancelAfter(ModelCommandHandler.LookupTimeout);
+            try
+            {
+                list = await _catalog.ListAsync(provider, false, deadline.Token)
+                    .WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                return null;
+            }
+        }
+
+        var verdict = ModelAvailability.Evaluate(provider, model, list);
+        return verdict.Kind switch
+        {
+            ModelAvailabilityKind.NotChat => "model " + ModelAvailability.NotChatMessage(verdict.Model!),
+            ModelAvailabilityKind.NotFound =>
+                $"model '{ModelListFormatter.Clean(model)}' is not available on " +
+                (provider == "copilot"
+                    ? "copilot"
+                    : _catalog.DescribeEndpoint(provider) is { } url ? $"{provider} ({url})" : provider) +
+                (verdict.Closest.Count == 0 ? "." : ". Closest: " + string.Join(", ", verdict.Closest) + "."),
+            _ => null,
+        };
     }
 
     /// <summary>
@@ -1911,8 +2138,18 @@ public sealed class AgentFactory : IAsyncDisposable
     public void ShowConfiguration(ManagedSessionInfo? managedSession = null)
     {
         var remoteOnly = IsRemoteOnlySshProfile;
+        var live = ModelSettings?.Current;
+        var displayModel = live is not null
+            ? live.ConfiguredModel
+            : (_effectiveStartupCaptured ? _effectiveStartupModel : _options.Model);
+        var displayReasoning = live is not null
+            ? live.Reasoning
+            : (_liveReasoningSet ? _liveReasoning : (_effectiveStartupCaptured ? _effectiveStartupReasoning : _options.ReasoningEffort));
+        int? displayContextTokens = live is not null
+            ? (live.ContextTokensIsDefault ? null : live.MaxContextTokens)
+            : (_liveMaxContextTokens ?? (_effectiveStartupCaptured ? _effectiveStartupContextTokens : _options.ContextTokens));
         _ui.Configuration(
-            model: _options.Model,
+            model: displayModel,
             workDirectory: _options.WorkDirectory,
             maxSteps: _options.MaxSteps,
             enableBash: !remoteOnly && _options.EnableBash,
@@ -1920,8 +2157,8 @@ public sealed class AgentFactory : IAsyncDisposable
             noEnvContext: remoteOnly || _options.NoEnvContext,
             confirmTools: _options.ConfirmTools,
             shell: _options.Shell,
-            reasoning: _options.ReasoningEffort,
-            contextTokens: _options.ContextTokens,
+            reasoning: displayReasoning,
+            contextTokens: displayContextTokens,
             managedSession: managedSession,
             resolvedShell: remoteOnly ? null : _agent?.ResolvedBashShell,
             compactionThreshold: _agentOptions?.CompactionThreshold,

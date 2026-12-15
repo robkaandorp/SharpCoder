@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-2,799 passed, 0 failed, 0 skipped (1,023 core, 583 provider, 1,193 CLI). To run a targeted class:
+3,216 passed, 0 failed, 0 skipped (1,130 core, 587 provider, 1,499 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -276,11 +276,16 @@ description in sync; never expose a model-controlled bypass.
   `ConfigManager` must distinguish "no live settings" from a live `null` reasoning level (an
   explicit reset by `/reasoning default`). `Program` must read `factory.Agent`
   before every turn, never cache a `CodingAgent` across the REPL. Settings are never written
-  to `config.yaml` automatically (`/config save` only), apply to every session switched to,
-  and with managed history add one bounded `settings_changed` row via
-  `SessionManager.RecordSettingsChangeAsync`. A session's `session.json` records the live
-  model only after it ran a turn (`SaveLatestAsync` with `recordLiveModel`) or a compaction,
-  never merely because the session was opened or resumed.
+  to `config.yaml` automatically (`/config save` only), are persisted per managed session in
+  `session.json` (`model`, `reasoning` using `"default"` for provider default vs `null` on legacy
+  manifests, and `contextTokens` via `SessionModelSettings`) on `/model`, `/reasoning`,
+  `/context-window` (`SessionManager.RecordSettingsChangeAsync`), turns (`SaveLatestAsync` with
+  `recordLiveModel: true`), and compactions (never on a plain finalize), and are restored on
+  startup resume/`--open`/`--fork` and REPL `/session open` (precedence: explicit CLI flags
+  `ModelFromExplicitCli`/`ReasoningFromExplicitCli`/`ContextTokensFromExplicitCli` > saved
+  session > `config.yaml` > built-in/provider defaults; `/new` resets to startup/config defaults;
+  unavailable saved models warn and fall back rather than blocking session access; `/config`
+  source priority is `repl` > `session` > `cli` > `config` > `default`).
 - **Provider model lists are untrusted, read-only data:** `ChatClientFactory.ListModelsAsync`/
   `GetModelAsync`/`CheckReasoning` (`ProviderModelCatalog`, `ProviderModelInfo`) fetch Copilot
   `/models` and Ollama `/api/tags` + `/api/show` through their own `HttpClient` (no redirects,

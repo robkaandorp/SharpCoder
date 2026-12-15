@@ -18,7 +18,8 @@ internal sealed class SessionCommandHandler(
     Func<CancellationToken, Task>? retireSubAgents = null,
     Func<CancellationToken, Task>? rebindAgent = null,
     InputOwnershipGate? inputOwnership = null,
-    Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? prepareRebind = null)
+    Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? prepareRebind = null,
+    Func<ManagedSession, bool, CancellationToken, Task>? applySessionModelSettings = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
@@ -33,6 +34,7 @@ internal sealed class SessionCommandHandler(
     private readonly Func<CancellationToken, Task>? _rebindAgent = rebindAgent;
     private readonly InputOwnershipGate? _inputOwnership = inputOwnership;
     private readonly Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? _prepareRebind = prepareRebind;
+    private readonly Func<ManagedSession, bool, CancellationToken, Task>? _applySessionModelSettings = applySessionModelSettings;
 
     private static char? ReadPruneKey(ConsoleUi ui)
     {
@@ -59,7 +61,8 @@ internal sealed class SessionCommandHandler(
         Action<ManagedSession> render,
         CancellationToken ct,
         Func<CancellationToken, Task<SessionManager.PreparedSessionSwitch>>? prepare = null,
-        Func<SessionManager.PreparedSessionSwitch, Action?, CancellationToken, Task<ManagedSession>>? commitPrepared = null)
+        Func<SessionManager.PreparedSessionSwitch, Action?, CancellationToken, Task<ManagedSession>>? commitPrepared = null,
+        Func<ManagedSession, Task>? postCommitAsync = null)
     {
         // Validate the destination before touching running children: a missing session, a name
         // collision or a same-session open must leave the current agent/manager untouched.
@@ -107,6 +110,9 @@ internal sealed class SessionCommandHandler(
                 await preparedAgent.FinishHousekeepingAsync().ConfigureAwait(false);
             else
                 await RebindAfterSwitchAsync(CancellationToken.None).ConfigureAwait(false);
+
+            if (postCommitAsync is not null)
+                await postCommitAsync(switched).ConfigureAwait(false);
 
             render(switched);
         }
@@ -183,7 +189,10 @@ internal sealed class SessionCommandHandler(
             () => ValidateNewTarget(name),
             onCommitted => _sessions.NewAsync(name, ct, onCommitted),
             created => _ui.SessionActive(created.Info, created.Session),
-            ct)).ConfigureAwait(false);
+            ct,
+            postCommitAsync: _applySessionModelSettings is null
+                ? null
+                : created => _applySessionModelSettings(created, true, CancellationToken.None))).ConfigureAwait(false);
     }
 
     /// <summary>Duplicates the current session into a new branch with a fresh identity.</summary>
@@ -379,7 +388,10 @@ internal sealed class SessionCommandHandler(
                     ct,
                     prepare: token => _sessions.PrepareOpenAsync(rest, token),
                     commitPrepared: (prepared, onCommitted, token) =>
-                        _sessions.CommitPreparedOpenAsync(prepared, token, onCommitted))).ConfigureAwait(false);
+                        _sessions.CommitPreparedOpenAsync(prepared, token, onCommitted),
+                    postCommitAsync: _applySessionModelSettings is null
+                        ? null
+                        : opened => _applySessionModelSettings(opened, false, CancellationToken.None))).ConfigureAwait(false);
                 return;
 
             case "rename":
