@@ -1339,6 +1339,538 @@ internal sealed class SshNetSession : ISshSession
             }
         }, timeout, isMutatingCommit: true, ct);
 
+    public Task<SshStreamTransferResult> SftpUploadFileToTempAsync(
+        string localSourcePath,
+        string remoteTempPath,
+        long maxBytes,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var dispatched = new System.Runtime.CompilerServices.StrongBox<bool>(false);
+        return RunSftpStreamAsync(
+            (sftp, opCt) => UploadFileCoreAsync(
+                sftp,
+                localSourcePath,
+                remoteTempPath,
+                remoteFinalPath: null,
+                maxBytes,
+                overwriteExisting: false,
+                preserveUnixMode: null,
+                reserveBytesBeforeChunk,
+                beforeRenameCheck: null,
+                dispatched,
+                opCt),
+            timeout,
+            wasCommitDispatched: () => Volatile.Read(ref dispatched.Value),
+            ct);
+    }
+
+    public Task<SshStreamTransferResult> SftpUploadFileToTempAndRenameAsync(
+        string localSourcePath,
+        string remoteTempPath,
+        string remoteFinalPath,
+        long maxBytes,
+        bool overwriteExisting,
+        short? preserveUnixMode,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        Func<SshDirectoryEntry?, CancellationToken, Task<string?>>? beforeRenameCheck,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        var dispatched = new System.Runtime.CompilerServices.StrongBox<bool>(false);
+        return RunSftpStreamAsync(
+            (sftp, opCt) => UploadFileCoreAsync(
+                sftp,
+                localSourcePath,
+                remoteTempPath,
+                remoteFinalPath,
+                maxBytes,
+                overwriteExisting,
+                preserveUnixMode,
+                reserveBytesBeforeChunk,
+                beforeRenameCheck,
+                dispatched,
+                opCt),
+            timeout,
+            wasCommitDispatched: () => Volatile.Read(ref dispatched.Value),
+            ct);
+    }
+
+    public Task<SshStreamTransferResult> SftpDownloadToPrivateTempFileAsync(
+        string remotePath,
+        string localTempPath,
+        long maxBytes,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        TimeSpan timeout,
+        CancellationToken ct,
+        Action<long>? refundUnusedBytes = null) =>
+        RunSftpStreamAsync(
+            (sftp, opCt) => DownloadFileCoreAsync(
+                sftp,
+                remotePath,
+                localTempPath,
+                maxBytes,
+                reserveBytesBeforeChunk,
+                refundUnusedBytes,
+                opCt),
+            timeout,
+            wasCommitDispatched: static () => false,
+            ct);
+
+    public Task SftpDeleteFileBestEffortAsync(
+        string remotePath,
+        TimeSpan timeout,
+        CancellationToken ct) =>
+        RunSftpAsync(async (sftp, opCt) =>
+        {
+            await sftp.DeleteAsync(remotePath, opCt).ConfigureAwait(false);
+        }, timeout, isMutatingCommit: false, ct);
+
+    private async Task<SshStreamTransferResult> UploadFileCoreAsync(
+        SftpClient sftp,
+        string localSourcePath,
+        string remoteTempPath,
+        string? remoteFinalPath,
+        long maxBytes,
+        bool overwriteExisting,
+        short? preserveUnixMode,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        Func<SshDirectoryEntry?, CancellationToken, Task<string?>>? beforeRenameCheck,
+        System.Runtime.CompilerServices.StrongBox<bool> dispatchedBox,
+        CancellationToken opCt)
+    {
+        if (remoteFinalPath is not null && overwriteExisting && !_sftpSupportsPosixRename)
+        {
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                0,
+                "Remote SFTP server does not advertise atomic overwrite (posix-rename@openssh.com); refusing destructive overwrite.");
+        }
+
+        if (!SessionFileBoundary.TryOpenRegularFileNoFollow(localSourcePath, out var localStream, out _, out var localErr) || localStream is null)
+        {
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                0,
+                localErr ?? "Unable to open local source file safely.");
+        }
+
+        long bytesTransferred = 0;
+        var createdRemoteTemp = false;
+        var committed = false;
+        var outcomeUnknown = false;
+
+        try
+        {
+            await using (localStream)
+            {
+                if (localStream.Length > maxBytes)
+                {
+                    return new SshStreamTransferResult(
+                        SshStreamTransferOutcome.PreCommitFailed,
+                        0,
+                        $"Local file size ({localStream.Length:n0} bytes) exceeds the {maxBytes:n0} byte transfer limit.");
+                }
+
+                await using var remoteStream = await sftp.OpenAsync(remoteTempPath, FileMode.CreateNew, FileAccess.Write, opCt)
+                    .ConfigureAwait(false);
+                createdRemoteTemp = true;
+                await Task.Run(() => sftp.ChangePermissions(remoteTempPath, PrivateFileDecimalOctalMode), opCt).ConfigureAwait(false);
+
+                var buf = new byte[65_536];
+                while (true)
+                {
+                    opCt.ThrowIfCancellationRequested();
+                    var read = await localStream.ReadAsync(buf, opCt).ConfigureAwait(false);
+                    if (read == 0)
+                        break;
+
+                    if (bytesTransferred + read > maxBytes)
+                    {
+                        return new SshStreamTransferResult(
+                            SshStreamTransferOutcome.PreCommitFailed,
+                            bytesTransferred,
+                            $"Local file exceeded the {maxBytes:n0} byte transfer limit while streaming.");
+                    }
+
+                    if (reserveBytesBeforeChunk is not null && !reserveBytesBeforeChunk(read))
+                    {
+                        return new SshStreamTransferResult(
+                            SshStreamTransferOutcome.PreCommitFailed,
+                            bytesTransferred,
+                            "Per-turn SSH transfer byte budget exhausted.");
+                    }
+
+                    await remoteStream.WriteAsync(buf.AsMemory(0, read), opCt).ConfigureAwait(false);
+                    bytesTransferred += read;
+                }
+
+                await remoteStream.FlushAsync(opCt).ConfigureAwait(false);
+            }
+
+            if (remoteFinalPath is null)
+            {
+                committed = true;
+                return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, bytesTransferred);
+            }
+
+            if (overwriteExisting && preserveUnixMode is { } mode && mode > 0 && mode != PrivateFileDecimalOctalMode)
+            {
+                try { await Task.Run(() => sftp.ChangePermissions(remoteTempPath, mode), opCt).ConfigureAwait(false); }
+                catch { /* keep 0600 if target mode cannot be applied */ }
+            }
+
+            // Final target/admission check strictly AFTER permissions and immediately BEFORE rename dispatch!
+            if (beforeRenameCheck is not null)
+            {
+                SshDirectoryEntry? currentTargetStat = null;
+                try
+                {
+                    var attrs = await sftp.GetAttributesAsync(remoteFinalPath, opCt).ConfigureAwait(false);
+                    currentTargetStat = MapEntry(remoteFinalPath, attrs);
+                }
+                catch (SftpPathNotFoundException)
+                {
+                    currentTargetStat = null;
+                }
+
+                var refusal = await beforeRenameCheck(currentTargetStat, opCt).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(refusal))
+                {
+                    return new SshStreamTransferResult(
+                        SshStreamTransferOutcome.PreCommitFailed,
+                        bytesTransferred,
+                        refusal);
+                }
+            }
+
+            opCt.ThrowIfCancellationRequested();
+
+            if (!overwriteExisting)
+            {
+                Volatile.Write(ref dispatchedBox.Value, true);
+                await sftp.RenameFileAsync(remoteTempPath, remoteFinalPath, opCt).ConfigureAwait(false);
+                createdRemoteTemp = false;
+                committed = true;
+                return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, bytesTransferred);
+            }
+
+            try
+            {
+                await Task.Run(() =>
+                {
+                    opCt.ThrowIfCancellationRequested();
+                    Volatile.Write(ref dispatchedBox.Value, true);
+                    sftp.RenameFile(remoteTempPath, remoteFinalPath, isPosix: true);
+                }, opCt).ConfigureAwait(false);
+                createdRemoteTemp = false;
+                committed = true;
+                return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, bytesTransferred);
+            }
+            catch (NotSupportedException ex)
+            {
+                Volatile.Write(ref dispatchedBox.Value, false);
+                _sftpSupportsPosixRename = false;
+                return new SshStreamTransferResult(
+                    SshStreamTransferOutcome.PreCommitFailed,
+                    bytesTransferred,
+                    $"Remote SFTP server does not support posix-rename@openssh.com; refusing destructive overwrite ({TerminalSanitizer.SanitizeSingleLine(ex.Message, 120)}).");
+            }
+        }
+        catch (OperationCanceledException) when (!Volatile.Read(ref dispatchedBox.Value))
+        {
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.CancelledBeforeCommit,
+                bytesTransferred,
+                "Transfer cancelled before commit.");
+        }
+        catch (OperationCanceledException)
+        {
+            outcomeUnknown = true;
+            RevokeAndAbort();
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.CommitOutcomeUnknown,
+                bytesTransferred,
+                "SSH upload cancelled or timed out after rename was dispatched — remote outcome is unknown.",
+                IsTransportLost: true);
+        }
+        catch (SshOperationTimeoutException ex) when (Volatile.Read(ref dispatchedBox.Value))
+        {
+            outcomeUnknown = true;
+            RevokeAndAbort();
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.CommitOutcomeUnknown,
+                bytesTransferred,
+                $"SFTP operation timed out after rename was dispatched — remote outcome is unknown ({TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}).",
+                IsTransportLost: true);
+        }
+        catch (Exception ex) when (ex is SftpPathNotFoundException or SftpPermissionDeniedException)
+        {
+            // Explicit SFTP server rejection means rename definitely did not commit; clean up remote temp.
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                bytesTransferred,
+                TerminalSanitizer.SanitizeSingleLine(ex.Message, 240));
+        }
+        catch (Exception ex) when (ex is SshConnectionException or SocketException or IOException or ObjectDisposedException)
+        {
+            var lost = !_sshClient.IsConnected;
+            if (lost)
+                RaiseLoss(ex.Message);
+            else if (_sftpClient is not null && !_sftpClient.IsConnected)
+                _sftpDead = true;
+
+            if (Volatile.Read(ref dispatchedBox.Value))
+            {
+                outcomeUnknown = true;
+                RevokeAndAbort();
+                return new SshStreamTransferResult(
+                    SshStreamTransferOutcome.CommitOutcomeUnknown,
+                    bytesTransferred,
+                    $"SFTP connection interrupted during rename — remote outcome is unknown ({TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}).",
+                    IsTransportLost: true);
+            }
+
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                bytesTransferred,
+                $"SFTP upload interrupted before commit: {TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}",
+                IsTransportLost: lost);
+        }
+        catch (SshException ex)
+        {
+            // If SFTP server explicitly returned an SFTP status error (e.g. FILE_ALREADY_EXISTS) while connected,
+            // rename did NOT commit. Only treat disconnected/timeout exceptions as unknown.
+            if (Volatile.Read(ref dispatchedBox.Value) && (!IsConnected || !SftpAvailable))
+            {
+                outcomeUnknown = true;
+                RevokeAndAbort();
+                return new SshStreamTransferResult(
+                    SshStreamTransferOutcome.CommitOutcomeUnknown,
+                    bytesTransferred,
+                    $"SFTP error with lost transport during rename — remote outcome is unknown ({TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}).",
+                    IsTransportLost: true);
+            }
+
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                bytesTransferred,
+                TerminalSanitizer.SanitizeSingleLine(ex.Message, 240));
+        }
+        finally
+        {
+            if (createdRemoteTemp && !committed && !outcomeUnknown)
+                await BestEffortDeleteTempAsync(sftp, remoteTempPath).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<SshStreamTransferResult> DownloadFileCoreAsync(
+        SftpClient sftp,
+        string remotePath,
+        string localTempPath,
+        long maxBytes,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        Action<long>? refundUnusedBytes,
+        CancellationToken opCt)
+    {
+        long bytesTransferred = 0;
+        var createdLocalTemp = false;
+        var succeeded = false;
+
+        try
+        {
+            var remoteStream = await sftp.OpenAsync(remotePath, FileMode.Open, FileAccess.Read, opCt)
+                .ConfigureAwait(false);
+            try
+            {
+                var localStream = SshLocalTransferPolicy.CreatePrivateNewFileStream(localTempPath);
+                createdLocalTemp = true;
+                try
+                {
+                    var buf = new byte[65_536];
+                    while (true)
+                    {
+                        opCt.ThrowIfCancellationRequested();
+                        var remainingAllowed = maxBytes - bytesTransferred;
+                        var requestSize = remainingAllowed > 0
+                            ? (int)Math.Min(buf.Length, remainingAllowed + 1)
+                            : 1;
+
+                        if (reserveBytesBeforeChunk is not null && !reserveBytesBeforeChunk(requestSize))
+                        {
+                            return new SshStreamTransferResult(
+                                SshStreamTransferOutcome.PreCommitFailed,
+                                bytesTransferred,
+                                "Per-turn SSH transfer byte budget exhausted.");
+                        }
+
+                        var read = await remoteStream.ReadAsync(buf.AsMemory(0, requestSize), opCt).ConfigureAwait(false);
+                        if (read < requestSize)
+                            refundUnusedBytes?.Invoke(requestSize - read);
+
+                        if (read == 0)
+                            break;
+
+                        if (bytesTransferred + read > maxBytes)
+                        {
+                            return new SshStreamTransferResult(
+                                SshStreamTransferOutcome.PreCommitFailed,
+                                bytesTransferred,
+                                $"Remote file exceeded the {maxBytes:n0} byte download limit while streaming.");
+                        }
+
+                        await localStream.WriteAsync(buf.AsMemory(0, read), opCt).ConfigureAwait(false);
+                        bytesTransferred += read;
+                    }
+
+                    await localStream.FlushAsync(opCt).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await localStream.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                await remoteStream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            succeeded = true;
+            return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, bytesTransferred);
+        }
+        catch (OperationCanceledException)
+        {
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.CancelledBeforeCommit,
+                bytesTransferred,
+                "Download cancelled before commit.");
+        }
+        catch (Exception ex) when (ex is SshConnectionException or SocketException or IOException or ObjectDisposedException or UnauthorizedAccessException)
+        {
+            var lost = !_sshClient.IsConnected;
+            if (lost)
+                RaiseLoss(ex.Message);
+            else if (_sftpClient is not null && !_sftpClient.IsConnected)
+                _sftpDead = true;
+
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                bytesTransferred,
+                $"Download failed before commit: {TerminalSanitizer.SanitizeSingleLine(ex.Message, 200)}",
+                IsTransportLost: lost);
+        }
+        catch (SshException ex)
+        {
+            return new SshStreamTransferResult(
+                SshStreamTransferOutcome.PreCommitFailed,
+                bytesTransferred,
+                TerminalSanitizer.SanitizeSingleLine(ex.Message, 240));
+        }
+        finally
+        {
+            if (createdLocalTemp && !succeeded)
+            {
+                try { File.Delete(localTempPath); } catch { }
+            }
+        }
+    }
+
+    private async Task<SshStreamTransferResult> RunSftpStreamAsync(
+        Func<SftpClient, CancellationToken, Task<SshStreamTransferResult>> action,
+        TimeSpan timeout,
+        Func<bool> wasCommitDispatched,
+        CancellationToken ct)
+    {
+        EnsureConnected();
+        if (!SftpAvailable || _sftpClient is null)
+            throw new SshOperationException("SFTP is not available on this SSH connection.");
+
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadlineCts.CancelAfter(timeout);
+
+        try
+        {
+            await _sftpGate.WaitAsync(deadlineCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            throw new SshOperationException($"SFTP transfer timed out waiting in queue ({timeout.TotalSeconds:0.#}s).", inner: ex);
+        }
+
+        var releaseGate = true;
+        try
+        {
+            EnsureConnected();
+            if (!SftpAvailable || _sftpClient is null)
+                throw new SshOperationException("SFTP became unavailable before transfer started.", isTransportLost: !IsConnected);
+
+            var opTask = action(_sftpClient, deadlineCts.Token);
+            try
+            {
+                return await opTask.WaitAsync(deadlineCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!opTask.IsCompleted)
+            {
+                // Wait up to 3s for worker cleanup; if still stuck, abort transport and wait 1s more.
+                // Never release _sftpGate if the worker has not settled!
+                try
+                {
+                    return await opTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    if (!opTask.IsCompleted)
+                    {
+                        _sftpDead = true;
+                        RevokeAndAbort();
+                        try
+                        {
+                            return await opTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            if (!opTask.IsCompleted)
+                            {
+                                releaseGate = false;
+                                _ = opTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                            }
+                        }
+                    }
+                }
+
+                var dispatched = wasCommitDispatched();
+                if (ct.IsCancellationRequested)
+                {
+                    if (dispatched)
+                    {
+                        return new SshStreamTransferResult(
+                            SshStreamTransferOutcome.CommitOutcomeUnknown,
+                            0,
+                            "Transfer cancelled after rename was dispatched — remote outcome may be unknown.",
+                            IsTransportLost: true);
+                    }
+                    throw;
+                }
+
+                return new SshStreamTransferResult(
+                    dispatched ? SshStreamTransferOutcome.CommitOutcomeUnknown : SshStreamTransferOutcome.PreCommitFailed,
+                    0,
+                    $"SFTP transfer timed out after {timeout.TotalSeconds:0.#}s.",
+                    IsTransportLost: dispatched);
+            }
+        }
+        finally
+        {
+            if (releaseGate)
+                _sftpGate.Release();
+        }
+    }
+
     public void RevokeAndAbort()
     {
         RaiseLoss("SSH session aborted due to security check or hung operation cleanup.");
@@ -1618,7 +2150,8 @@ internal sealed class SshNetSession : ISshSession
             a.Size,
             new string(perms),
             a.LastWriteTimeUtc,
-            decimalOctal);
+            decimalOctal,
+            a.IsRegularFile);
     }
 }
 

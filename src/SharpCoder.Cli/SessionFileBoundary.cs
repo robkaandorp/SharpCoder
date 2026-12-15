@@ -19,7 +19,165 @@ namespace SharpCoder.Cli;
 internal static class SessionFileBoundary
 {
     private const int PosixErrnoNoEntry = 2; // ENOENT on Linux, macOS and FreeBSD
+    private const int PosixErrnoLoopLinux = 40;
+    private const int PosixErrnoLoopBsd = 62; // macOS and FreeBSD ELOOP
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>
+    /// Opens a single regular file at <paramref name="fullPath"/> without following a leaf symlink or
+    /// reparse point and without blocking on Unix FIFOs, sockets, or device nodes.
+    /// </summary>
+    public static bool TryOpenRegularFileNoFollow(
+        string fullPath,
+        out FileStream? stream,
+        out bool isMissing,
+        out string? refusalReason,
+        int bufferSize = 65_536)
+    {
+        stream = null;
+        isMissing = false;
+        refusalReason = null;
+
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            refusalReason = "Local file path cannot be empty.";
+            return false;
+        }
+
+        try
+        {
+            var canonical = Path.GetFullPath(fullPath);
+            if (TryGetUnixFlags(out var u))
+            {
+                var fd = PosixOpen(canonical, u.OpenReadNoFollow);
+                if (fd < 0)
+                {
+                    var errno = Marshal.GetLastPInvokeError();
+                    if (errno == PosixErrnoNoEntry)
+                    {
+                        isMissing = true;
+                        refusalReason = "Local file does not exist.";
+                    }
+                    else if (errno == PosixErrnoLoopLinux || errno == PosixErrnoLoopBsd)
+                    {
+                        refusalReason = "Refusing symlink or special file.";
+                    }
+                    else
+                    {
+                        refusalReason = $"Cannot open local file safely (errno {errno}).";
+                    }
+                    return false;
+                }
+
+                SafeFileHandle? fileHandle = null;
+                try
+                {
+                    fileHandle = new SafeFileHandle((nint)fd, ownsHandle: true);
+                    if (fileHandle.Type != FileHandleType.RegularFile)
+                    {
+                        refusalReason = "Refusing non-regular local file (directory, FIFO, socket, or device).";
+                        fileHandle.Dispose();
+                        return false;
+                    }
+
+                    stream = new FileStream(fileHandle, FileAccess.Read, bufferSize: bufferSize, isAsync: false);
+                    fileHandle = null;
+                    return true;
+                }
+                catch
+                {
+                    fileHandle?.Dispose();
+                    throw;
+                }
+            }
+
+            FileAttributes attrs;
+            try
+            {
+                attrs = File.GetAttributes(canonical);
+            }
+            catch (FileNotFoundException)
+            {
+                isMissing = true;
+                refusalReason = "Local file does not exist.";
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                isMissing = true;
+                refusalReason = "Local file or parent directory does not exist.";
+                return false;
+            }
+
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                refusalReason = "Refusing symlink or reparse point.";
+                return false;
+            }
+            if ((attrs & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            {
+                refusalReason = "Refusing directory or device path.";
+                return false;
+            }
+
+            SafeFileHandle? winHandle = null;
+            try
+            {
+                winHandle = File.OpenHandle(
+                    canonical,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    FileOptions.SequentialScan);
+                if (winHandle.Type != FileHandleType.RegularFile)
+                {
+                    refusalReason = "Refusing non-regular local file.";
+                    winHandle.Dispose();
+                    return false;
+                }
+
+                if (OperatingSystem.IsWindows())
+                {
+                    var finalPath = TryGetWindowsFinalPath(winHandle);
+                    if (finalPath is null ||
+                        !string.Equals(NormalizeWindowsFinalPath(finalPath), canonical, StringComparison.OrdinalIgnoreCase))
+                    {
+                        refusalReason = "Refusing redirected or symlinked local file.";
+                        winHandle.Dispose();
+                        return false;
+                    }
+                }
+
+                stream = new FileStream(winHandle, FileAccess.Read, bufferSize: bufferSize, isAsync: false);
+                winHandle = null;
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                winHandle?.Dispose();
+                isMissing = true;
+                refusalReason = "Local file does not exist.";
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                winHandle?.Dispose();
+                isMissing = true;
+                refusalReason = "Local file or parent directory does not exist.";
+                return false;
+            }
+            catch
+            {
+                winHandle?.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex) when (IsBoundaryError(ex))
+        {
+            refusalReason = $"Cannot open local file safely: {ex.Message}";
+            return false;
+        }
+    }
 
     /// <summary>
     /// Pinned handle to an owned session directory (or direct child directory such as

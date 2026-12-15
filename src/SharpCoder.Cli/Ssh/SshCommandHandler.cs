@@ -22,6 +22,7 @@ internal sealed partial class SshCommandHandler
     private readonly Func<SshResolvedConfig, IReadOnlyList<string>?, string?> _validateResolvedConfigForContainer;
     private readonly Action? _clearBlanketGrant;
     private readonly Func<string, string, string?, string?, CancellationToken, Task>? _recordEvent;
+    private readonly SshGitSyncService? _gitSync;
 
     public SshCommandHandler(
         SshConnectionManager sshManager,
@@ -32,7 +33,8 @@ internal sealed partial class SshCommandHandler
         Func<bool>? isContainerSandboxActive = null,
         Func<SshResolvedConfig, IReadOnlyList<string>?, string?>? validateResolvedConfigForContainer = null,
         Action? clearBlanketGrant = null,
-        Func<string, string, string?, string?, CancellationToken, Task>? recordEvent = null)
+        Func<string, string, string?, string?, CancellationToken, Task>? recordEvent = null,
+        SshGitSyncService? gitSync = null)
     {
         _sshManager = sshManager ?? throw new ArgumentNullException(nameof(sshManager));
         _configParser = configParser ?? throw new ArgumentNullException(nameof(configParser));
@@ -44,6 +46,7 @@ internal sealed partial class SshCommandHandler
         _validateResolvedConfigForContainer = validateResolvedConfigForContainer ?? ((_, _) => null);
         _clearBlanketGrant = clearBlanketGrant;
         _recordEvent = recordEvent;
+        _gitSync = gitSync;
     }
 
     /// <summary>
@@ -166,6 +169,15 @@ internal sealed partial class SshCommandHandler
 
         if (string.Equals(sub, "workdir", StringComparison.OrdinalIgnoreCase))
             return await HandleWorkdirAsync(tokens, ct).ConfigureAwait(false);
+
+        if (string.Equals(sub, "shell", StringComparison.OrdinalIgnoreCase))
+            return await HandleShellAsync(tokens, ct).ConfigureAwait(false);
+
+        if (string.Equals(sub, "push", StringComparison.OrdinalIgnoreCase))
+            return await HandlePushAsync(tokens.Skip(2).ToList(), ct).ConfigureAwait(false);
+
+        if (string.Equals(sub, "pull", StringComparison.OrdinalIgnoreCase))
+            return await HandlePullAsync(tokens.Skip(2).ToList(), ct).ConfigureAwait(false);
 
         if (string.Equals(sub, "connect", StringComparison.OrdinalIgnoreCase))
         {
@@ -536,6 +548,204 @@ internal sealed partial class SshCommandHandler
         return true;
     }
 
+    private async Task<bool> HandleShellAsync(List<string> tokens, CancellationToken ct)
+    {
+        if (tokens.Count == 2)
+        {
+            var cur = _sshManager.Snapshot.ShellProfile.ToString().ToLowerInvariant();
+            _ui.Info($"SSH exec shell profile: {cur} (applies remote workdir prefixing to ssh_exec only when 'posix').");
+            return true;
+        }
+
+        if (tokens.Count > 3)
+        {
+            _ui.Error("Usage: /ssh shell [none|posix]");
+            return false;
+        }
+
+        if (!RequireInteractiveStateChange("shell"))
+            return false;
+
+        SshShellProfile parsed;
+        try
+        {
+            parsed = CliOptions.ParseSshShell(tokens[2]);
+        }
+        catch (ArgumentException ex)
+        {
+            _ui.Error(ex.Message);
+            return false;
+        }
+
+        var res = await _sshManager.SetShellProfileAsync(parsed, ct).ConfigureAwait(false);
+        if (!res.Succeeded)
+        {
+            _ui.Error(res.ErrorMessage ?? "Failed to update SSH shell profile.");
+            return true;
+        }
+
+        await _syncProfile(CancellationToken.None).ConfigureAwait(false);
+        var snap = _sshManager.Snapshot;
+        var target = snap.Generation?.DisplayTarget ?? "ssh";
+        if (_recordEvent is not null)
+            await _recordEvent("ssh_shell_changed", target, parsed.ToString().ToLowerInvariant(), null, CancellationToken.None).ConfigureAwait(false);
+
+        _ui.Info($"SSH exec shell profile: {parsed.ToString().ToLowerInvariant()}");
+        return true;
+    }
+
+    private async Task<bool> HandlePushAsync(List<string> args, CancellationToken ct)
+    {
+        if (!RequireInteractiveStateChange("push"))
+            return false;
+        if (_gitSync is null)
+        {
+            _ui.Error("/ssh push is not configured in this host.");
+            return false;
+        }
+
+        string? remoteDir = null;
+        var headOnly = false;
+        var force = false;
+        var endOfOptions = false;
+
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i];
+            if (!endOfOptions && arg == "--")
+            {
+                endOfOptions = true;
+                continue;
+            }
+            if (!endOfOptions && arg.StartsWith('-'))
+            {
+                switch (arg)
+                {
+                    case "--head-only":
+                        if (headOnly) { _ui.Error("Duplicate --head-only option."); return false; }
+                        headOnly = true;
+                        break;
+                    case "--force":
+                        if (force) { _ui.Error("Duplicate --force option."); return false; }
+                        force = true;
+                        break;
+                    default:
+                        _ui.Error($"Unknown /ssh push option '{TerminalSanitizer.SanitizeSingleLine(arg, 48)}'. Usage: /ssh push [remote-dir] [--head-only] [--force]");
+                        return false;
+                }
+                continue;
+            }
+
+            if (remoteDir is not null)
+            {
+                _ui.Error("Too many positional arguments. Usage: /ssh push [remote-dir] [--head-only] [--force]");
+                return false;
+            }
+            remoteDir = arg;
+        }
+
+        var res = await _gitSync.PushAsync(new SshPushOptions(remoteDir, headOnly, force), ct).ConfigureAwait(false);
+        if (res.WasCancelled)
+            _ui.Info(res.Message);
+        else if (!res.Succeeded)
+            _ui.Error(res.Message);
+        else
+            _ui.Info(res.Message);
+        return true;
+    }
+
+    private async Task<bool> HandlePullAsync(List<string> args, CancellationToken ct)
+    {
+        if (!RequireInteractiveStateChange("pull"))
+            return false;
+        if (_gitSync is null)
+        {
+            _ui.Error("/ssh pull is not configured in this host.");
+            return false;
+        }
+
+        string? remoteDir = null;
+        var fromInitial = false;
+        var noAdvance = false;
+        var forceOverwrite = false;
+        string? saveDir = null;
+        var endOfOptions = false;
+
+        try
+        {
+            for (var i = 0; i < args.Count; i++)
+            {
+                var arg = args[i];
+                if (!endOfOptions && arg == "--")
+                {
+                    endOfOptions = true;
+                    continue;
+                }
+                if (!endOfOptions && arg.StartsWith('-'))
+                {
+                    if (arg == "--from-initial")
+                    {
+                        if (fromInitial) { _ui.Error("Duplicate --from-initial option."); return false; }
+                        fromInitial = true;
+                        continue;
+                    }
+                    if (arg == "--no-advance")
+                    {
+                        if (noAdvance) { _ui.Error("Duplicate --no-advance option."); return false; }
+                        noAdvance = true;
+                        continue;
+                    }
+                    if (arg == "--force-overwrite")
+                    {
+                        if (forceOverwrite) { _ui.Error("Duplicate --force-overwrite option."); return false; }
+                        forceOverwrite = true;
+                        continue;
+                    }
+                    if (arg == "--save")
+                    {
+                        if (saveDir is not null) { _ui.Error("Duplicate --save option."); return false; }
+                        saveDir = RequireOptionValue(args, ref i, "--save");
+                        continue;
+                    }
+                    if (arg.StartsWith("--save=", StringComparison.Ordinal))
+                    {
+                        if (saveDir is not null) { _ui.Error("Duplicate --save option."); return false; }
+                        saveDir = arg["--save=".Length..];
+                        if (string.IsNullOrWhiteSpace(saveDir))
+                            throw new ArgumentException("--save requires a directory path.");
+                        continue;
+                    }
+
+                    _ui.Error($"Unknown /ssh pull option '{TerminalSanitizer.SanitizeSingleLine(arg, 48)}'.");
+                    return false;
+                }
+
+                if (remoteDir is not null)
+                {
+                    _ui.Error("Too many positional arguments. Usage: /ssh pull [remote-dir] [--from-initial] [--no-advance] [--force-overwrite] [--save <dir>]");
+                    return false;
+                }
+                remoteDir = arg;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            _ui.Error(ex.Message);
+            return false;
+        }
+
+        var res = await _gitSync.PullAsync(
+            new SshPullOptions(remoteDir, fromInitial, noAdvance, forceOverwrite, saveDir),
+            ct).ConfigureAwait(false);
+        if (res.WasCancelled)
+            _ui.Info(res.Message);
+        else if (!res.Succeeded)
+            _ui.Error(res.Message);
+        else
+            _ui.Info(res.Message);
+        return true;
+    }
+
     private void ShowStatus()
     {
         var snap = _sshManager.Snapshot;
@@ -569,6 +779,11 @@ internal sealed partial class SshCommandHandler
         table.AddRow("Remote workdir", string.IsNullOrWhiteSpace(snap.RemoteWorkDirectory)
             ? "[dim](remote login default)[/]"
             : Markup.Escape(TerminalSanitizer.SanitizeSingleLine(snap.RemoteWorkDirectory, 160)));
+        if (snap.SyncedWorkspace is { } sw)
+        {
+            var shortSha = sw.BaseCommitSha.Length >= 12 ? sw.BaseCommitSha[..12] : sw.BaseCommitSha;
+            table.AddRow("Synced workspace", $"{Markup.Escape(TerminalSanitizer.SanitizeSingleLine(sw.RemoteDir, 140))} [dim](base {Markup.Escape(shortSha)})[/]");
+        }
 
         SpectreWidgets.WriteWidget(_ui.RenderConsole, table);
     }
@@ -627,6 +842,9 @@ internal sealed partial class SshCommandHandler
         table.AddRow("/ssh mode [[read-only|confirm|full]]", "Show or switch SSH tool authorization mode");
         table.AddRow("/ssh sandbox [[on|off]]", "Toggle remote-only tool profile (hides local Bash/files/skills/host Git/sub-agents)");
         table.AddRow("/ssh workdir [[<path>|--clear]]", "Show, set, or clear the starting remote working directory");
+        table.AddRow("/ssh shell [[none|posix]]", "Show or switch whether ssh_exec starts in the remote workdir");
+        table.AddRow("/ssh push [[<dir>]] [[--head-only]] [[--force]]", "Push local Git working tree snapshot (no commit history) to remote");
+        table.AddRow("/ssh pull [[<dir>]] [[--from-initial]] [[--no-advance]] [[--force-overwrite]] [[--save <dir>]]", "Pull remote workspace changes as uncommitted local edits");
         table.AddRow("/ssh hosts", "List Host aliases from ~/.ssh/config and flag unsupported directives");
         SpectreWidgets.WriteWidget(_ui.RenderConsole, table);
     }

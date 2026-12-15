@@ -57,14 +57,19 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
         var gate = new SshAuthorizationGate(localPolicy, mgr, new TestConsole(), new ScriptedPrompter(false), allowUnattendedSsh: true);
         var tools = new SshTools(mgr, gate);
 
-        Assert.Equal(["ssh_read_file", "ssh_list_dir"], tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
+        Assert.Equal(["ssh_read_file", "ssh_list_dir", "ssh_download"], tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
+        Assert.Equal(["ssh_read_file", "ssh_list_dir"], tools.GetPermittedTools(mgr.Snapshot, containerSandboxActive: true).Select(t => t.Name).ToArray());
 
         await mgr.SetModeAsync(SshAccessMode.Confirm, ct);
+        Assert.Equal(
+            ["ssh_read_file", "ssh_list_dir", "ssh_exec", "ssh_write_file", "ssh_edit_file", "ssh_upload", "ssh_download"],
+            tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
+
+        await mgr.SetRemoteOnlyProfileAsync(true, ct);
         Assert.Equal(
             ["ssh_read_file", "ssh_list_dir", "ssh_exec", "ssh_write_file", "ssh_edit_file"],
             tools.GetPermittedTools(mgr.Snapshot).Select(t => t.Name).ToArray());
 
-        await mgr.SetRemoteOnlyProfileAsync(true, ct);
         await mgr.DisconnectAsync("user", ct);
         Assert.Empty(tools.GetPermittedTools(mgr.Snapshot));
 
@@ -412,6 +417,58 @@ public sealed class SshToolsAndTurnStreamTests : IDisposable
         public Task SftpOverwriteViaPosixRenameAsync(string tempPath, string finalPath, byte[] bytes, short? preserveUnixMode, TimeSpan timeout, CancellationToken ct)
         {
             Files[finalPath] = bytes;
+            return Task.CompletedTask;
+        }
+
+        public async Task<SshStreamTransferResult> SftpUploadFileToTempAsync(string localSourcePath, string remoteTempPath, long maxBytes, Func<long, bool>? reserveBytesBeforeChunk, TimeSpan timeout, CancellationToken ct)
+        {
+            var data = await File.ReadAllBytesAsync(localSourcePath, ct);
+            if (data.Length > maxBytes)
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Size cap exceeded.");
+            if (reserveBytesBeforeChunk is not null && !reserveBytesBeforeChunk(data.Length))
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Budget exceeded.");
+            Files[remoteTempPath] = data;
+            return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, data.Length);
+        }
+
+        public async Task<SshStreamTransferResult> SftpUploadFileToTempAndRenameAsync(string localSourcePath, string remoteTempPath, string remoteFinalPath, long maxBytes, bool overwriteExisting, short? preserveUnixMode, Func<long, bool>? reserveBytesBeforeChunk, Func<SshDirectoryEntry?, CancellationToken, Task<string?>>? beforeRenameCheck, TimeSpan timeout, CancellationToken ct)
+        {
+            var data = await File.ReadAllBytesAsync(localSourcePath, ct);
+            if (data.Length > maxBytes)
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Size cap exceeded.");
+            if (reserveBytesBeforeChunk is not null && !reserveBytesBeforeChunk(data.Length))
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Budget exceeded.");
+            if (beforeRenameCheck is not null)
+            {
+                var cur = Files.TryGetValue(remoteFinalPath, out var existingBytes)
+                    ? new SshDirectoryEntry(remoteFinalPath, false, false, existingBytes.Length, "rw-r--r--", new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc), 644, true)
+                    : null;
+                var refusal = await beforeRenameCheck(cur, ct);
+                if (!string.IsNullOrEmpty(refusal))
+                    return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, data.Length, refusal);
+            }
+            if (!overwriteExisting && Files.ContainsKey(remoteFinalPath))
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, data.Length, "Remote file already exists.");
+            Files[remoteFinalPath] = data;
+            return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, data.Length);
+        }
+
+        public async Task<SshStreamTransferResult> SftpDownloadToPrivateTempFileAsync(string remotePath, string localTempPath, long maxBytes, Func<long, bool>? reserveBytesBeforeChunk, TimeSpan timeout, CancellationToken ct, Action<long>? refundUnusedBytes = null)
+        {
+            if (!Files.TryGetValue(remotePath, out var data))
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Remote file not found.");
+            if (data.Length > maxBytes)
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Size cap exceeded.");
+            if (reserveBytesBeforeChunk is not null && !reserveBytesBeforeChunk(data.Length))
+                return new SshStreamTransferResult(SshStreamTransferOutcome.PreCommitFailed, 0, "Budget exceeded.");
+            await using var fs = SshLocalTransferPolicy.CreatePrivateNewFileStream(localTempPath);
+            await fs.WriteAsync(data, ct);
+            return new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, data.Length);
+        }
+
+        public Task SftpDeleteFileBestEffortAsync(string remotePath, TimeSpan timeout, CancellationToken ct)
+        {
+            Files.Remove(remotePath);
             return Task.CompletedTask;
         }
 

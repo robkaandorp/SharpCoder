@@ -947,6 +947,14 @@ public sealed class SshPhase4WiringTests : IDisposable
             Task.CompletedTask;
         public Task SftpOverwriteViaPosixRenameAsync(string tempPath, string finalPath, byte[] bytes, short? preserveUnixMode, TimeSpan timeout, CancellationToken ct) =>
             Task.CompletedTask;
+        public Task<SshStreamTransferResult> SftpUploadFileToTempAsync(string localSourcePath, string remoteTempPath, long maxBytes, Func<long, bool>? reserveBytesBeforeChunk, TimeSpan timeout, CancellationToken ct) =>
+            Task.FromResult(new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, 0));
+        public Task<SshStreamTransferResult> SftpUploadFileToTempAndRenameAsync(string localSourcePath, string remoteTempPath, string remoteFinalPath, long maxBytes, bool overwriteExisting, short? preserveUnixMode, Func<long, bool>? reserveBytesBeforeChunk, Func<SshDirectoryEntry?, CancellationToken, Task<string?>>? beforeRenameCheck, TimeSpan timeout, CancellationToken ct) =>
+            Task.FromResult(new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, 0));
+        public Task<SshStreamTransferResult> SftpDownloadToPrivateTempFileAsync(string remotePath, string localTempPath, long maxBytes, Func<long, bool>? reserveBytesBeforeChunk, TimeSpan timeout, CancellationToken ct, Action<long>? refundUnusedBytes = null) =>
+            Task.FromResult(new SshStreamTransferResult(SshStreamTransferOutcome.Succeeded, 0));
+        public Task SftpDeleteFileBestEffortAsync(string remotePath, TimeSpan timeout, CancellationToken ct) =>
+            Task.CompletedTask;
         public void RevokeAndAbort() => IsConnected = false;
         public ValueTask DisposeAsync() { IsConnected = false; return ValueTask.CompletedTask; }
     }

@@ -39,6 +39,8 @@ internal static class ToolDisplayLabels
         "ssh_list_dir" => "SSH List",
         "ssh_write_file" => "SSH Write",
         "ssh_edit_file" => "SSH Edit",
+        "ssh_upload" => "SSH Upload",
+        "ssh_download" => "SSH Download",
         _ => TerminalSanitizer.SanitizeSingleLine(name, 80),
     };
 

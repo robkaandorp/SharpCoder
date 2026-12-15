@@ -76,6 +76,8 @@ internal sealed class ToolAuthorizationPolicy
         "ssh_exec",
         "ssh_write_file",
         "ssh_edit_file",
+        "ssh_upload",
+        "ssh_download",
     };
 
     /// <summary>

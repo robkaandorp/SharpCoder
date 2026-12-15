@@ -1008,6 +1008,23 @@ internal static partial class SessionHistoryReplay
                 secondLineMarkup);
         }
 
+        if (step.Name is "ssh_upload" or "ssh_download")
+        {
+            var lp = SanitizeSingleLine(TryGetStringArg(args, "localPath"));
+            var rp = SanitizeSingleLine(TryGetStringArg(args, "remotePath"));
+            var transferSubject = step.Name == "ssh_upload"
+                ? (!string.IsNullOrEmpty(lp) && !string.IsNullOrEmpty(rp) ? $"{lp} -> {rp}" : lp ?? rp)
+                : (!string.IsNullOrEmpty(rp) && !string.IsNullOrEmpty(lp) ? $"{rp} -> {lp}" : rp ?? lp);
+            return new FormattedToolCall(
+                statusMarkup,
+                glyph,
+                label,
+                CompactSubject.RemotePath(transferSubject),
+                rightPlain,
+                rightMarkup,
+                SecondLineMarkup: null);
+        }
+
         var pathSubject = step.Name == "ssh_list_dir"
             ? CompactSubject.RemotePath(SanitizeSingleLine(TryGetStringArg(args, "path")) ?? ".")
             : CompactSubject.RemotePath(SanitizeSingleLine(TryGetStringArg(args, "path")));
@@ -1028,7 +1045,7 @@ internal static partial class SessionHistoryReplay
         return outcome switch
         {
             "ok" => ("✓", "[green]✓[/]", string.Empty, string.Empty),
-            "created" or "written" or "edited" or "noop" => ("✓", "[green]✓[/]", outcome, $"[green]{Markup.Escape(outcome)}[/]"),
+            "created" or "written" or "edited" or "noop" or "uploaded" or "downloaded" => ("✓", "[green]✓[/]", outcome, $"[green]{Markup.Escape(outcome)}[/]"),
             "exited" when code == "0" => ("✓", "[green]✓[/]", "exit 0", "[green]exit 0[/]"),
             "exited" when int.TryParse(code, NumberStyles.Integer, CultureInfo.InvariantCulture, out var exitCode) =>
                 ("✗", "[red]✗[/]", $"exit {exitCode}", $"[red]exit {exitCode}[/]"),

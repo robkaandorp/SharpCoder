@@ -401,21 +401,34 @@ description in sync; never expose a model-controlled bypass.
   core library.
 - **CLI remote SSH access (`/ssh`) is CLI-only:** `SSH.NET 2026.0.1` belongs strictly in
   `Directory.Packages.props` and `src/SharpCoder.Cli/SharpCoder.Cli.csproj` (never in
-  `src/SharpCoder/`). Five v1 tools (`ssh_exec`, `ssh_read_file`, `ssh_list_dir`,
-  `ssh_write_file`, `ssh_edit_file`) consume single-use serial leases from `SshTurnStream`/
-  `SshTurnChannel` bound to `(ToolName, GenerationId, ProfileRevision, GenerationToken)` and
-  approval-time target metadata via `SshAuthorizationGate`; sub-agents never receive `ssh_*`
-  tools (`BuildChildCustomTools` omission + `SubAgentId is not null` denial). Capture
-  `SSH_AUTH_SOCK`, OS user profile (`~`), and trusted `SharpCoderHome` **before** `EnvFile.Load`
-  so `.env` cannot redirect `ssh-agent`, OpenSSH config/keys, or `<trusted-home>/ssh_known_hosts`
-  (OpenSSH `known_hosts` stay read-only; `--no-session-history` reads pins and disallows saving).
+  `src/SharpCoder/`). Seven SSH tools (`ssh_exec`, `ssh_read_file`, `ssh_list_dir`,
+  `ssh_write_file`, `ssh_edit_file`, `ssh_upload`, `ssh_download`) consume single-use serial
+  leases from `SshTurnStream`/`SshTurnChannel` bound to `(ToolName, GenerationId, ProfileRevision,
+  GenerationToken)` and approval-time target metadata via `SshAuthorizationGate`; sub-agents never
+  receive `ssh_*` tools (`BuildChildCustomTools` omission + `SubAgentId is not null` denial).
+  `ssh_upload`/`ssh_download` use `SshLocalTransferPolicy` (`WorkDirectory` confinement matched
+  to `FileTools`'s local threat model, sensitive + symlink-referent denylist,
+  `TryOpenRegularFileNoFollow`, `PublishNoReplace`/`PublishReplaceVerifiedAsync`), are
+  omitted under `--ssh-sandbox`, container `--sandbox`, and global `--read-only`, and require
+  one-time interactive confirmation for actual `ssh_download` overwrites and workspace-instruction
+  targets. Human-only Git-native sync (`/ssh push` and `/ssh pull`, disabled under container
+  `--sandbox`; `/ssh shell` remains allowed) keeps local `.git/` 100% read-only via
+  `PreDotenvProcessBaseline` + `SshLocalGitRunner` (bounded no-follow metadata audit, cleared child
+  env, `GIT_NO_LAZY_FETCH=1`), uses `fast-import` single-commit snapshots + `SCPULL01` validated
+  manifests (isolated remote scratch gitdir; zero remote `.git` writes for pre-approval/
+  `--no-advance`/`--save`; preserves non-colliding ignored files), and lands pulled changes locally
+  as uncommitted edits.
+  Capture `SSH_AUTH_SOCK`, OS user profile (`~`), `PreDotenvProcessBaseline`, and trusted
+  `SharpCoderHome` **before** `EnvFile.Load` so `.env` cannot redirect `ssh-agent`, OpenSSH
+  config/keys, local `git`, or `<trusted-home>/ssh_known_hosts` (OpenSSH `known_hosts` stay
+  read-only; `--no-session-history` reads pins and disallows saving).
   In `AgentFactory`, `--ssh-sandbox` / `/ssh sandbox on` is a remote-only tool profile (not OS
-  isolation) that hides local Bash/files/skills/workspace instructions/digest/host Git/sub-agents
-  and sets a remote-only `SystemPrompt` while retaining `ask_user`, session artifacts, and web
-  tools; `SyncSshProfileAsync` and `PreparedAgentRebind` publish atomically under `_agentPublishLock`
-  → `SshConnectionManager.ReadSnapshotUnderLock` (retiring sub-agents before entering
-  remote-only, keeping `Commit()` infallible, preserving `/reasoning default`, and checking
-  container mount overlap before container startup and on resolved `/ssh connect` configs).
+  isolation) that hides local Bash/files/transfers/skills/workspace instructions/digest/host
+  Git/sub-agents and sets a remote-only `SystemPrompt` while retaining `ask_user`, session
+  artifacts, and web tools; `SyncSshProfileAsync` and `PreparedAgentRebind` publish atomically
+  under `_agentPublishLock` → `SshConnectionManager.ReadSnapshotUnderLock` (retiring sub-agents
+  before entering remote-only, keeping `Commit()` infallible, preserving `/reasoning default`, and
+  checking container mount overlap before container startup and on resolved `/ssh connect` configs).
   Unattended/no-prompt `full`-mode SSH actions require explicit CLI `-y`/`--confirm-tools never`
   (`ConfirmToolsFromExplicitCli`, never YAML `confirm-tools: never` or redirected `Auto`),
   `/ssh` commands intercept before `ReplHistory`/model dispatch (rejected `ssh://user:pass@`

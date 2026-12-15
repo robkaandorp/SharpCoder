@@ -40,7 +40,14 @@ internal sealed record SshPreparedOperation(
     string? NewString,
     short? TargetOriginalUnixMode = null,
     long? TargetOriginalSize = null,
-    DateTime? TargetOriginalMtimeUtc = null);
+    DateTime? TargetOriginalMtimeUtc = null,
+    string? LocalPath = null,
+    string? LocalOriginalSha256Hex = null,
+    long? LocalOriginalSize = null,
+    DateTime? LocalOriginalMtimeUtc = null,
+    bool OverwriteRequested = false,
+    bool IsWorkspaceInstructionTarget = false,
+    string? StagedUploadTempPath = null);
 
 /// <summary>Single-use execution lease issued by <see cref="SshAuthorizationGate"/> and consumed once by <see cref="SshTools"/>.</summary>
 internal sealed record SshApprovedOperationLease(
@@ -70,7 +77,10 @@ internal sealed record SshRenderFacts(
     bool Denied = false,
     string? DeniedReason = null,
     bool Cancelled = false,
-    string? ErrorDiagnostic = null);
+    string? ErrorDiagnostic = null,
+    long? BytesTransferred = null,
+    SshWriteIntent? WriteIntent = null,
+    bool CommitOutcomeUnknown = false);
 
 /// <summary>Weak per-update store for <see cref="SshRenderFacts"/> (never modifies core <see cref="ToolCallFacts"/>).</summary>
 internal static class SshRenderFactsStore
@@ -93,12 +103,15 @@ internal static class SshRenderFactsStore
 internal sealed class SshTurnChannel
 {
     public const int DefaultTurnOutputBudgetBytes = 512 * 1024;
+    public const long DefaultTurnTransferBudgetBytes = 150L * 1024 * 1024;
 
     private readonly object _slotLock = new();
     private readonly int _maxTurnOutputBytes;
+    private readonly long _maxTurnTransferBytes;
     private long _nextLeaseId;
     private long _nextSlotId;
     private int _remainingOutputBytes;
+    private long _remainingTransferBytes;
     private int _enumerated;
 
     private long _activeSlotId;
@@ -111,12 +124,18 @@ internal sealed class SshTurnChannel
     private string? _authReason;
     private SshRenderFacts? _pendingFacts;
 
-    public SshTurnChannel(string? turnId = null, string? sessionId = null, int maxTurnOutputBytes = DefaultTurnOutputBudgetBytes)
+    public SshTurnChannel(
+        string? turnId = null,
+        string? sessionId = null,
+        int maxTurnOutputBytes = DefaultTurnOutputBudgetBytes,
+        long maxTurnTransferBytes = DefaultTurnTransferBudgetBytes)
     {
         TurnId = string.IsNullOrWhiteSpace(turnId) ? Guid.NewGuid().ToString("N") : turnId;
         SessionId = sessionId;
         _maxTurnOutputBytes = Math.Max(0, maxTurnOutputBytes);
         _remainingOutputBytes = _maxTurnOutputBytes;
+        _maxTurnTransferBytes = Math.Max(0L, maxTurnTransferBytes);
+        _remainingTransferBytes = _maxTurnTransferBytes;
     }
 
     public string TurnId { get; }
@@ -167,6 +186,39 @@ internal sealed class SshTurnChannel
             var current = Volatile.Read(ref _remainingOutputBytes);
             var next = Math.Min(_maxTurnOutputBytes, current + unusedBytes);
             if (Interlocked.CompareExchange(ref _remainingOutputBytes, next, current) == current)
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Atomically reserves <paramref name="requestedBytes"/> BEFORE issuing a streaming payload chunk
+    /// read/write so the cumulative 150 MiB per-turn transfer ceiling can never be exceeded.
+    /// </summary>
+    public bool TryReserveTransferBytes(long requestedBytes)
+    {
+        if (requestedBytes <= 0)
+            return true;
+
+        while (true)
+        {
+            var current = Volatile.Read(ref _remainingTransferBytes);
+            if (current < requestedBytes)
+                return false;
+            if (Interlocked.CompareExchange(ref _remainingTransferBytes, current - requestedBytes, current) == current)
+                return true;
+        }
+    }
+
+    public void RefundUnusedTransferBytes(long unusedBytes)
+    {
+        if (unusedBytes <= 0)
+            return;
+
+        while (true)
+        {
+            var current = Volatile.Read(ref _remainingTransferBytes);
+            var next = Math.Min(_maxTurnTransferBytes, current + unusedBytes);
+            if (Interlocked.CompareExchange(ref _remainingTransferBytes, next, current) == current)
                 return;
         }
     }

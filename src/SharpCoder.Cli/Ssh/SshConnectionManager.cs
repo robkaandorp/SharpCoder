@@ -94,7 +94,8 @@ internal sealed record SshProfileSnapshot(
     string? RemoteWorkDirectory,
     bool RemoteWorkDirectoryVerified,
     bool GlobalReadOnly,
-    SshStatusBarInfo? StatusBarInfo);
+    SshStatusBarInfo? StatusBarInfo,
+    SshSyncedWorkspace? SyncedWorkspace = null);
 
 /// <summary>
 /// Owns the single process-wide SSH connection, monotonic revocable generations,
@@ -633,11 +634,15 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 if (_snapshot.Generation?.GenerationId != current.Generation.GenerationId || current.Generation.IsRevoked)
                     return new SshTransitionResult(Succeeded: false, ErrorMessage: "SSH connection changed while updating workdir.");
 
+                var clearSync = _snapshot.SyncedWorkspace is { } sw &&
+                    !string.Equals(cleaned, sw.RemoteDir, StringComparison.Ordinal);
+
                 publishedToNotify = _snapshot with
                 {
                     ProfileRevision = ++_profileRevision,
                     RemoteWorkDirectory = cleaned,
                     RemoteWorkDirectoryVerified = verified,
+                    SyncedWorkspace = clearSync ? null : _snapshot.SyncedWorkspace,
                 };
                 _snapshot = publishedToNotify;
             }
@@ -650,6 +655,119 @@ internal sealed class SshConnectionManager : IAsyncDisposable
             if (publishedToNotify is not null)
                 NotifyStateChangedSafe(publishedToNotify);
         }
+    }
+
+    public async Task<SshTransitionResult> SetShellProfileAsync(SshShellProfile shellProfile, CancellationToken ct = default)
+    {
+        SshProfileSnapshot? publishedToNotify = null;
+        await _transitionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_snapshotLock)
+            {
+                if (_snapshot.State != SshConnectionState.Connected || _snapshot.Generation is null || _snapshot.Generation.IsRevoked)
+                    return new SshTransitionResult(Succeeded: false, ErrorMessage: "Not connected to an SSH host.");
+
+                if (_snapshot.ShellProfile == shellProfile)
+                    return new SshTransitionResult(Succeeded: true);
+
+                publishedToNotify = _snapshot with
+                {
+                    ProfileRevision = ++_profileRevision,
+                    ShellProfile = shellProfile,
+                };
+                _snapshot = publishedToNotify;
+            }
+
+            return new SshTransitionResult(Succeeded: true);
+        }
+        finally
+        {
+            _transitionGate.Release();
+            if (publishedToNotify is not null)
+                NotifyStateChangedSafe(publishedToNotify);
+        }
+    }
+
+    /// <summary>
+    /// Atomically publishes <paramref name="remoteDir"/>, verification status, and
+    /// <paramref name="syncedWorkspace"/> iff the active connection generation and profile revision
+    /// still match the pre-sync snapshot.
+    /// </summary>
+    public bool TrySetWorkDirectoryAndSyncState(
+        long expectedGenerationId,
+        long expectedProfileRevision,
+        string remoteDir,
+        bool verified,
+        SshSyncedWorkspace syncedWorkspace)
+    {
+        ArgumentNullException.ThrowIfNull(syncedWorkspace);
+        SshProfileSnapshot? published = null;
+        lock (_snapshotLock)
+        {
+            if (_snapshot.State != SshConnectionState.Connected ||
+                _snapshot.Generation is not { } active ||
+                active.GenerationId != expectedGenerationId ||
+                active.IsRevoked ||
+                _snapshot.ProfileRevision != expectedProfileRevision)
+            {
+                return false;
+            }
+
+            published = _snapshot with
+            {
+                ProfileRevision = ++_profileRevision,
+                RemoteWorkDirectory = remoteDir,
+                RemoteWorkDirectoryVerified = verified,
+                SyncedWorkspace = syncedWorkspace,
+            };
+            _snapshot = published;
+        }
+
+        if (published is not null)
+            NotifyStateChangedSafe(published);
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically advances <see cref="SshSyncedWorkspace.BaseCommitSha"/> iff generation, profile
+    /// revision, canonical remote directory, workspace ID, and prior base SHA all match.
+    /// </summary>
+    public bool TryUpdateSyncedBaseSha(
+        long expectedGenerationId,
+        long expectedProfileRevision,
+        string expectedCanonicalRemoteDir,
+        string expectedWorkspaceId,
+        string expectedPriorBaseSha,
+        string newBaseSha)
+    {
+        SshProfileSnapshot? published = null;
+        lock (_snapshotLock)
+        {
+            if (_snapshot.State != SshConnectionState.Connected ||
+                _snapshot.Generation is not { } active ||
+                active.GenerationId != expectedGenerationId ||
+                active.IsRevoked ||
+                _snapshot.ProfileRevision != expectedProfileRevision ||
+                _snapshot.SyncedWorkspace is not { } sw ||
+                !string.Equals(sw.RemoteDir, expectedCanonicalRemoteDir, StringComparison.Ordinal) ||
+                !string.Equals(sw.WorkspaceId, expectedWorkspaceId, StringComparison.Ordinal) ||
+                !string.Equals(sw.BaseCommitSha, expectedPriorBaseSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            published = _snapshot with
+            {
+                ProfileRevision = ++_profileRevision,
+                SyncedWorkspace = sw with { BaseCommitSha = newBaseSha },
+            };
+            _snapshot = published;
+        }
+
+        if (published is not null)
+            NotifyStateChangedSafe(published);
+        return true;
     }
 
     /// <summary>Drains deduplicated unexpected-drop notices for foreground UI/event reconciliation.</summary>
@@ -687,6 +805,7 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 State = nextState,
                 Generation = null,
                 StatusBarInfo = nextBar,
+                SyncedWorkspace = null,
             };
             _snapshot = published;
             _volatileStatusBar = nextBar;
@@ -733,6 +852,7 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 State = SshConnectionState.Disconnected,
                 Generation = null,
                 StatusBarInfo = null,
+                SyncedWorkspace = null,
             };
             _volatileStatusBar = null;
         }
@@ -772,6 +892,7 @@ internal sealed class SshConnectionManager : IAsyncDisposable
                 Generation = null,
                 RemoteOnlyProfile = false,
                 StatusBarInfo = null,
+                SyncedWorkspace = null,
             };
             _volatileStatusBar = null;
         }

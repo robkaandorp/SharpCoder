@@ -77,6 +77,7 @@ internal static class Program
         SharpCoderHome home = new(SharpCoderHome.DefaultPath, SharpCoderHomeSource.Default);
         var preDotenvSshAuthSock = Environment.GetEnvironmentVariable("SSH_AUTH_SOCK");
         var preDotenvUserProfile = EnvFile.ResolvePath("~");
+        var preDotenvProcessBaseline = PreDotenvProcessBaseline.Capture(Environment.CurrentDirectory);
         SharpCoderHome preDotenvHome = home;
         try
         {
@@ -274,6 +275,18 @@ internal static class Program
             markLive: configManager.MarkLive,
             catalog: factory.Catalog,
             picker: modelPicker);
+        using var localGitRunner = new SshLocalGitRunner(preDotenvProcessBaseline);
+        var sshGitSync = new SshGitSyncService(
+            factory.SshManager,
+            localGitRunner,
+            factory.SshPrompter,
+            ui,
+            options.WorkDirectory,
+            isContainerSandboxActive: () => factory.IsContainerSandboxActive,
+            canPromptInteractive: () => ui.CanPromptInteractive && !Console.IsInputRedirected && !Console.IsOutputRedirected,
+            sensitivePathsProvider: factory.BuildSshSensitivePathsContext,
+            syncProfile: ct => factory.SyncSshProfileAsync(ct),
+            recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct));
         var sshCommands = new SshCommandHandler(
             factory.SshManager,
             factory.SshConfigParser,
@@ -283,7 +296,8 @@ internal static class Program
             isContainerSandboxActive: () => factory.IsContainerSandboxActive,
             validateResolvedConfigForContainer: factory.ValidateResolvedConfigForContainer,
             clearBlanketGrant: () => factory.SshGate?.ClearBlanketGrant(),
-            recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct));
+            recordEvent: (kind, target, detail, reason, ct) => sessions.RecordSshEventAsync(kind, target, detail, reason, ct),
+            gitSync: sshGitSync);
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
             factory.DisposeSandboxSyncBestEffort();

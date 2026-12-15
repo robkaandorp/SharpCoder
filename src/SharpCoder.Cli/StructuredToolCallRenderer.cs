@@ -72,6 +72,7 @@ internal sealed class StructuredToolCallRenderer
             "ssh_exec" => TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(detail.Arguments, "command"), 120),
             "ssh_read_file" or "ssh_list_dir" or "ssh_write_file" or "ssh_edit_file" =>
                 TerminalSanitizer.SanitizeSingleLine(ToolDisplayFormatters.Argument(detail.Arguments, "path"), 120),
+            "ssh_upload" or "ssh_download" => SshTools.ExtractSubjectFromArgs(detail.Name, detail.Arguments),
             _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
                 SubAgentToolDisplay.StartSubject(detail.Name, detail.Arguments).Clip(_width).Plain,
             _ => null,
@@ -203,6 +204,8 @@ internal sealed class StructuredToolCallRenderer
             "ssh_list_dir" => SshListParts(args, sshFacts),
             "ssh_write_file" => SshWriteParts(args, sshFacts),
             "ssh_edit_file" => SshEditParts(args, sshFacts),
+            "ssh_upload" => SshTransferParts("ssh_upload", args, sshFacts),
+            "ssh_download" => SshTransferParts("ssh_download", args, sshFacts),
             UserQuestionTools.AskUserToolName => QuestionParts(args, questionFacts),
             _ when subAgentResult is { } sub => (sub.Subject, sub.Metrics),
             _ => GenericParts(detail),
@@ -483,7 +486,7 @@ internal sealed class StructuredToolCallRenderer
     {
         if (detail.IsError)
             return SshDisplayOutcomeKind.Error;
-        if (facts is null)
+        if (facts is null || facts.CommitOutcomeUnknown)
             return SshDisplayOutcomeKind.Unknown;
         if (facts.Denied)
             return SshDisplayOutcomeKind.Refused;
@@ -603,6 +606,28 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.RemotePath(path), string.Empty);
     }
 
+    private static (CompactSubject, string) SshTransferParts(
+        string toolName, IReadOnlyDictionary<string, object?> args, SshRenderFacts? facts)
+    {
+        var subject = !string.IsNullOrWhiteSpace(facts?.Subject)
+            ? facts.Subject
+            : SshTools.ExtractSubjectFromArgs(toolName, args);
+        if (facts is null || facts.CommitOutcomeUnknown)
+            return (CompactSubject.RemotePath(subject), "outcome unknown");
+        if (facts.Denied)
+            return (CompactSubject.RemotePath(subject), "refused");
+        if (facts.Cancelled)
+            return (CompactSubject.RemotePath(subject), "cancelled");
+        if (facts.ErrorDiagnostic is not null)
+            return (CompactSubject.RemotePath(subject), "error");
+        if (facts.BytesTransferred is { } b)
+        {
+            var intentSuffix = facts.WriteIntent == SshWriteIntent.OverwriteExisting ? " (overwrite)" : string.Empty;
+            return (CompactSubject.RemotePath(subject), $"{b:n0} bytes{intentSuffix}");
+        }
+        return (CompactSubject.RemotePath(subject), string.Empty);
+    }
+
     /// <summary>
     /// Builds the start-time data for a compact non-Bash preview. It reuses the finished
     /// line's friendly label and styled subject, so the in-flight row looks like the result.
@@ -632,6 +657,8 @@ internal sealed class StructuredToolCallRenderer
                 CompactSubject.RemotePath(ToolDisplayFormatters.Argument(args, "path")),
             "ssh_list_dir" =>
                 CompactSubject.RemotePath(ToolDisplayFormatters.Argument(args, "path") ?? "."),
+            "ssh_upload" or "ssh_download" =>
+                CompactSubject.RemotePath(SshTools.ExtractSubjectFromArgs(detail.Name, args)),
             UserQuestionTools.AskUserToolName => CompactSubject.Plain(QuestionSubjectFromArgs(args) ?? "?"),
             _ when SubAgentToolDisplay.IsSubAgentTool(detail.Name) =>
                 SubAgentToolDisplay.StartSubject(detail.Name, args),
@@ -724,7 +751,10 @@ internal sealed class StructuredToolCallRenderer
             if (sshFacts.StartLine is { } s && sshFacts.EndLine is { } e) metrics.Add($"lines {s}–{e}");
             if (sshFacts.EntryCount is { } entries) metrics.Add($"{entries:n0} entries");
             if (sshFacts.Chars is { } chars) metrics.Add($"{chars:n0} chars");
+            if (sshFacts.BytesTransferred is { } bytes) metrics.Add($"{bytes:n0} bytes");
             if (sshFacts.RemovedChars is { } r && sshFacts.AddedChars is { } a) metrics.Add($"−{r:n0}/+{a:n0} chars");
+            if (sshFacts.WriteIntent is { } wi && wi != SshWriteIntent.None)
+                metrics.Add(wi == SshWriteIntent.OverwriteExisting ? "overwrite" : "create-new");
             if (sshFacts.ExitCode is { } ec) metrics.Add($"exit {ec}");
             if (sshFacts.Truncated) metrics.Add("truncated");
             if (sshFacts.Denied) metrics.Add("refused");

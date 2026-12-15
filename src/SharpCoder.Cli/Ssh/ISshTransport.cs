@@ -62,7 +62,25 @@ internal sealed record SshDirectoryEntry(
     long Size,
     string Permissions,
     DateTime LastWriteTimeUtc,
-    short RawUnixMode = 0);
+    short RawUnixMode = 0,
+    bool IsRegularFile = true);
+
+/// <summary>Outcome classification for streaming SFTP upload/download operations.</summary>
+internal enum SshStreamTransferOutcome
+{
+    Succeeded,
+    PreCommitFailed,
+    CancelledBeforeCommit,
+    CommitOutcomeUnknown,
+}
+
+/// <summary>Result of a bounded streaming SFTP upload or download.</summary>
+internal sealed record SshStreamTransferResult(
+    SshStreamTransferOutcome Outcome,
+    long BytesTransferred,
+    string? Diagnostic = null,
+    string? CleanupWarning = null,
+    bool IsTransportLost = false);
 
 /// <summary>
 /// Control-sanitized transport exception for locally authored SSH diagnostics. Callers must pass
@@ -124,6 +142,40 @@ internal interface ISshSession : IAsyncDisposable
         string finalPath,
         byte[] bytes,
         short? preserveUnixMode,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task<SshStreamTransferResult> SftpUploadFileToTempAsync(
+        string localSourcePath,
+        string remoteTempPath,
+        long maxBytes,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task<SshStreamTransferResult> SftpUploadFileToTempAndRenameAsync(
+        string localSourcePath,
+        string remoteTempPath,
+        string remoteFinalPath,
+        long maxBytes,
+        bool overwriteExisting,
+        short? preserveUnixMode,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        Func<SshDirectoryEntry?, CancellationToken, Task<string?>>? beforeRenameCheck,
+        TimeSpan timeout,
+        CancellationToken ct);
+
+    Task<SshStreamTransferResult> SftpDownloadToPrivateTempFileAsync(
+        string remotePath,
+        string localTempPath,
+        long maxBytes,
+        Func<long, bool>? reserveBytesBeforeChunk,
+        TimeSpan timeout,
+        CancellationToken ct,
+        Action<long>? refundUnusedBytes = null);
+
+    Task SftpDeleteFileBestEffortAsync(
+        string remotePath,
         TimeSpan timeout,
         CancellationToken ct);
 

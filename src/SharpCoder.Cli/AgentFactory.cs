@@ -178,6 +178,14 @@ public sealed class AgentFactory : IAsyncDisposable
     internal SshConfigParser SshConfigParser => _sshConfigParser ?? throw new InvalidOperationException("SSH is not initialized.");
     internal IKnownHostsStore SshKnownHostsStore => _sshKnownHostsStore ?? throw new InvalidOperationException("SSH is not initialized.");
     internal SshAuthorizationGate? SshGate => _sshGate;
+    internal ISshAuthPrompter SshPrompter
+    {
+        get
+        {
+            EnsureSshInitialized();
+            return _sshPrompter!;
+        }
+    }
     internal bool IsContainerSandboxActive => _sandbox is not null || (_options.Sandbox != SandboxMode.Off && _options.EnableBash);
     internal bool IsRemoteOnlySshProfile
     {
@@ -1141,7 +1149,7 @@ public sealed class AgentFactory : IAsyncDisposable
         var parts = new List<string>(4);
         if (!string.IsNullOrWhiteSpace(baseInstructions))
             parts.Add(baseInstructions);
-        var sshInstructions = sshSnapshot is null ? null : SshTools.BuildCustomInstructions(sshSnapshot);
+        var sshInstructions = sshSnapshot is null ? null : SshTools.BuildCustomInstructions(sshSnapshot, IsContainerSandboxActive);
         if (!string.IsNullOrWhiteSpace(sshInstructions))
             parts.Add(sshInstructions);
         if (!string.IsNullOrWhiteSpace(ArtifactTools?.CustomInstructions))
@@ -1213,10 +1221,32 @@ public sealed class AgentFactory : IAsyncDisposable
                 _ui.RenderConsole,
                 _sshPrompter,
                 allowUnattendedSsh: _options.ConfirmToolsFromExplicitCli && _options.ConfirmTools == ToolConfirmationMode.Never,
-                activeSessionIdProvider: () => SubAgentOriginSession?.Session.SessionId);
-            _sshTools = new SshTools(_sshManager, _sshGate);
+                activeSessionIdProvider: () => SubAgentOriginSession?.Session.SessionId,
+                workDirectory: _options.WorkDirectory,
+                isContainerSandboxActive: () => IsContainerSandboxActive,
+                sensitivePathsProvider: BuildSshSensitivePathsContext);
+            _sshTools = new SshTools(
+                _sshManager,
+                _sshGate,
+                workDirectory: _options.WorkDirectory,
+                isContainerSandboxActive: () => IsContainerSandboxActive,
+                sensitivePathsProvider: BuildSshSensitivePathsContext);
             return _sshManager;
         }
+    }
+
+    internal SshSensitivePathsContext BuildSshSensitivePathsContext()
+    {
+        var trustedHome = string.IsNullOrWhiteSpace(TrustedSshHomePath) ? _options.HomePath : TrustedSshHomePath;
+        var resolvedConfig = _sshManager?.Snapshot.Generation?.Config;
+        return new SshSensitivePathsContext(
+            TrustedSshHomePath: trustedHome,
+            EffectiveSharpCoderHomePath: _options.HomePath,
+            ActiveConfigPath: _options.ConfigPath,
+            ActiveDotenvPath: _options.EnvFilePath,
+            ExplicitIdentityFiles: _options.SshIdentityFiles,
+            ResolvedIdentityFiles: resolvedConfig?.IdentityFiles,
+            KnownHostsPaths: resolvedConfig?.KnownHostsPaths);
     }
 
     private AgentOptions BuildAgentOptions(SshProfileSnapshot sshSnapshot)
@@ -1297,7 +1327,7 @@ public sealed class AgentFactory : IAsyncDisposable
         }
         if (sshSnapshot.State == SshConnectionState.Connected && _sshTools is not null)
         {
-            foreach (var tool in _sshTools.GetPermittedTools(sshSnapshot))
+            foreach (var tool in _sshTools.GetPermittedTools(sshSnapshot, IsContainerSandboxActive))
                 agentOptions.CustomTools.Add(tool);
         }
 

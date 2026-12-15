@@ -28,6 +28,9 @@ internal sealed class SshAuthorizationGate
     private readonly ISshAuthPrompter _prompter;
     private readonly bool _allowUnattendedSsh;
     private readonly Func<string?>? _activeSessionIdProvider;
+    private readonly string? _workDirectory;
+    private readonly Func<bool> _isContainerSandboxActive;
+    private readonly Func<SshSensitivePathsContext?>? _sensitivePathsProvider;
     private readonly object _grantLock = new();
 
     private long _grantEpoch;
@@ -39,7 +42,10 @@ internal sealed class SshAuthorizationGate
         IAnsiConsole console,
         ISshAuthPrompter prompter,
         bool allowUnattendedSsh,
-        Func<string?>? activeSessionIdProvider = null)
+        Func<string?>? activeSessionIdProvider = null,
+        string? workDirectory = null,
+        Func<bool>? isContainerSandboxActive = null,
+        Func<SshSensitivePathsContext?>? sensitivePathsProvider = null)
     {
         _localPolicy = localPolicy ?? throw new ArgumentNullException(nameof(localPolicy));
         _sshManager = sshManager ?? throw new ArgumentNullException(nameof(sshManager));
@@ -47,6 +53,9 @@ internal sealed class SshAuthorizationGate
         _prompter = prompter ?? throw new ArgumentNullException(nameof(prompter));
         _allowUnattendedSsh = allowUnattendedSsh;
         _activeSessionIdProvider = activeSessionIdProvider;
+        _workDirectory = workDirectory;
+        _isContainerSandboxActive = isContainerSandboxActive ?? (() => false);
+        _sensitivePathsProvider = sensitivePathsProvider;
     }
 
     public bool IsDenyAll => _localPolicy.IsDenyAll;
@@ -118,14 +127,21 @@ internal sealed class SshAuthorizationGate
             return DenyWithSlot(SshAuthorizationOutcome.Denied, "No active live SSH connection.");
         }
 
-        if (!SshTools.IsToolPermittedForState(toolName, snapshot.EffectiveMode, gen.Session.SftpAvailable))
+        if (!SshTools.IsToolPermittedForState(
+                toolName,
+                snapshot.EffectiveMode,
+                gen.Session.SftpAvailable,
+                snapshot.RemoteOnlyProfile,
+                _isContainerSandboxActive(),
+                snapshot.GlobalReadOnly))
         {
             return DenyWithSlot(
                 SshAuthorizationOutcome.Denied,
-                $"Tool '{toolName}' is not permitted in SSH mode '{snapshot.EffectiveMode}' (SFTP={gen.Session.SftpAvailable}).");
+                $"Tool '{toolName}' is not permitted in the active SSH/sandbox profile (mode={snapshot.EffectiveMode}, SFTP={gen.Session.SftpAvailable}).");
         }
 
-        var buildResult = await PrepareOperationAsync(toolName, arguments, snapshot, gen, ct).ConfigureAwait(false);
+        var buildResult = await PrepareOperationAsync(
+            toolName, arguments, snapshot, gen, _workDirectory, _sensitivePathsProvider?.Invoke(), ct).ConfigureAwait(false);
         if (buildResult.Error is not null || buildResult.Operation is null)
             return DenyWithSlot(SshAuthorizationOutcome.Denied, buildResult.Error ?? "SSH operation validation failed.");
         var operation = buildResult.Operation;
@@ -142,6 +158,56 @@ internal sealed class SshAuthorizationGate
 
             if (operation.SideEffect == SshOperationSideEffect.ReadOnly)
             {
+                return IssueLeaseOrDeny(channel, slotId, snapshot, gen, operation, grantSessionId, epochBeforePrompt, commitBlanketGrant: false);
+            }
+
+            if (operation.SideEffect == SshOperationSideEffect.LocalDownload)
+            {
+                // Local downloads separate remote read (already permitted in ReadOnly/Confirm/Full) from local write:
+                // - Actual local overwrites OR workspace-instruction targets ALWAYS require one-time interactive 'y'.
+                // - CreateNew never inherits remote SSH full blanket grants; non-Confirm allows explicit CLI -y only.
+                var requiresMandatoryInteractive =
+                    operation.WriteIntent == SshWriteIntent.OverwriteExisting ||
+                    operation.IsWorkspaceInstructionTarget ||
+                    operation.EffectiveMode == SshAccessMode.Confirm ||
+                    !_allowUnattendedSsh;
+
+                if (requiresMandatoryInteractive)
+                {
+                    if (!_prompter.CanPrompt)
+                    {
+                        var reason = operation.WriteIntent == SshWriteIntent.OverwriteExisting
+                            ? "SSH download overwrite requires an interactive terminal for one-time confirmation (never bypassed by -y)."
+                            : operation.IsWorkspaceInstructionTarget
+                                ? "SSH download to workspace instruction files requires an interactive terminal for one-time confirmation."
+                                : $"SSH '{operation.ToolName}' in {operation.EffectiveMode.ToString().ToLowerInvariant()} mode requires an interactive terminal or explicit CLI '-y'.";
+                        return DenyWithSlot(SshAuthorizationOutcome.Denied, reason);
+                    }
+
+                    IReadOnlyList<string> previewLines;
+                    try
+                    {
+                        previewLines = BuildMandatoryPreviewLines(operation);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        return DenyWithSlot(
+                            SshAuthorizationOutcome.Faulted,
+                            $"SSH preview failed; refusing fail-closed: {TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}");
+                    }
+
+                    var answer = await PromptSshApprovalAsync(operation, previewLines, allowBlanketGrant: false, ct)
+                        .ConfigureAwait(false);
+                    if (answer == ToolConfirmationAnswer.Never)
+                        return DenyWithSlot(SshAuthorizationOutcome.Denied, ToolAuthorizationPolicy.NoFurtherCallsReason);
+                    if (answer != ToolConfirmationAnswer.Yes)
+                    {
+                        return DenyWithSlot(
+                            SshAuthorizationOutcome.Denied,
+                            "The user declined this SSH download. Ask what to do instead.");
+                    }
+                }
+
                 return IssueLeaseOrDeny(channel, slotId, snapshot, gen, operation, grantSessionId, epochBeforePrompt, commitBlanketGrant: false);
             }
 
@@ -300,6 +366,8 @@ internal sealed class SshAuthorizationGate
         IReadOnlyDictionary<string, object?> args,
         SshProfileSnapshot snapshot,
         SshConnectionGeneration gen,
+        string? workDirectory,
+        SshSensitivePathsContext? sensitiveContext,
         CancellationToken ct)
     {
         CancellationToken genToken;
@@ -495,6 +563,157 @@ internal sealed class SshAuthorizationGate
                     TargetOriginalMtimeUtc: existing.LastWriteTimeUtc), null);
             }
 
+            case "ssh_upload":
+            {
+                if (string.IsNullOrWhiteSpace(workDirectory))
+                    return (null, "Working directory is required for ssh_upload.");
+                if (!TryGetStrictString(args, "localPath", out var rawLocalPath) || string.IsNullOrWhiteSpace(rawLocalPath))
+                    return (null, "ssh_upload requires a non-empty string 'localPath'.");
+                if (!TryGetValidatedRemotePath(args, out var rawRemotePath, out var remotePathErr, "remotePath"))
+                    return (null, remotePathErr);
+
+                if (!SshLocalTransferPolicy.TryValidateLocalPath(
+                        workDirectory, rawLocalPath, sensitiveContext, out var localFull, out var localRelPosix, out var localErr))
+                {
+                    return (null, localErr ?? "Invalid localPath.");
+                }
+
+                var (localDigest, isMissing, inspectErr) = await SshLocalTransferPolicy
+                    .InspectRegularFileAsync(localFull, SshLocalTransferPolicy.MaxTransferBytes, ct)
+                    .ConfigureAwait(false);
+                if (isMissing)
+                    return (null, $"Local file not found: '{localRelPosix}'.");
+                if (localDigest is null)
+                    return (null, inspectErr ?? "Unable to inspect local file for upload.");
+
+                var resolvedRemote = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawRemotePath!);
+                if (resolvedRemote.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+
+                var (remoteDir, _) = SplitRemoteDirAndName(resolvedRemote);
+                SshDirectoryEntry? existing;
+                try
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, genToken);
+                    var parentStat = await gen.Session.SftpStatAsync(remoteDir, TimeSpan.FromSeconds(5), linked.Token)
+                        .ConfigureAwait(false);
+                    if (!parentStat.IsDirectory)
+                        return (null, "Remote parent path is not a directory.");
+
+                    existing = await gen.Session.TrySftpLStatAsync(resolvedRemote, TimeSpan.FromSeconds(5), linked.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (SshOperationException ex)
+                {
+                    return (null, $"Unable to inspect remote upload target: {ex.Message}");
+                }
+
+                if (existing is not null)
+                {
+                    if (existing.IsDirectory || existing.IsSymbolicLink || !existing.IsRegularFile)
+                        return (null, "Refusing to upload over a remote directory, symlink, or special file.");
+                    if (!gen.Session.SftpSupportsPosixRename)
+                    {
+                        return (null,
+                            "Remote SFTP server does not advertise atomic overwrite (posix-rename@openssh.com); refusing destructive overwrite.");
+                    }
+                }
+
+                var intent = existing is null ? SshWriteIntent.CreateNew : SshWriteIntent.OverwriteExisting;
+                return (new SshPreparedOperation(
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
+                    snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
+                    gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
+                    toolName, SshOperationSideEffect.RemoteUpload, intent,
+                    null, 0, resolvedRemote, null, null, null, null, null, null,
+                    TargetOriginalUnixMode: existing?.RawUnixMode,
+                    TargetOriginalSize: existing?.Size,
+                    TargetOriginalMtimeUtc: existing?.LastWriteTimeUtc,
+                    LocalPath: localFull,
+                    LocalOriginalSha256Hex: localDigest.Sha256Hex,
+                    LocalOriginalSize: localDigest.Length), null);
+            }
+
+            case "ssh_download":
+            {
+                if (string.IsNullOrWhiteSpace(workDirectory))
+                    return (null, "Working directory is required for ssh_download.");
+                if (!TryGetValidatedRemotePath(args, out var rawRemotePath, out var remotePathErr, "remotePath"))
+                    return (null, remotePathErr);
+                if (!TryGetStrictString(args, "localPath", out var rawLocalPath) || string.IsNullOrWhiteSpace(rawLocalPath))
+                    return (null, "ssh_download requires a non-empty string 'localPath'.");
+                if (!TryGetStrictBool(args, "overwrite", out var overwrite))
+                    return (null, "overwrite must be a boolean.");
+
+                if (!SshLocalTransferPolicy.TryValidateLocalPath(
+                        workDirectory, rawLocalPath, sensitiveContext, out var localFull, out var localRelPosix, out var localErr))
+                {
+                    return (null, localErr ?? "Invalid localPath.");
+                }
+
+                var parentDir = Path.GetDirectoryName(localFull);
+                if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+                    return (null, "Local destination parent directory does not exist.");
+
+                SshWriteIntent intent;
+                string? localSha256 = null;
+                long? localSize = null;
+                var (existingDigest, isMissing, inspectErr) = await SshLocalTransferPolicy
+                    .InspectRegularFileAsync(localFull, 256L * 1024 * 1024, ct)
+                    .ConfigureAwait(false);
+                if (isMissing)
+                {
+                    intent = SshWriteIntent.CreateNew;
+                }
+                else
+                {
+                    if (existingDigest is null)
+                        return (null, inspectErr ?? "Local destination exists and is not a safe regular file.");
+                    if (!overwrite)
+                        return (null, $"Local file '{localRelPosix}' already exists — pass overwrite=true to request confirmed replacement.");
+                    intent = SshWriteIntent.OverwriteExisting;
+                    localSha256 = existingDigest.Sha256Hex;
+                    localSize = existingDigest.Length;
+                }
+
+                var resolvedRemote = SshTools.ResolveRemotePath(snapshot.RemoteWorkDirectory, rawRemotePath!);
+                if (resolvedRemote.Length > MaxRemotePathChars)
+                    return (null, $"Resolved remote path exceeds {MaxRemotePathChars} chars.");
+
+                SshDirectoryEntry remoteStat;
+                try
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, genToken);
+                    remoteStat = await gen.Session.SftpLStatAsync(resolvedRemote, TimeSpan.FromSeconds(5), linked.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (SshOperationException ex)
+                {
+                    return (null, $"Unable to inspect remote download source: {ex.Message}");
+                }
+
+                if (remoteStat.IsDirectory || remoteStat.IsSymbolicLink || !remoteStat.IsRegularFile)
+                    return (null, "Refusing to download a remote directory, symlink, or special file.");
+                if (remoteStat.Size > SshLocalTransferPolicy.MaxTransferBytes)
+                    return (null, $"Remote file size ({remoteStat.Size:n0} bytes) exceeds the {SshLocalTransferPolicy.MaxTransferBytes:n0} byte transfer limit.");
+
+                var isInstructionTarget = SshLocalTransferPolicy.IsWorkspaceInstructionPath(localRelPosix);
+                return (new SshPreparedOperation(
+                    gen.GenerationId, snapshot.ProfileRevision, genToken, gen.Session, gen.DisplayTarget,
+                    snapshot.RemoteWorkDirectory, snapshot.ShellProfile, snapshot.EffectiveMode,
+                    gen.Session.SftpAvailable, gen.Session.SftpSupportsPosixRename,
+                    toolName, SshOperationSideEffect.LocalDownload, intent,
+                    null, 0, resolvedRemote, null, null, null, null, null, null,
+                    TargetOriginalUnixMode: remoteStat.RawUnixMode,
+                    TargetOriginalSize: remoteStat.Size,
+                    TargetOriginalMtimeUtc: remoteStat.LastWriteTimeUtc,
+                    LocalPath: localFull,
+                    LocalOriginalSha256Hex: localSha256,
+                    LocalOriginalSize: localSize,
+                    OverwriteRequested: overwrite,
+                    IsWorkspaceInstructionTarget: isInstructionTarget), null);
+            }
+
             default:
                 return (null, $"Unsupported SSH tool '{toolName}'.");
         }
@@ -583,6 +802,42 @@ internal sealed class SshAuthorizationGate
                     lines.Add("  [green]+ " + Markup.Escape(l.Length > 180 ? l[..179] + "…" : l) + "[/]");
                 break;
             }
+
+            case "ssh_upload":
+            {
+                if (string.IsNullOrEmpty(op.LocalPath) || string.IsNullOrEmpty(op.RemotePath))
+                    throw new InvalidOperationException("Missing ssh_upload paths.");
+
+                var localVis = TerminalSanitizer.RenderVisibleEscapes(op.LocalPath, out _);
+                var remoteVis = TerminalSanitizer.RenderVisibleEscapes(op.RemotePath, out _);
+                var effect = op.WriteIntent == SshWriteIntent.OverwriteExisting
+                    ? $"[yellow]UPLOAD — OVERWRITE EXISTING REMOTE FILE ({op.TargetOriginalSize ?? 0:n0} bytes, atomic posix-rename)[/]"
+                    : "[green]UPLOAD — CREATE NEW REMOTE FILE[/]";
+                lines.Add($"  [dim]local source:[/] {Markup.Escape(localVis)} ({op.LocalOriginalSize ?? 0:n0} bytes)");
+                lines.Add($"  [dim]remote path:[/] {Markup.Escape(remoteVis)}");
+                lines.Add($"  [dim]effect:[/] {effect}");
+                if (!string.IsNullOrEmpty(op.LocalOriginalSha256Hex))
+                    lines.Add($"  [dim]sha256:[/] {Markup.Escape(op.LocalOriginalSha256Hex[..16])}…");
+                break;
+            }
+
+            case "ssh_download":
+            {
+                if (string.IsNullOrEmpty(op.RemotePath) || string.IsNullOrEmpty(op.LocalPath))
+                    throw new InvalidOperationException("Missing ssh_download paths.");
+
+                var remoteVis = TerminalSanitizer.RenderVisibleEscapes(op.RemotePath, out _);
+                var localVis = TerminalSanitizer.RenderVisibleEscapes(op.LocalPath, out _);
+                var effect = op.WriteIntent == SshWriteIntent.OverwriteExisting
+                    ? $"[yellow]DOWNLOAD — OVERWRITE EXISTING LOCAL FILE (local: {op.LocalOriginalSize ?? 0:n0} bytes → remote: {op.TargetOriginalSize ?? 0:n0} bytes)[/]"
+                    : $"[green]DOWNLOAD — CREATE NEW LOCAL FILE ({op.TargetOriginalSize ?? 0:n0} bytes)[/]";
+                lines.Add($"  [dim]remote source:[/] {Markup.Escape(remoteVis)} ({op.TargetOriginalSize ?? 0:n0} bytes)");
+                lines.Add($"  [dim]local path:[/] {Markup.Escape(localVis)}");
+                lines.Add($"  [dim]effect:[/] {effect}");
+                if (op.IsWorkspaceInstructionTarget)
+                    lines.Add("  [yellow]warning: target is a workspace instruction file (auto-loaded by SharpCoder on future turns)[/]");
+                break;
+            }
         }
 
         return lines;
@@ -617,10 +872,12 @@ internal sealed class SshAuthorizationGate
                 SpectreWidgets.WriteBlankLine(_console);
 
                 var safeTarget = Markup.Escape(TerminalSanitizer.SanitizeForDisplay(op.TargetDisplay, preserveNewlines: false));
-                var promptMarkup = allowBlanketGrant
-                    ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
-                    : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
-                      "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
+                var promptMarkup = op.SideEffect == SshOperationSideEffect.LocalDownload
+                    ? $"[bold]Allow local file download from {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] "
+                    : allowBlanketGrant
+                        ? $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es  [[a]]lways (this SSH connection)  [[n]]o  [[s]]top-all  (default: no)[/] "
+                        : $"[bold]Allow remote SSH action on {safeTarget}?[/] [dim][[y]]es once  [[n]]o  [[s]]top-all  (default: no)[/] " +
+                          "\n[dim]mode: confirm — use /ssh mode full for connection-scoped approval[/]\n";
                 SpectreWidgets.WriteMarkup(_console, promptMarkup);
             },
             allowed,
@@ -663,11 +920,12 @@ internal sealed class SshAuthorizationGate
     private static bool TryGetValidatedRemotePath(
         IReadOnlyDictionary<string, object?> args,
         out string? path,
-        out string? error)
+        out string? error,
+        string key = "path")
     {
         path = null;
         error = null;
-        if (!TryGetStrictString(args, "path", out var raw) || string.IsNullOrWhiteSpace(raw))
+        if (!TryGetStrictString(args, key, out var raw) || string.IsNullOrWhiteSpace(raw))
         {
             error = "Remote path cannot be empty.";
             return false;
@@ -680,6 +938,39 @@ internal sealed class SshAuthorizationGate
         // Preserve POSIX leading/trailing filename spaces (do not .Trim()!).
         path = raw;
         return true;
+    }
+
+    private static (string Dir, string Name) SplitRemoteDirAndName(string remotePath)
+    {
+        var idx = remotePath.LastIndexOf('/');
+        if (idx < 0)
+            return (".", remotePath);
+        if (idx == 0)
+            return ("/", remotePath[1..]);
+        return (remotePath[..idx], remotePath[(idx + 1)..]);
+    }
+
+    private static bool TryGetStrictBool(IReadOnlyDictionary<string, object?> args, string key, out bool value)
+    {
+        value = false;
+        if (!args.TryGetValue(key, out var obj) || obj is null)
+            return true;
+        switch (obj)
+        {
+            case bool b:
+                value = b;
+                return true;
+            case System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.Null:
+                return true;
+            case System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.True:
+                value = true;
+                return true;
+            case System.Text.Json.JsonElement je when je.ValueKind == System.Text.Json.JsonValueKind.False:
+                value = false;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryGetStrictString(IReadOnlyDictionary<string, object?> args, string key, out string? value)

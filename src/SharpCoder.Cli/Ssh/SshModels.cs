@@ -54,6 +54,8 @@ internal enum SshOperationSideEffect
     ReadOnly,
     RemoteExec,
     RemoteWrite,
+    RemoteUpload,
+    LocalDownload,
 }
 
 /// <summary>Approved write intent for <c>ssh_write_file</c> and <c>ssh_edit_file</c>.</summary>
@@ -186,3 +188,12 @@ internal sealed record SshStatusBarInfo(
     SshAccessMode Mode,
     bool RemoteOnlyProfile,
     SshConnectionState State);
+
+/// <summary>Metadata for the workspace synced onto the active SSH generation via <c>/ssh push</c>.</summary>
+internal sealed record SshSyncedWorkspace(
+    string LocalRepoRoot,
+    string RemoteDir,
+    string WorkspaceId,
+    string BaseCommitSha,
+    DateTimeOffset PushedAtUtc,
+    bool IncludedDirtyChanges);
