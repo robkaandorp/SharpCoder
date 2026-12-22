@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - **Model catalog & CLI integration (`ProviderModelCatalog`, `ProviderModelInfo`, `ModelListFormatter`, `ModelPickerModel`, `ModelCommandHandler`, `AgentFactory`, `StartupErrorHints`):** fetches `GET /v1/models` using an atomic `(apiKey, endpoint)` cache snapshot with generation-guarded publication and lone-surrogate-safe JSON decoding, uses case-sensitive ordinal matching for Mistral model IDs (with case-insensitive `Closest` suggestions), resolves empty `mistral/` suffixes consistently across startup validation, `/model`, and metadata display, maps `max_context_length`, capabilities, and `reasoning_efforts[]`, marks deprecated entries and secondary mutual aliases as `Hidden = true` for display only (default `/models mistral` and flat picker show canonical entries; `/models mistral all` and `Tab` reveal aliases while keeping every ID valid in `/model <id>`), avoids redundant refresh fetches for list-complete providers, and adds `MISTRAL_API_URL`/`MISTRAL_API_KEY` startup error hints and CLI help text.
   - **Core overflow detection (`ContextCompactor.IsContextOverflowError`):** matches Mistral's `"invalid_request_prompt_too_long"` machine error type.
 
+### Changed
+
+- **Environment-free model parsing & parallel-safe CLI unit tests:** added `ChatClientFactory.ParseProviderAndModel(string? modelOverride, string? defaultProvider)` (pure overload that never reads `LLM_PROVIDER`) and `IModelCatalog.ParseProviderAndModel` in `SharpCoder.Cli` (`ProviderModelCatalogClient` reads `LLM_PROVIDER` in production, `NullModelCatalog` defaults to `"copilot"`, and `FakeModelCatalog` exposes a per-instance `DefaultProvider`), decoupling `ModelCommandHandler`, `AgentFactory`, and CLI unit tests from process-global `LLM_PROVIDER` mutations so they run fully in parallel.
+- **Dependencies & security:** upgraded NuGet packages to latest stable versions — `Microsoft.Extensions.AI`, `Microsoft.Extensions.AI.OpenAI`, and `Microsoft.Extensions.Http.Resilience` `11.1.0` (`Polly.Core 8.7.0`), `OllamaSharp 5.5.7`, `Markdig 1.8.0`, `YamlDotNet 18.1.2` (resolving high-severity advisory `GHSA-r5w3-c3gf-w53h`), `Microsoft.NET.Test.Sdk 18.13.0`, `xunit.v3 4.0.4`, and `xunit.runner.visualstudio 4.0.2`.
+
 ## [0.28.0] — 2026-12-15
 
 ### Added

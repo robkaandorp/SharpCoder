@@ -59,7 +59,13 @@ exposes the lookup. GitHub Enterprise (`*.ghe.com`) is not supported.
 
 - Copilot, both Ollama providers, and Mistral use a resilience pipeline with up to three
   exponential-backoff retries and a 20-minute pipeline timeout. For Mistral,
-  the OpenAI SDK's own retry policy is disabled so Polly is the single retry owner.
+  the OpenAI SDK's own retry policy is disabled so Polly owns pre-response HTTP
+  retries and `MistralResponsesChatClient` separately retries transient post-200
+  SSE stream interruptions (up to 3 retries with exponential backoff) before any
+  visible output is yielded; `ChatClientFactory.DefaultMistralApiEndpoint` exposes
+  the default `https://api.mistral.ai` origin, and
+  `ChatClientFactory.ParseProviderAndModel(modelOverride, defaultProvider)` provides
+  a pure, environment-independent parsing overload.
 - Reasoning effort is mapped at the provider boundary: `extra_high` maps to
   `xhigh` for Copilot and `max` for Ollama and Mistral.
 - Copilot and Mistral request diagnostics are opt-in. Use

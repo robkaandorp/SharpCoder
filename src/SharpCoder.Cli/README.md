@@ -1,6 +1,6 @@
 # SharpCoder.Cli
 
-`sharpcoder` is the terminal front-end for [SharpCoder](https://www.nuget.org/packages/SharpCoder/), an autonomous coding-agent loop built on `Microsoft.Extensions.AI`. It streams responses live, renders tool calls inline, reports per-turn and cumulative token/tool usage, automatically resumes a managed session for the current workdir, and works with the providers shipped in [SharpCoder.Providers](https://www.nuget.org/packages/SharpCoder.Providers/) (GitHub Copilot, Ollama).
+`sharpcoder` is the terminal front-end for [SharpCoder](https://www.nuget.org/packages/SharpCoder/), an autonomous coding-agent loop built on `Microsoft.Extensions.AI`. It streams responses live, renders tool calls inline, reports per-turn and cumulative token/tool usage, automatically resumes a managed session for the current workdir, and works with the providers shipped in [SharpCoder.Providers](https://www.nuget.org/packages/SharpCoder.Providers/) (GitHub Copilot, Ollama, Mistral AI).
 
 This is a **.NET tool** package. Install it with `dotnet tool install`, not `dotnet add package` — the latter is for the `SharpCoder` library.
 
