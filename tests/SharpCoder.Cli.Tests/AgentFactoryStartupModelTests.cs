@@ -10,23 +10,19 @@ namespace SharpCoder.Cli.Tests;
 /// container sandbox and the client, the 5 s deadline, warnings that never stop startup, errors that do,
 /// and the hint and exit code the CLI derives from them. Uses a fake catalog: no network.
 /// </summary>
-[Collection("StatusBarEnvMutation")]
 public class AgentFactoryStartupModelTests : IDisposable
 {
     private readonly TimeSpan _savedTimeout = AgentFactory.StartupFetchTimeout;
-    private readonly string? _savedProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
     private readonly string _workDir = Path.Combine(Path.GetTempPath(), "sharpcoder-startup-" + Guid.NewGuid().ToString("N"));
 
     public AgentFactoryStartupModelTests()
     {
         Directory.CreateDirectory(_workDir);
-        Environment.SetEnvironmentVariable("LLM_PROVIDER", null);
     }
 
     public void Dispose()
     {
         AgentFactory.StartupFetchTimeout = _savedTimeout;
-        Environment.SetEnvironmentVariable("LLM_PROVIDER", _savedProvider);
         try { Directory.Delete(_workDir, recursive: true); } catch (IOException) { }
     }
 
@@ -266,10 +262,10 @@ public class AgentFactoryStartupModelTests : IDisposable
     }
 
     [Fact]
-    public async Task NoModelConfigured_ChecksTheEffectiveDefault_FromTheProviderEnvironment()
+    public async Task NoModelConfigured_ChecksTheEffectiveDefault_FromTheCatalogDefaultProvider()
     {
-        Environment.SetEnvironmentVariable("LLM_PROVIDER", "ollama-local");
         var rig = new Rig();
+        rig.Catalog.DefaultProvider = "ollama-local";
         rig.Catalog.Defaults["ollama-local"] = "llama3";
         rig.Catalog.Lists["ollama-local"] = [Chat("qwen3:8b")];
 

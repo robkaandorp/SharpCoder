@@ -33,7 +33,7 @@ public class ModelListCommandTests
             Ui = new ConsoleUi { RenderConsole = Console, StatusErrorWriter = Diagnostics };
             // Only the active provider is "set up" unless a test adds more; a bare /models lists the configured ones.
             Catalog.Configured.Clear();
-            Catalog.Configured.Add(ChatClientFactory.ParseProviderAndModel(model).provider);
+            Catalog.Configured.Add(Catalog.ParseProviderAndModel(model).Provider);
             Settings = new RuntimeModelSettings(new CliOptions { Model = model, ReasoningEffort = reasoning });
             Handler = new ModelCommandHandler(
                 Ui,

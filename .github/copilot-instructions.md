@@ -443,6 +443,17 @@ description in sync; never expose a model-controlled bypass.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
+  **Keep unit tests isolated from the outside environment and parallel-safe:**
+  unit tests must never depend on inherited shell environment variables (such as
+  `LLM_PROVIDER`, provider keys/URLs, or user home paths) or mutate shared
+  process-global state (`Environment.SetEnvironmentVariable`, static caches,
+  `Console.SetError`). Prefer injecting pure seams and explicit overloads (for
+  example `IModelCatalog.ParseProviderAndModel` / `FakeModelCatalog.DefaultProvider`
+  and `ChatClientFactory.ParseProviderAndModel(modelOverride, defaultProvider)`)
+  so unit tests cannot interfere with each other and run fully in parallel;
+  reserve serialized env-mutation collections (`[Collection("EnvVarMutation")]` /
+  `[Collection("StatusBarEnvMutation")]`) strictly for dedicated environment-precedence
+  or integration tests.
   Run `dotnet test --configuration Release` for the live pass count across core,
   provider, and CLI suites (six-RID release validation cross-publishes all six
   RIDs and runs native binary smoke tests on `linux-x64`).

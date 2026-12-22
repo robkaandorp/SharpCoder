@@ -236,6 +236,23 @@ public sealed class ChatClientFactoryReasoningTests
         Assert.Equal("copilot", provider);
         Assert.Equal("claude-sonnet-4.6", model);
     }
+
+    [Theory]
+    [InlineData("gpt-5.2", "mistral", "mistral", "gpt-5.2")]
+    [InlineData("gpt-5.2", "OLLAMA-LOCAL", "ollama-local", "gpt-5.2")]
+    [InlineData("gpt-5.2", null, "copilot", "gpt-5.2")]
+    [InlineData("gpt-5.2", "   ", "copilot", "gpt-5.2")]
+    [InlineData("mistral/mistral-5-flash", "ollama-local", "mistral", "mistral-5-flash")]
+    [InlineData(null, "mistral", "mistral", null)]
+    [InlineData("", "ollama-cloud", "ollama-cloud", null)]
+    public void ParseProviderAndModel_ExplicitDefaultProvider_IsPureAndIgnoresEnvironment(
+        string? input, string? defaultProvider, string expectedProvider, string? expectedModel)
+    {
+        var (provider, model) = ChatClientFactory.ParseProviderAndModel(input, defaultProvider);
+
+        Assert.Equal(expectedProvider, provider);
+        Assert.Equal(expectedModel, model);
+    }
 }
 
 /// <summary>

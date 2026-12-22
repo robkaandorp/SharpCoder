@@ -56,7 +56,8 @@ public class RuntimeModelSettingsTests
     private static AgentFactory CreateFactory(
         CliOptions options,
         List<TrackingClient> clients,
-        Func<string?, bool>? failFor = null) => new(
+        Func<string?, bool>? failFor = null,
+        IModelCatalog? modelCatalog = null) => new(
             options,
             new ConsoleUi(),
             new EnvironmentDigest((_, _, _, _) => null),
@@ -67,7 +68,8 @@ public class RuntimeModelSettingsTests
                 var client = new TrackingClient(model ?? "default");
                 clients.Add(client);
                 return client;
-            });
+            },
+            modelCatalog: modelCatalog);
 
     [Fact]
     public void Constructor_PublishesStartupValues()
@@ -178,24 +180,17 @@ public class RuntimeModelSettingsTests
     [Fact]
     public async Task SwitchModelAsync_BareNameUnderCurrentProvider_IsANoOp()
     {
-        var originalProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
-        try
-        {
-            Environment.SetEnvironmentVariable("LLM_PROVIDER", "ollama-local");
-            var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "ollama-local/a", "task"])!;
-            var clients = new List<TrackingClient>();
-            await using var factory = CreateFactory(options, clients);
-            var (first, _) = await factory.CreateAsync();
+        var options = CliOptions.Parse(["run", "--no-env-context", "--no-web-tools", "--model", "ollama-local/a", "task"])!;
+        var clients = new List<TrackingClient>();
+        var catalog = new FakeModelCatalog { DefaultProvider = "ollama-local" };
+        catalog.Lists["ollama-local"] = [FakeModelCatalog.Chat("a")];
+        await using var factory = CreateFactory(options, clients, modelCatalog: catalog);
+        var (first, _) = await factory.CreateAsync();
 
-            Assert.False(await factory.SwitchModelAsync("a", TestContext.Current.CancellationToken));
-            Assert.Same(first, factory.Agent);
-            Assert.False(clients[0].Disposed);
-            Assert.True(clients[1].Disposed);
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("LLM_PROVIDER", originalProvider);
-        }
+        Assert.False(await factory.SwitchModelAsync("a", TestContext.Current.CancellationToken));
+        Assert.Same(first, factory.Agent);
+        Assert.False(clients[0].Disposed);
+        Assert.True(clients[1].Disposed);
     }
 
     [Theory]
@@ -205,16 +200,7 @@ public class RuntimeModelSettingsTests
     [InlineData(null, null, true)]
     public void IsSameModel_ComparesProviderAndModelId(string? active, string? requested, bool expected)
     {
-        var originalProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER");
-        try
-        {
-            Environment.SetEnvironmentVariable("LLM_PROVIDER", "ollama-local");
-            Assert.Equal(expected, AgentFactory.IsSameModel(active, requested));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("LLM_PROVIDER", originalProvider);
-        }
+        Assert.Equal(expected, AgentFactory.IsSameModel(active, requested, defaultProvider: "ollama-local"));
     }
 
     [Fact]

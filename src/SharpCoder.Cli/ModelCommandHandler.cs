@@ -543,7 +543,7 @@ internal sealed class ModelCommandHandler(
     /// </summary>
     private async Task<bool> ValidateRequestedModelAsync(string requested, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requested);
         var effective = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(effective))
             return true;
@@ -591,7 +591,7 @@ internal sealed class ModelCommandHandler(
     /// <summary>After a switch: reasoning checks for the new model, then the context-window hint.</summary>
     private async Task ShowModelNoticesAsync(string requested, bool switched, bool reasoningGiven, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requested);
         var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
             return;
@@ -619,8 +619,8 @@ internal sealed class ModelCommandHandler(
     /// <summary>Checks <paramref name="level"/> against the active model for <c>/reasoning</c>.</summary>
     private async Task ShowReasoningNoticeAsync(string? displayModel, ReasoningEffort? level, bool stranded, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(displayModel);
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(displayModel);
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
             return;
 
@@ -664,7 +664,7 @@ internal sealed class ModelCommandHandler(
     /// <summary>The provider and model id of the active model (the provider default model when none is named).</summary>
     private (string Provider, string? Model) ActiveProviderAndModel()
     {
-        var (provider, model) = ChatClientFactory.ParseProviderAndModel(_settings.Current.DisplayModel);
+        var (provider, model) = _catalog.ParseProviderAndModel(_settings.Current.DisplayModel);
         return (provider, string.IsNullOrWhiteSpace(model) ? _catalog.GetDefaultModel(provider) : model);
     }
 

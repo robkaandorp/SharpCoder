@@ -10,6 +10,9 @@ namespace SharpCoder.Cli;
 /// </summary>
 internal interface IModelCatalog
 {
+    /// <summary>Extracts the provider and optional model id using the catalog's default provider when no recognized prefix is given.</summary>
+    (string Provider, string? Model) ParseProviderAndModel(string? modelOverride);
+
     /// <summary>Whether a list request can be made: the provider has a list and its credentials are present.</summary>
     bool CanList(string? provider);
 
@@ -40,6 +43,9 @@ internal sealed class ProviderModelCatalogClient : IModelCatalog
 {
     public static ProviderModelCatalogClient Instance { get; } = new();
 
+    public (string Provider, string? Model) ParseProviderAndModel(string? modelOverride)
+        => ChatClientFactory.ParseProviderAndModel(modelOverride);
+
     public bool CanList(string? provider) => ChatClientFactory.CanListModels(provider);
 
     public bool IsConfigured(string? provider) => ChatClientFactory.IsProviderConfigured(provider);
@@ -67,6 +73,9 @@ internal sealed class ProviderModelCatalogClient : IModelCatalog
 internal sealed class NullModelCatalog : IModelCatalog
 {
     public static NullModelCatalog Instance { get; } = new();
+
+    public (string Provider, string? Model) ParseProviderAndModel(string? modelOverride)
+        => ChatClientFactory.ParseProviderAndModel(modelOverride, defaultProvider: "copilot");
 
     public bool CanList(string? provider) => false;
 

@@ -509,15 +509,28 @@ public static class ChatClientFactory
     /// <param name="modelOverride">Optional provider/model string; only recognized provider prefixes before the first slash are extracted.</param>
     /// <returns>The selected provider and model, using <c>LLM_PROVIDER</c> (or <c>copilot</c>) when no recognized prefix is supplied.</returns>
     public static (string provider, string? model) ParseProviderAndModel(string? modelOverride)
+        => ParseProviderAndModel(modelOverride, Environment.GetEnvironmentVariable("LLM_PROVIDER"));
+
+    /// <summary>
+    /// Extracts an optional provider prefix from <paramref name="modelOverride"/> using an explicit
+    /// <paramref name="defaultProvider"/> (or <c>copilot</c> when <paramref name="defaultProvider"/> is
+    /// null or whitespace) instead of reading the <c>LLM_PROVIDER</c> environment variable.
+    /// </summary>
+    /// <param name="modelOverride">Optional provider/model string; only recognized provider prefixes before the first slash are extracted.</param>
+    /// <param name="defaultProvider">Default provider to use when <paramref name="modelOverride"/> has no recognized prefix; defaults to <c>copilot</c> when null or whitespace.</param>
+    /// <returns>The selected provider and model.</returns>
+    public static (string provider, string? model) ParseProviderAndModel(string? modelOverride, string? defaultProvider)
     {
-        var defaultProvider = Environment.GetEnvironmentVariable("LLM_PROVIDER")?.ToLowerInvariant() ?? "copilot";
+        var resolvedDefault = string.IsNullOrWhiteSpace(defaultProvider)
+            ? "copilot"
+            : defaultProvider.Trim().ToLowerInvariant();
 
         if (string.IsNullOrEmpty(modelOverride))
-            return (defaultProvider, null);
+            return (resolvedDefault, null);
 
         var slashIndex = modelOverride.IndexOf('/');
         if (slashIndex <= 0)
-            return (defaultProvider, modelOverride);
+            return (resolvedDefault, modelOverride);
 
         var prefix = modelOverride.Substring(0, slashIndex).ToLowerInvariant();
 
@@ -525,7 +538,7 @@ public static class ChatClientFactory
         if (prefix is "copilot" or "ollama-cloud" or "ollama-local" or "mistral")
             return (prefix, modelOverride.Substring(slashIndex + 1));
 
-        return (defaultProvider, modelOverride);
+        return (resolvedDefault, modelOverride);
     }
 
     /// <summary>

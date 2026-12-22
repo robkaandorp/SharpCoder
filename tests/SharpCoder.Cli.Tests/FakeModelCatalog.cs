@@ -37,6 +37,9 @@ internal sealed class FakeModelCatalog : IModelCatalog
 
     public string? LocalEndpoint { get; set; } = "http://localhost:11434";
 
+    /// <summary>Default provider used when a model string carries no recognized provider prefix (never reads process env).</summary>
+    public string DefaultProvider { get; set; } = "copilot";
+
     public Dictionary<string, CopilotEndpointKind> EndpointKinds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>When set, the list call never completes unless the token is cancelled.</summary>
@@ -50,6 +53,9 @@ internal sealed class FakeModelCatalog : IModelCatalog
     public IReadOnlyList<string> Calls => _calls;
 
     public int ListCalls => _calls.Count(c => c.StartsWith("list:", StringComparison.Ordinal));
+
+    public (string Provider, string? Model) ParseProviderAndModel(string? modelOverride)
+        => ChatClientFactory.ParseProviderAndModel(modelOverride, DefaultProvider);
 
     public bool CanList(string? provider) => provider is not null && Credentialed.Contains(provider);
 
