@@ -18,7 +18,7 @@ public sealed class ProviderModelCatalogTests : IDisposable
     private const string Token = "gho_catalog_test_token";
     private const string Account = "https://api.business.githubcopilot.com";
 
-    private static readonly string[] EnvNames = ["GH_TOKEN", "GITHUB_TOKEN", "OLLAMA_API_KEY", "OLLAMA_URL", "LLM_PROVIDER"];
+    private static readonly string[] EnvNames = ["GH_TOKEN", "GITHUB_TOKEN", "OLLAMA_API_KEY", "OLLAMA_URL", "MISTRAL_API_KEY", "MISTRAL_API_URL", "LLM_PROVIDER"];
 
     private readonly Dictionary<string, string?> _savedEnv = EnvNames.ToDictionary(n => n, Environment.GetEnvironmentVariable);
     private readonly HttpMessageHandler? _savedLookup = CopilotEndpointDiscovery.LookupHandler;
@@ -755,6 +755,290 @@ public sealed class ProviderModelCatalogTests : IDisposable
         Assert.False(model.Hidden);
         Assert.True(model.IsChat);
         Assert.Equal(ReasoningReporting.Unknown, model.ReasoningInfo.Reporting);
+    }
+
+    // ── Mistral: catalog, canonicalization, reasoning & cache isolation ─────
+
+    [Fact]
+    public void Mistral_CanList_IsConfigured_DescribeEndpoint_RespectEnvAndNeverThrow()
+    {
+        Assert.False(ChatClientFactory.CanListModels("mistral"));
+        Assert.False(ChatClientFactory.IsProviderConfigured("mistral"));
+        Assert.Equal("https://api.mistral.ai", ChatClientFactory.DescribeModelListEndpoint("mistral"));
+
+        Environment.SetEnvironmentVariable("MISTRAL_API_URL", "http://evil.example");
+        Assert.Null(ChatClientFactory.DescribeModelListEndpoint("mistral"));
+        Assert.False(ChatClientFactory.CanListModels("mistral"));
+
+        Environment.SetEnvironmentVariable("MISTRAL_API_KEY", "ms_test_key");
+        Assert.True(ChatClientFactory.CanListModels("mistral"));
+        Assert.True(ChatClientFactory.IsProviderConfigured("mistral"));
+
+        Environment.SetEnvironmentVariable("MISTRAL_API_URL", "https://api.eu.mistral.ai/v1/");
+        Assert.Equal("https://api.eu.mistral.ai", ChatClientFactory.DescribeModelListEndpoint("mistral"));
+    }
+
+    [Fact]
+    public async Task Mistral_List_CacheKeyIsolatesKeyAndRegion_SharesNormalizedRegion_AndGetDoesNotCallShow()
+    {
+        Environment.SetEnvironmentVariable("MISTRAL_API_KEY", "ms_key_1");
+        Environment.SetEnvironmentVariable("MISTRAL_API_URL", "https://api.eu.mistral.ai");
+
+        var handler = new Responder(_ => Json("""
+            {
+              "data": [
+                {
+                  "id": "mistral-5-flash",
+                  "name": "mistral-5-flash",
+                  "max_context_length": 1000000,
+                  "owned_by": "mistralai",
+                  "capabilities": { "completion_chat": true, "function_calling": true, "vision": true, "reasoning": true },
+                  "reasoning_efforts": ["low", "high", "max"],
+                  "aliases": []
+                }
+              ]
+            }
+            """));
+        ProviderModelCatalog.Handler = handler;
+
+        var first = await ChatClientFactory.ListModelsAsync("mistral", cancellationToken: Ct);
+        Assert.Single(first);
+        Assert.Equal(1, handler.Count);
+        Assert.Equal("https://api.eu.mistral.ai/v1/models", handler.Requests[0].Uri);
+
+        // Equivalent URL spelling shares the same cache entry.
+        Environment.SetEnvironmentVariable("MISTRAL_API_URL", "https://api.eu.mistral.ai/v1/");
+        await ChatClientFactory.ListModelsAsync("mistral", cancellationToken: Ct);
+        Assert.Equal(1, handler.Count);
+
+        // GetAsync returns directly without hitting Ollama's /api/show.
+        var info = await ChatClientFactory.GetModelAsync("mistral", "mistral-5-flash", cancellationToken: Ct);
+        Assert.NotNull(info);
+        Assert.Equal(1, handler.Count);
+        Assert.Equal(1_000_000, info!.ContextWindowTokens);
+        Assert.Null(info.Vendor);
+
+        // Different region misses cache and hits new endpoint.
+        Environment.SetEnvironmentVariable("MISTRAL_API_URL", "https://api.us.mistral.ai");
+        await ChatClientFactory.ListModelsAsync("mistral", cancellationToken: Ct);
+        Assert.Equal(2, handler.Count);
+        Assert.Equal("https://api.us.mistral.ai/v1/models", handler.Requests[1].Uri);
+
+        // Different key misses cache.
+        Environment.SetEnvironmentVariable("MISTRAL_API_KEY", "ms_key_2");
+        await ChatClientFactory.ListModelsAsync("mistral", cancellationToken: Ct);
+        Assert.Equal(3, handler.Count);
+    }
+
+    [Fact]
+    public void Mistral_Parse_MapsCapabilities_Reasoning_Deprecation_MissingCaps_AndCanonicalizesMutualAliases()
+    {
+        var json = """
+            {
+              "data": [
+                {
+                  "id": "mistral-large-4-0",
+                  "name": "mistral-large-4-0",
+                  "billing_model_name": "mistral-large-4-0",
+                  "max_context_length": 1000000,
+                  "capabilities": { "completion_chat": true, "function_calling": true, "reasoning": true },
+                  "reasoning_efforts": ["low", "medium", "high", "bad token!"],
+                  "aliases": ["mistral-large-latest"]
+                },
+                {
+                  "id": "mistral-large-latest",
+                  "name": "mistral-large-4-0",
+                  "billing_model_name": "mistral-large-4-0",
+                  "max_context_length": 1000000,
+                  "capabilities": { "completion_chat": true, "function_calling": true, "reasoning": true },
+                  "reasoning_efforts": ["low", "medium", "high"],
+                  "aliases": ["mistral-large-4-0"]
+                },
+                {
+                  "id": "mistral-5-flash",
+                  "name": "mistral-5-flash",
+                  "billing_model_name": "mistral-5-flash",
+                  "max_context_length": 1000000,
+                  "capabilities": { "completion_chat": true, "function_calling": true, "vision": true, "reasoning": true },
+                  "reasoning_efforts": ["low", "high", "max"],
+                  "aliases": ["mistral-5-flash-2603"]
+                },
+                {
+                  "id": "mistral-5-flash-2603",
+                  "name": "mistral-5-flash",
+                  "billing_model_name": "mistral-5-flash",
+                  "max_context_length": 1000000,
+                  "capabilities": { "completion_chat": true, "function_calling": true, "vision": true, "reasoning": true },
+                  "reasoning_efforts": ["low", "high", "max"],
+                  "aliases": ["mistral-5-flash"]
+                },
+                {
+                  "id": "mistral-small-latest",
+                  "name": "mistral-small-latest",
+                  "max_context_length": 128000,
+                  "capabilities": { "completion_chat": true, "function_calling": true, "reasoning": true },
+                  "reasoning_efforts": ["none", "high"],
+                  "aliases": []
+                },
+                {
+                  "id": "mistral-embed",
+                  "name": "mistral-embed",
+                  "capabilities": { "completion_chat": false, "embedding": true }
+                },
+                {
+                  "id": "mistral-old",
+                  "name": "mistral-old",
+                  "deprecation": "2026-01-01T00:00:00Z",
+                  "capabilities": { "completion_chat": true },
+                  "aliases": ["one-way-target"]
+                },
+                {
+                  "id": "one-way-target",
+                  "name": "one-way-target",
+                  "capabilities": { "completion_chat": true },
+                  "aliases": ["mistral-old", "asymmetric-target"]
+                },
+                {
+                  "id": "asymmetric-target",
+                  "name": "asymmetric-target",
+                  "capabilities": { "completion_chat": true },
+                  "aliases": []
+                },
+                {
+                  "id": "no-caps-model",
+                  "name": "no-caps-model"
+                },
+                {
+                  "id": "mistral-5-flash",
+                  "name": "exact-duplicate-dropped"
+                },
+                {
+                  "id": "MISTRAL-5-FLASH",
+                  "name": "case-distinct-preserved"
+                }
+              ]
+            }
+            """;
+
+        var models = ProviderModelCatalog.ParseMistral(json);
+
+        // Exact duplicate dropped; case-distinct ID preserved; provider order preserved.
+        Assert.Equal("mistral-large-4-0", models[0].Id);
+        Assert.Equal("mistral-large-latest", models[1].Id);
+        Assert.Equal(1, models.Count(m => m.Id == "mistral-5-flash"));
+        Assert.Contains(models, m => m.Id == "MISTRAL-5-FLASH");
+
+        // Canonicalization: -latest wins over shadowed mistral-large-4-0; mistral-5-flash wins over dated sibling.
+        Assert.True(models.Single(m => m.Id == "mistral-large-4-0").Hidden);
+        Assert.False(models.Single(m => m.Id == "mistral-large-latest").Hidden);
+        Assert.False(models.Single(m => m.Id == "mistral-5-flash").Hidden);
+        Assert.True(models.Single(m => m.Id == "mistral-5-flash-2603").Hidden);
+
+        // Deprecated is hidden and does not bridge; one-way/asymmetric links stay visible.
+        Assert.True(models.Single(m => m.Id == "mistral-old").Hidden);
+        Assert.False(models.Single(m => m.Id == "one-way-target").Hidden);
+        Assert.False(models.Single(m => m.Id == "asymmetric-target").Hidden);
+
+        // Non-chat and missing capabilities.
+        var embed = models.Single(m => m.Id == "mistral-embed");
+        Assert.False(embed.IsChat);
+        Assert.Equal("embedding", embed.Type);
+
+        var noCaps = models.Single(m => m.Id == "no-caps-model");
+        Assert.Null(noCaps.Type);
+        Assert.True(noCaps.IsChat);
+
+        // Invalid reasoning token rejected rather than sanitized into fake value.
+        var large = models.Single(m => m.Id == "mistral-large-4-0");
+        Assert.Equal(["low", "medium", "high"], large.ReasoningInfo.Values);
+
+        // All exact IDs remain findable even when Hidden = true; wrong-case lookup misses for Mistral.
+        Assert.NotNull(ProviderModelInfo.Find(models, "mistral", "mistral-large-4-0"));
+        Assert.NotNull(ProviderModelInfo.Find(models, "mistral", "mistral-5-flash-2603"));
+        Assert.Null(ProviderModelInfo.Find(models, "mistral", "MISTRAL-SMALL-LATEST"));
+
+        // Reasoning checks including ExtraHigh -> "max" mapping.
+        var flash = models.Single(m => m.Id == "mistral-5-flash");
+        var small = models.Single(m => m.Id == "mistral-small-latest");
+        Assert.Equal(ReasoningCheckKind.Supported, ChatClientFactory.CheckReasoning("mistral", flash, ReasoningEffort.ExtraHigh).Kind);
+        Assert.Equal("max", ChatClientFactory.CheckReasoning("mistral", flash, ReasoningEffort.ExtraHigh).WireValue);
+        Assert.Equal(ReasoningCheckKind.Unsupported, ChatClientFactory.CheckReasoning("mistral", flash, ReasoningEffort.None).Kind);
+        Assert.Equal(ReasoningCheckKind.Unsupported, ChatClientFactory.CheckReasoning("mistral", large, ReasoningEffort.ExtraHigh).Kind);
+        Assert.Equal(ReasoningCheckKind.Supported, ChatClientFactory.CheckReasoning("mistral", small, ReasoningEffort.None).Kind);
+    }
+
+    [Fact]
+    public void Mistral_Parse_CanonicalizationIsPermutationInvariant()
+    {
+        var items = new[]
+        {
+            """{"id":"mistral-medium-2508","name":"mistral-medium-latest","billing_model_name":"mistral-medium-2508","capabilities":{"completion_chat":true},"aliases":["mistral-medium-latest","mistral-medium"]}""",
+            """{"id":"mistral-medium-latest","name":"mistral-medium-latest","billing_model_name":"mistral-medium-2508","capabilities":{"completion_chat":true},"aliases":["mistral-medium-2508","mistral-medium"]}""",
+            """{"id":"mistral-medium","name":"mistral-medium-latest","billing_model_name":"mistral-medium-2508","capabilities":{"completion_chat":true},"aliases":["mistral-medium-latest","mistral-medium-2508"]}""",
+        };
+
+        var forward = ProviderModelCatalog.ParseMistral($$"""{"data":[{{string.Join(',', items)}}]}""");
+        var reversed = ProviderModelCatalog.ParseMistral($$"""{"data":[{{string.Join(',', items.Reverse())}}]}""");
+
+        Assert.Equal("mistral-medium-latest", forward.Single(m => !m.Hidden).Id);
+        Assert.Equal("mistral-medium-latest", reversed.Single(m => !m.Hidden).Id);
+    }
+
+    [Fact]
+    public void Mistral_Parse_MalformedLoneSurrogateInOneRow_DoesNotDiscardValidRows()
+    {
+        var json = """
+            {
+              "data": [
+                { "id": "bad-\uD800-id", "name": "broken" },
+                { "id": "valid-with-bad-name", "name": "broken-\uD800-name", "capabilities": { "completion_chat": true } },
+                { "id": "mistral-5-flash", "name": "mistral-5-flash", "capabilities": { "completion_chat": true } }
+              ]
+            }
+            """;
+
+        var models = ProviderModelCatalog.ParseMistral(json);
+
+        Assert.Equal(2, models.Count);
+        Assert.Equal("valid-with-bad-name", models[0].Id);
+        Assert.Null(models[0].DisplayName);
+        Assert.Equal("mistral-5-flash", models[1].Id);
+    }
+
+    [Fact]
+    public async Task Mistral_List_SlowCacheMissDoesNotOverwriteNewerRefresh()
+    {
+        Environment.SetEnvironmentVariable("MISTRAL_API_KEY", "ms_race_key");
+
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var call = 0;
+
+        ProviderModelCatalog.Handler = new Responder(async (_, ct) =>
+        {
+            var n = Interlocked.Increment(ref call);
+            if (n == 1)
+            {
+                firstStarted.TrySetResult();
+                await releaseFirst.Task.WaitAsync(ct);
+                return Json("""{"data":[{"id":"stale-model","capabilities":{"completion_chat":true}}]}""");
+            }
+
+            return Json("""{"data":[{"id":"fresh-model","capabilities":{"completion_chat":true}}]}""");
+        });
+
+        var slowMissTask = ChatClientFactory.ListModelsAsync("mistral", refresh: false, cancellationToken: Ct);
+        await firstStarted.Task.WaitAsync(Ct);
+
+        var refreshResult = await ChatClientFactory.ListModelsAsync("mistral", refresh: true, cancellationToken: Ct);
+        Assert.Equal("fresh-model", Assert.Single(refreshResult).Id);
+
+        releaseFirst.TrySetResult();
+        await slowMissTask;
+
+        // Cached entry must still hold the newer refresh, not the stale slow response.
+        var cached = await ChatClientFactory.ListModelsAsync("mistral", refresh: false, cancellationToken: Ct);
+        Assert.Equal("fresh-model", Assert.Single(cached).Id);
     }
 
     // ── Test doubles ────────────────────────────────────────────────────────

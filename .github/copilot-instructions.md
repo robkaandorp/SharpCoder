@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-3,216 passed, 0 failed, 0 skipped (1,130 core, 587 provider, 1,499 CLI). To run a targeted class:
+3,335 passed, 0 failed, 0 skipped (1,133 core, 697 provider, 1,505 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -267,7 +267,7 @@ description in sync; never expose a model-controlled bypass.
   of the immutable `CliOptions`. `/model` goes through `AgentFactory.SwitchModelAsync`, which
   builds the new `IChatClient` first (provider prefix + credential validation), then rebuilds
   `CodingAgent` over the same `AgentOptions` and disposes the previous client; the model name
-  is validated against the provider's list for Copilot and Ollama (see the model-list bullet
+  is validated against the provider's list for Copilot, Ollama and Mistral (see the model-list bullet
   below) and accepted as given otherwise; `AgentFactory.IsSameModel` compares the
   request with the active model by provider and model id, so an equivalent spelling is a
   no-op that keeps the existing client. Once `SwitchModelAsync` returns the change is
@@ -288,9 +288,16 @@ description in sync; never expose a model-controlled bypass.
   source priority is `repl` > `session` > `cli` > `config` > `default`).
 - **Provider model lists are untrusted, read-only data:** `ChatClientFactory.ListModelsAsync`/
   `GetModelAsync`/`CheckReasoning` (`ProviderModelCatalog`, `ProviderModelInfo`) fetch Copilot
-  `/models` and Ollama `/api/tags` + `/api/show` through their own `HttpClient` (no redirects,
-  10 s deadline, 2 MB cap, defensive parsing, control-character sanitizing, 10-minute cache keyed
-  by a hash of the credential, failures never cached). Never log or return the token. Copilot's
+  `/models`, Ollama `/api/tags` + `/api/show`, and Mistral `/v1/models` through their own `HttpClient`
+  (no redirects, 10 s deadline, 2 MB cap, defensive parsing, control-character sanitizing, 10-minute
+  cache keyed by a hash of the credential — plus normalized regional origin for Mistral — failures
+  never cached). Never log or return the token. Mistral `MISTRAL_API_URL` is strictly allowlisted to
+  official HTTPS ASCII hosts (`api.mistral.ai`, `api.eu.mistral.ai`, `api.us.mistral.ai`) and fails
+  closed; Mistral IDs are matched case-sensitively (`StringComparison.Ordinal`), deprecated/secondary
+  mutual aliases are marked `Hidden = true` for display only, and Mistral `/v1/responses` forces
+  `store: false`, rejects stateful continuations, maps `extra_high`/`xhigh` → `max`, normalizes float
+  timestamps, defers streaming tool calls until a clean terminal event, and separates Polly pre-response
+  HTTP retries from bounded client post-200 SSE retries. Copilot's
   `supported_endpoints` decide `/responses` vs `/chat/completions` only when exactly one is
   listed; otherwise `RequiresResponsesEndpoint` stays the fallback. A bare `/models` lists every
   *configured* provider (`IsProviderConfigured`: token, key or explicit `OLLAMA_URL`; the active
@@ -443,6 +450,17 @@ description in sync; never expose a model-controlled bypass.
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.
+  **Keep unit tests isolated from the outside environment and parallel-safe:**
+  unit tests must never depend on inherited shell environment variables (such as
+  `LLM_PROVIDER`, provider keys/URLs, or user home paths) or mutate shared
+  process-global state (`Environment.SetEnvironmentVariable`, static caches,
+  `Console.SetError`). Prefer injecting pure seams and explicit overloads (for
+  example `IModelCatalog.ParseProviderAndModel` / `FakeModelCatalog.DefaultProvider`
+  and `ChatClientFactory.ParseProviderAndModel(modelOverride, defaultProvider)`)
+  so unit tests cannot interfere with each other and run fully in parallel;
+  reserve serialized env-mutation collections (`[Collection("EnvVarMutation")]` /
+  `[Collection("StatusBarEnvMutation")]`) strictly for dedicated environment-precedence
+  or integration tests.
   Run `dotnet test --configuration Release` for the live pass count across core,
   provider, and CLI suites (six-RID release validation cross-publishes all six
   RIDs and runs native binary smoke tests on `linux-x64`).

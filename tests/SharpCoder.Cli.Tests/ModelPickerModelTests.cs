@@ -74,6 +74,37 @@ public class ModelPickerModelTests
         Assert.DoesNotContain("text-embedding", string.Join(' ', Rows(m)));
     }
 
+    [Fact]
+    public void Mistral_IsFlat_UsesHiddenFilter_AndRevealsAliasesOnTab()
+    {
+        var providers = new List<PickerProvider>
+        {
+            new("mistral",
+            [
+                Chat("mistral-5-flash", context: 1_000_000, reasoning: Levels("low", "high", "max"), vendor: null),
+                Chat("mistral-5-flash-2603", hidden: true, context: 1_000_000, reasoning: Levels("low", "high", "max"), vendor: null),
+                OfType("mistral-embed", "embedding"),
+            ]),
+        };
+
+        var m = Tree("mistral", "mistral-5-flash-2603", providers);
+        Assert.False(m.IsProviderGrouped("mistral"));
+        Assert.Equal(["v mistral", "  mistral-5-flash"], Rows(m));
+        Assert.Equal("1 model, +1 hidden", m.Visible[0].Text);
+
+        m.ToggleShowAll();
+        Assert.Equal(["v mistral", "  mistral-5-flash", "  mistral-5-flash-2603"], Rows(m));
+        Assert.Equal("hidden", m.Visible[2].Note);
+        Assert.True(m.Visible[2].Active);
+
+        var step = new ReasoningStepModel("mistral", providers[0].Models[0], null, ChatClientFactory.CheckReasoning);
+        var xhigh = step.Rows.Single(r => r.Level == ReasoningEffort.ExtraHigh);
+        Assert.Equal(ReasoningCheckKind.Supported, xhigh.Check!.Kind);
+        Assert.Equal("max", xhigh.Check.WireValue);
+        var none = step.Rows.Single(r => r.Level == ReasoningEffort.None);
+        Assert.Equal(ReasoningCheckKind.Unsupported, none.Check!.Kind);
+    }
+
     // ── movement ────────────────────────────────────────────────────────────
 
     [Fact]

@@ -1157,10 +1157,10 @@ public sealed class CopilotErrorFinishReasonTests
             Assert.True(transportCts.IsCancellationRequested);
             var observed = Assert.IsAssignableFrom<OperationCanceledException>(terminal.ObservedFault);
             Assert.True(observed.CancellationToken.IsCancellationRequested);
-            // HttpClient may normalize cancellation to the original caller token. It must
-            // retain the terminal exception, directly or as the cause of that normalization.
+            // HttpClient and Polly may normalize cancellation to the original caller token. They
+            // must retain the terminal exception, directly or in the InnerException chain.
             Assert.Equal(transportCts.Token, caught.CancellationToken);
-            Assert.True(ReferenceEquals(caught, observed) || ReferenceEquals(caught.InnerException, observed));
+            Assert.True(ContainsExceptionInChain(caught, observed));
 
             // Still allocated, never transferred, never retried.
             Assert.Equal(1, terminal.Attempts);
@@ -1177,6 +1177,16 @@ public sealed class CopilotErrorFinishReasonTests
             Assert.True(report.AllStepsRan);
             Assert.Empty(report.JoinExpiries);
         });
+    }
+
+    private static bool ContainsExceptionInChain(Exception? root, Exception target)
+    {
+        for (var current = root; current is not null; current = current.InnerException)
+        {
+            if (ReferenceEquals(current, target))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>

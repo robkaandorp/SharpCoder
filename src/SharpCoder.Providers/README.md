@@ -1,7 +1,7 @@
 # SharpCoder.Providers
 
 `SharpCoder.Providers` supplies the `IChatClient` factory used by SharpCoder. It
-creates clients for GitHub Copilot and Ollama. Keep the
+creates clients for GitHub Copilot, Ollama, and Mistral AI. Keep the
 `SharpCoder` and `SharpCoder.Providers` package versions aligned when using them
 together.
 
@@ -28,7 +28,7 @@ and the remainder, if supplied, is treated as the model identifier.
 
 ## Providers and configuration
 
-Supported prefixes are `copilot`, `ollama-cloud`, and `ollama-local`.
+Supported prefixes are `copilot`, `ollama-cloud`, `ollama-local`, and `mistral`.
 A provider prefix is case-insensitive; only these recognized prefixes before
 `/` select a provider.
 
@@ -37,6 +37,7 @@ A provider prefix is case-insensitive; only these recognized prefixes before
 | `copilot` | A token from `SetTokenProvider`, `GH_TOKEN`, or `GITHUB_TOKEN` | `COPILOT_MODEL`, otherwise `claude-sonnet-4.6` |
 | `ollama-cloud` | Required `OLLAMA_API_KEY` | `OLLAMA_MODEL`, otherwise `gpt-oss:120b` |
 | `ollama-local` | `OLLAMA_URL` (otherwise `http://localhost:11434`) | `OLLAMA_MODEL`, otherwise `llama3` |
+| `mistral` | Required `MISTRAL_API_KEY`; optional `MISTRAL_API_URL` (`https://api.mistral.ai`, `https://api.eu.mistral.ai`, or `https://api.us.mistral.ai`) | `MISTRAL_MODEL`, otherwise `mistral-5-flash` |
 
 For Copilot, `ChatClientFactory.SetTokenProvider(Func<string?>)` takes
 precedence when it returns a non-whitespace token; otherwise the factory checks
@@ -56,13 +57,22 @@ exposes the lookup. GitHub Enterprise (`*.ghe.com`) is not supported.
 
 ## Built-in behavior
 
-- Copilot and both Ollama providers use a resilience pipeline with up to three
-  exponential-backoff retries and a 20-minute pipeline timeout.
+- Copilot, both Ollama providers, and Mistral use a resilience pipeline with up to three
+  exponential-backoff retries and a 20-minute pipeline timeout. For Mistral,
+  the OpenAI SDK's own retry policy is disabled so Polly owns pre-response HTTP
+  retries and `MistralResponsesChatClient` separately retries transient post-200
+  SSE stream interruptions (up to 3 retries with exponential backoff) before any
+  visible output is yielded; `ChatClientFactory.DefaultMistralApiEndpoint` exposes
+  the default `https://api.mistral.ai` origin, and
+  `ChatClientFactory.ParseProviderAndModel(modelOverride, defaultProvider)` provides
+  a pure, environment-independent parsing overload.
 - Reasoning effort is mapped at the provider boundary: `extra_high` maps to
-  `xhigh` for Copilot and `max` for Ollama.
-- Copilot request/response diagnostics are opt-in. Use
+  `xhigh` for Copilot and `max` for Ollama and Mistral.
+- Copilot and Mistral request diagnostics are opt-in. Use
   `ChatClientFactory.SetDiagnosticsDirectory(path)` or set
   `SHARPCODER_DIAGNOSTICS_DIR`; an explicit method setting takes precedence.
+  Mistral diagnostics record metadata only (status, host, path, model id, timing)
+  and never write credentials, prompts, tool payloads, or raw error bodies.
   These diagnostic files are not produced by either Ollama provider.
 
 ## License and source

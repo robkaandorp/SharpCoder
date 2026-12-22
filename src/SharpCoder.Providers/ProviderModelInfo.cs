@@ -52,11 +52,12 @@ public sealed record ProviderModelInfo(
 
     /// <summary>
     /// Finds <paramref name="model"/> in <paramref name="models"/> the way every model check does:
-    /// case-insensitive on <see cref="Id"/> only (never a dated version), and for the Ollama providers
-    /// a missing tag equals <c>:latest</c> (<c>llama3</c> matches <c>llama3:latest</c>).
+    /// exact ordinal match for Mistral (whose wire IDs are case-sensitive), case-insensitive on
+    /// <see cref="Id"/> for Copilot and Ollama, and for the Ollama providers a missing tag equals
+    /// <c>:latest</c> (<c>llama3</c> matches <c>llama3:latest</c>).
     /// </summary>
     /// <param name="models">The fetched list.</param>
-    /// <param name="provider">The provider the list belongs to (<c>copilot</c>, <c>ollama-cloud</c>, <c>ollama-local</c>).</param>
+    /// <param name="provider">The provider the list belongs to (<c>copilot</c>, <c>ollama-cloud</c>, <c>ollama-local</c>, <c>mistral</c>).</param>
     /// <param name="model">The id to look for, without a provider prefix.</param>
     /// <returns>The entry, or <see langword="null"/> when the list does not contain the model.</returns>
     public static ProviderModelInfo? Find(IReadOnlyList<ProviderModelInfo> models, string? provider, string? model)
@@ -65,11 +66,13 @@ public sealed record ProviderModelInfo(
         if (string.IsNullOrWhiteSpace(model))
             return null;
 
-        var ollama = provider is not null && provider.StartsWith("ollama", StringComparison.OrdinalIgnoreCase);
+        var mistral = string.Equals(provider, "mistral", StringComparison.OrdinalIgnoreCase);
+        var ollama = !mistral && provider is not null && provider.StartsWith("ollama", StringComparison.OrdinalIgnoreCase);
+        var comparison = mistral ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         var wanted = Canonical(model.Trim(), ollama);
         foreach (var entry in models)
         {
-            if (string.Equals(Canonical(entry.Id, ollama), wanted, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(Canonical(entry.Id, ollama), wanted, comparison))
                 return entry;
         }
 

@@ -51,10 +51,10 @@ internal sealed class ModelCommandHandler(
     /// <summary>Deadline of the lookups made around <c>/model</c> and <c>/reasoning</c>; tests shorten it.</summary>
     internal static TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
-    private static readonly string[] ProviderNames = ["copilot", "ollama-cloud", "ollama-local"];
+    private static readonly string[] ProviderNames = ModelListFormatter.KnownProviders;
 
     /// <summary>The providers with a model list, in the order a bare <c>/models</c> shows them.</summary>
-    private static readonly string[] ListableProviders = ["copilot", "ollama-cloud", "ollama-local"];
+    private static readonly string[] ListableProviders = ModelListFormatter.KnownProviders;
 
     /// <summary>
     /// Handles <c>/model [name] [reasoning]</c>. The combined form is atomic: an invalid
@@ -481,18 +481,23 @@ internal sealed class ModelCommandHandler(
     private async Task ShowDetailAsync(string provider, ProviderModelInfo listed, bool refresh, CancellationToken ct)
     {
         var detailed = listed;
-        try
+        // List-complete providers (copilot, mistral) already carry full context and reasoning metadata
+        // in the list response; avoid a redundant second refresh when HandleModelsAsync just fetched it.
+        if (!refresh || !ModelListFormatter.IsListCompleteProvider(provider))
         {
-            // Ollama: the list carries capabilities only; context and thinking levels need /api/show.
-            detailed = await _catalog.GetAsync(provider, listed.Id, refresh, ct).ConfigureAwait(false) ?? listed;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
-        {
-            _ui.Info($"model details unavailable ({Reason(ex)}).");
+            try
+            {
+                // Ollama: the list carries capabilities only; context and thinking levels need /api/show.
+                detailed = await _catalog.GetAsync(provider, listed.Id, refresh, ct).ConfigureAwait(false) ?? listed;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
+            {
+                _ui.Info($"model details unavailable ({Reason(ex)}).");
+            }
         }
 
         SpectreWidgets.WriteWidget(_ui.RenderConsole, ModelListFormatter.BuildDetailTable(provider, detailed));
@@ -538,8 +543,9 @@ internal sealed class ModelCommandHandler(
     /// </summary>
     private async Task<bool> ValidateRequestedModelAsync(string requested, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
-        if (string.IsNullOrWhiteSpace(parsed))
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requested);
+        var effective = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
+        if (string.IsNullOrWhiteSpace(effective))
             return true;
 
         // Missing credentials (and a catalog that is not wired) are reported by the switch itself.
@@ -557,18 +563,18 @@ internal sealed class ModelCommandHandler(
         }
         catch (Exception ex) when (ex is HttpRequestException or TimeoutException or InvalidOperationException)
         {
-            _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' ({Reason(ex)}); switching anyway.");
+            _ui.Warning($"could not verify '{ModelListFormatter.Clean(effective)}' ({Reason(ex)}); switching anyway.");
             return true;
         }
 
-        var verdict = ModelAvailability.Evaluate(provider, parsed, list);
+        var verdict = ModelAvailability.Evaluate(provider, effective, list);
         switch (verdict.Kind)
         {
             case ModelAvailabilityKind.Available:
                 return true;
 
             case ModelAvailabilityKind.Unverifiable:
-                _ui.Warning($"could not verify '{ModelListFormatter.Clean(parsed)}' (no chat models were listed); switching anyway.");
+                _ui.Warning($"could not verify '{ModelListFormatter.Clean(effective)}' (no chat models were listed); switching anyway.");
                 return true;
 
             case ModelAvailabilityKind.NotChat:
@@ -577,7 +583,7 @@ internal sealed class ModelCommandHandler(
 
             default:
                 var closest = verdict.Closest.Count == 0 ? string.Empty : $" Closest: {string.Join(", ", verdict.Closest)}.";
-                _ui.Error($"'{ModelListFormatter.Clean(parsed)}' is not offered by {provider}.{closest} Run /models {provider}.");
+                _ui.Error($"'{ModelListFormatter.Clean(effective)}' is not offered by {provider}.{closest} Run /models {provider}.");
                 return false;
         }
     }
@@ -585,8 +591,8 @@ internal sealed class ModelCommandHandler(
     /// <summary>After a switch: reasoning checks for the new model, then the context-window hint.</summary>
     private async Task ShowModelNoticesAsync(string requested, bool switched, bool reasoningGiven, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requested);
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
             return;
 
@@ -613,8 +619,8 @@ internal sealed class ModelCommandHandler(
     /// <summary>Checks <paramref name="level"/> against the active model for <c>/reasoning</c>.</summary>
     private async Task ShowReasoningNoticeAsync(string? displayModel, ReasoningEffort? level, bool stranded, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(displayModel);
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(displayModel);
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model) || !_catalog.CanList(provider))
             return;
 
@@ -658,8 +664,8 @@ internal sealed class ModelCommandHandler(
     /// <summary>The provider and model id of the active model (the provider default model when none is named).</summary>
     private (string Provider, string? Model) ActiveProviderAndModel()
     {
-        var (provider, model) = ChatClientFactory.ParseProviderAndModel(_settings.Current.DisplayModel);
-        return (provider, model ?? _catalog.GetDefaultModel(provider));
+        var (provider, model) = _catalog.ParseProviderAndModel(_settings.Current.DisplayModel);
+        return (provider, string.IsNullOrWhiteSpace(model) ? _catalog.GetDefaultModel(provider) : model);
     }
 
     /// <summary>A short, single-line, credential-free reason taken from a lookup failure.</summary>

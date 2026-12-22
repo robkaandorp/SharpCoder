@@ -5,6 +5,8 @@ public class StartupErrorHintsTests
     [Theory]
     [InlineData("OLLAMA_API_KEY is required for ollama-cloud provider", "OLLAMA_API_KEY")]
     [InlineData("GH_TOKEN or GITHUB_TOKEN is required for copilot provider", "GH_TOKEN")]
+    [InlineData("MISTRAL_API_KEY is required for mistral provider", "MISTRAL_API_KEY")]
+    [InlineData("MISTRAL_API_URL is invalid (host is not an allowed official Mistral API endpoint).", "https://api.eu.mistral.ai")]
     [InlineData("PowerShell 7+ (pwsh) was requested but was not found on PATH.", "--shell auto")]
     [InlineData("ShellPreference.Bash was requested but no bash was found on PATH.", "--shell auto")]
     [InlineData("ShellPreference.Auto could not find a usable shell: no 'bash' on PATH", "--shell auto")]
@@ -40,6 +42,7 @@ public class StartupErrorHintsTests
     [Theory]
     [InlineData("OLLAMA_API_KEY is required for ollama-cloud provider")]
     [InlineData("GH_TOKEN or GITHUB_TOKEN is required for copilot provider")]
+    [InlineData("MISTRAL_API_KEY is required for mistral provider")]
     [InlineData("Unknown LLM provider: 'nope'")]
     public void For_MissingConfiguration_MentionsEnvFile(string message)
     {

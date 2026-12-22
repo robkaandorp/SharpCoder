@@ -267,6 +267,8 @@ public class ContextCompactorTests
     [InlineData("max prompt tokens")]
     [InlineData("Prompt too long")]
     [InlineData("prompt too long for model")]
+    [InlineData("invalid_request_prompt_too_long")]
+    [InlineData("INVALID_REQUEST_PROMPT_TOO_LONG")]
     public void IsContextOverflowError_ProviderVariants_ReturnsTrue(string errorPhrase)
     {
         var ex = new InvalidOperationException($"API error: {errorPhrase}");
@@ -280,6 +282,7 @@ public class ContextCompactorTests
     [InlineData("prompt is long")]
     [InlineData("maximum length exceeded")]  // missing "context"
     [InlineData("The prompt is too long for the model")] // different phrase
+    [InlineData("error code 3059 in unrelated payload")]
     public void IsContextOverflowError_UnrelatedErrors_ReturnsFalse(string errorPhrase)
     {
         var ex = new InvalidOperationException(errorPhrase);

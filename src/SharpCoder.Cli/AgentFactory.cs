@@ -224,7 +224,7 @@ public sealed class AgentFactory : IAsyncDisposable
             // Cancellation is honoured only up to here: nothing has been replaced yet, so the
             // caller still holds a usable agent and the spare client is released.
             ct.ThrowIfCancellationRequested();
-            resolved = ResolveClientModel(newClient, requested);
+            resolved = ResolveClientModel(newClient, requested, _catalog);
         }
         catch
         {
@@ -237,7 +237,7 @@ public sealed class AgentFactory : IAsyncDisposable
         // would otherwise stay on the wrong endpoint while the command reports "unchanged".
         // When resetting to the provider default (requested is null), compare against the resolved
         // default model so resetting onto the already-active default does not rebuild unnecessarily.
-        if (IsSameModel(_resolvedModel, requested ?? resolved) && newEndpointKind == _activeEndpointKind)
+        if (IsSameModel(_resolvedModel, requested ?? resolved, _catalog) && newEndpointKind == _activeEndpointKind)
         {
             (newClient as IDisposable)?.Dispose();
             if (requested is null && ModelSettings?.Current.ConfiguredModel is not null)
@@ -775,7 +775,7 @@ public sealed class AgentFactory : IAsyncDisposable
         var modelChanged = false;
         var targetModel = resolved.Model;
 
-        if (!IsSameModel(_resolvedModel, targetModel) && !string.IsNullOrWhiteSpace(targetModel))
+        if (!IsSameModel(_resolvedModel, targetModel, _catalog) && !string.IsNullOrWhiteSpace(targetModel))
         {
             var unavailableReason = await CheckSwitchModelUnavailableAsync(targetModel, ct).ConfigureAwait(false);
             if (unavailableReason is not null)
@@ -1105,7 +1105,7 @@ public sealed class AgentFactory : IAsyncDisposable
         _effectiveStartupContextTokens = contextTokensIsDefault ? null : effectiveContextTokens;
         _effectiveStartupCaptured = true;
         _activeEndpointKind = EndpointKindFor(effectiveModel);
-        _resolvedModel = ResolveClientModel(_client, effectiveModel);
+        _resolvedModel = ResolveClientModel(_client, effectiveModel, _catalog);
         ModelSettings?.Publish(_ => new ModelSettingsSnapshot(
             ConfiguredModel: string.IsNullOrWhiteSpace(effectiveModel) ? null : effectiveModel.Trim(),
             ResolvedModel: string.IsNullOrWhiteSpace(_resolvedModel) ? null : _resolvedModel.Trim(),
@@ -1815,8 +1815,8 @@ public sealed class AgentFactory : IAsyncDisposable
     /// </summary>
     private CopilotEndpointKind? EndpointKindFor(string? requested)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requested);
-        var effective = parsed ?? _catalog.GetDefaultModel(provider);
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requested);
+        var effective = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         return string.IsNullOrWhiteSpace(effective) ? null : _catalog.GetCopilotEndpointKind(provider, effective);
     }
 
@@ -1828,12 +1828,12 @@ public sealed class AgentFactory : IAsyncDisposable
     private async Task CheckStartupModelAsync(string? configuredModel, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(configuredModel);
-        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+        var (provider, parsed) = _catalog.ParseProviderAndModel(configuredModel);
+        if (!ModelListFormatter.IsListableProvider(provider) || !_catalog.CanList(provider))
             return;
 
-        // No model configured: the one the provider would use is checked the same way (Q21b).
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        // No model configured (or empty suffix like "mistral/"): check the provider's default model.
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         var label = provider == "copilot" ? "Copilot model catalog" : $"{provider} model list";
         var endpoint = provider == "ollama-local" ? _catalog.DescribeEndpoint(provider) : null;
         var seconds = StartupFetchTimeout.TotalSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
@@ -1899,11 +1899,11 @@ public sealed class AgentFactory : IAsyncDisposable
     /// </summary>
     private async Task<string?> CheckSwitchModelUnavailableAsync(string requestedModel, CancellationToken ct)
     {
-        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requestedModel);
-        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+        var (provider, parsed) = _catalog.ParseProviderAndModel(requestedModel);
+        if (!ModelListFormatter.IsListableProvider(provider) || !_catalog.CanList(provider))
             return null;
 
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model))
             return null;
 
@@ -1959,7 +1959,7 @@ public sealed class AgentFactory : IAsyncDisposable
 
             var health = new List<SubAgentModelHealthInfo>();
             var groups = models
-                .GroupBy(m => ChatClientFactory.ParseProviderAndModel(m.ModelName).provider,
+                .GroupBy(m => _catalog.ParseProviderAndModel(m.ModelName).Provider,
                     StringComparer.OrdinalIgnoreCase);
 
             // One overall budget across all providers, not one per provider: several configured
@@ -1971,10 +1971,10 @@ public sealed class AgentFactory : IAsyncDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 var provider = group.Key;
-                if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") ||
+                if (!ModelListFormatter.IsListableProvider(provider) ||
                     !_catalog.CanList(provider))
                 {
-                    if (provider is "copilot" or "ollama-cloud" or "ollama-local")
+                    if (ModelListFormatter.IsListableProvider(provider))
                     {
                         _ui.Warning(
                             $"sub-agent model check skipped for {provider}: provider is not configured; " +
@@ -2019,8 +2019,8 @@ public sealed class AgentFactory : IAsyncDisposable
 
                 foreach (var model in group)
                 {
-                    var (_, modelId) = ChatClientFactory.ParseProviderAndModel(model.ModelName);
-                    var effective = modelId ?? _catalog.GetDefaultModel(provider);
+                    var (_, modelId) = _catalog.ParseProviderAndModel(model.ModelName);
+                    var effective = string.IsNullOrWhiteSpace(modelId) ? _catalog.GetDefaultModel(provider) : modelId;
                     if (string.IsNullOrWhiteSpace(effective))
                     {
                         health.Add(new SubAgentModelHealthInfo(model.Id,
@@ -2092,10 +2092,13 @@ public sealed class AgentFactory : IAsyncDisposable
     /// or the constructed client's <see cref="ChatClientMetadata.DefaultModelId"/> combined with
     /// the provider parsed by <see cref="ChatClientFactory.ParseProviderAndModel"/>.
     /// </summary>
-    internal static string? ResolveClientModel(IChatClient? client, string? configuredModel)
+    internal static string? ResolveClientModel(IChatClient? client, string? configuredModel, IModelCatalog? catalog = null)
     {
-        if (!string.IsNullOrWhiteSpace(configuredModel))
-            return configuredModel.Trim();
+        var (provider, parsed) = catalog is not null
+            ? catalog.ParseProviderAndModel(configuredModel)
+            : ChatClientFactory.ParseProviderAndModel(configuredModel);
+        if (!string.IsNullOrWhiteSpace(parsed))
+            return configuredModel!.Trim();
 
         string? clientModel = null;
         try
@@ -2108,9 +2111,8 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         if (string.IsNullOrWhiteSpace(clientModel))
-            return null;
+            return string.IsNullOrWhiteSpace(configuredModel) ? null : configuredModel.Trim();
 
-        var (provider, _) = ChatClientFactory.ParseProviderAndModel(configuredModel);
         var trimmedModel = clientModel.Trim();
         return trimmedModel.StartsWith(provider + "/", StringComparison.OrdinalIgnoreCase)
             ? trimmedModel
@@ -2120,16 +2122,31 @@ public sealed class AgentFactory : IAsyncDisposable
     /// <summary>
     /// Whether a <c>/model</c> request names the model that is already active. Both sides are
     /// resolved to a provider and a model id exactly as <see cref="ChatClientFactory.Create"/>
-    /// would: a recognized prefix wins, otherwise <c>LLM_PROVIDER</c> applies. The provider is
-    /// compared case-insensitively (the factory lowercases it); the model id is kept as given,
-    /// including any further slashes, because providers may treat ids as case-sensitive.
+    /// would: a recognized prefix wins, otherwise the catalog's default provider (or
+    /// <c>LLM_PROVIDER</c>) applies. The provider is compared case-insensitively (the factory
+    /// lowercases it); the model id is kept as given, including any further slashes, because
+    /// providers may treat ids as case-sensitive.
     /// </summary>
-    internal static bool IsSameModel(string? active, string? requested)
+    internal static bool IsSameModel(string? active, string? requested, IModelCatalog? catalog = null)
     {
         if (string.IsNullOrWhiteSpace(requested))
             return active is null;
-        var (activeProvider, activeModel) = ChatClientFactory.ParseProviderAndModel(active);
-        var (requestedProvider, requestedModel) = ChatClientFactory.ParseProviderAndModel(requested);
+        var (activeProvider, activeModel) = catalog is not null
+            ? catalog.ParseProviderAndModel(active)
+            : ChatClientFactory.ParseProviderAndModel(active);
+        var (requestedProvider, requestedModel) = catalog is not null
+            ? catalog.ParseProviderAndModel(requested)
+            : ChatClientFactory.ParseProviderAndModel(requested);
+        return string.Equals(activeProvider, requestedProvider, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(activeModel, requestedModel, StringComparison.Ordinal);
+    }
+
+    internal static bool IsSameModel(string? active, string? requested, string? defaultProvider)
+    {
+        if (string.IsNullOrWhiteSpace(requested))
+            return active is null;
+        var (activeProvider, activeModel) = ChatClientFactory.ParseProviderAndModel(active, defaultProvider);
+        var (requestedProvider, requestedModel) = ChatClientFactory.ParseProviderAndModel(requested, defaultProvider);
         return string.Equals(activeProvider, requestedProvider, StringComparison.OrdinalIgnoreCase)
             && string.Equals(activeModel, requestedModel, StringComparison.Ordinal);
     }
