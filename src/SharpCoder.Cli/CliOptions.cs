@@ -320,7 +320,7 @@ public sealed class CliOptions
 
         OPTIONS
             -m, --model <model>       Provider-prefixed model, e.g. copilot/<model>,
-                                      ollama-cloud/<model>, ollama-local/<model>.
+                                      ollama-cloud/<model>, ollama-local/<model>, mistral/<model>.
                                       Defaults to $LLM_PROVIDER (provider default 'copilot').
             -w, --workdir <dir>       Working directory for the agent (default: current directory).
             -n, --max-steps <n>       Max tool-call iterations per execution (default: 25).
@@ -443,6 +443,10 @@ public sealed class CliOptions
             OLLAMA_WEB_URL            Optional absolute HTTPS base URL overriding the web-tool
                                       backend; independent of OLLAMA_URL and the chat provider.
             OLLAMA_URL                Base URL for ollama-local (default: http://localhost:11434).
+            MISTRAL_API_KEY           Required for the mistral provider.
+            MISTRAL_MODEL             Default model for mistral (default: mistral-5-flash).
+            MISTRAL_API_URL           Optional official Mistral API endpoint override
+                                      (api.mistral.ai, api.eu.mistral.ai, or api.us.mistral.ai).
             SHARPCODER_HOME           Home for config.yaml, sessions/ and workspaces.json.
             SHARPCODER_NO_SESSION_HISTORY
                                       Set to 1/true/yes/on for an in-memory session.
@@ -523,7 +527,7 @@ public sealed class CliOptions
             active session's session.json (restored when reopening the session, overriding
             config.yaml; explicit CLI flags still override for that run, /new resets to defaults,
             and /config save updates config.yaml). /models lists what every configured provider
-            offers (copilot, ollama-cloud, ollama-local); name one to list only that provider. At startup a model that Copilot or Ollama
+            offers (copilot, ollama-cloud, ollama-local, mistral); name one to list only that provider. At startup a model that Copilot, Ollama or Mistral
             does not offer exits with code 1; a list that cannot be fetched only warns.
             Token counts accept plain numbers or k/m suffixes.
 

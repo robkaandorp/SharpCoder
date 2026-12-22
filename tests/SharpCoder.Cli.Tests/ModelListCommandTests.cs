@@ -84,7 +84,7 @@ public class ModelListCommandTests
         Assert.Contains("low, medium, high", h.Output);
         Assert.Contains("active", h.Output);
         Assert.Equal(["list:copilot"], h.Catalog.Calls);
-        Assert.Contains("not configured: ollama-cloud, ollama-local", h.Output);
+        Assert.Contains("not configured: ollama-cloud, ollama-local, mistral", h.Output);
     }
 
     [Fact]
@@ -103,27 +103,30 @@ public class ModelListCommandTests
         Assert.Contains("glm-5.4", h.Output);
         Assert.Contains("claude-sonnet-4.6", h.Output);
         Assert.Equal(["ollama-cloud", "copilot"], h.Catalog.Calls.Select(c => c["list:".Length..]).OrderByDescending(c => c == "ollama-cloud").ToArray());
-        Assert.Contains("not configured: ollama-local (name one, for example /models ollama-local, to list it anyway).", h.Output);
+        Assert.Contains("not configured: ollama-local, mistral (name one, for example /models ollama-local, to list it anyway).", h.Output);
         Assert.DoesNotContain("list:ollama-local", string.Join(',', h.Catalog.Calls));
         // "active" marks only the active provider's own row.
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(h.Output, "active"));
     }
 
     [Fact]
-    public async Task Models_WithoutAProvider_AllThreeConfigured_ListsAllThree_AndNoNotConfiguredLine()
+    public async Task Models_WithoutAProvider_AllConfigured_ListsAllFour_AndNoNotConfiguredLine()
     {
         var h = new Harness();
         h.Catalog.Configured.Add("ollama-cloud");
         h.Catalog.Configured.Add("ollama-local");
+        h.Catalog.Configured.Add("mistral");
         h.Catalog.Lists["copilot"] = CopilotList();
         h.Catalog.Lists["ollama-cloud"] = [Chat("glm-5.4")];
         h.Catalog.Lists["ollama-local"] = [Chat("llama3:latest")];
+        h.Catalog.Lists["mistral"] = [Chat("mistral-5-flash")];
 
         await h.Handler.HandleModelsAsync(null, Ct);
 
         Assert.Contains("copilot — ", h.Output);
         Assert.Contains("ollama-cloud — 1 model", h.Output);
         Assert.Contains("ollama-local — 1 model", h.Output);
+        Assert.Contains("mistral — 1 model", h.Output);
         Assert.DoesNotContain("not configured", h.Output);
     }
 
@@ -172,7 +175,49 @@ public class ModelListCommandTests
 
         Assert.Contains("error: could not list ollama-local models: connection refused", h.Output);
         Assert.Equal(["list:ollama-local"], h.Catalog.Calls);
-        Assert.Contains("not configured: copilot, ollama-cloud", h.Output);
+        Assert.Contains("not configured: copilot, ollama-cloud, mistral", h.Output);
+    }
+
+    [Fact]
+    public async Task Models_Mistral_HidesSecondaryAliasesByDefault_ShowsWithAll_AndRefreshDetailFetchesOnce()
+    {
+        var h = new Harness("mistral/mistral-5-flash");
+        h.Catalog.Credentialed.Add("mistral");
+        h.Catalog.Configured.Add("mistral");
+        h.Catalog.Lists["mistral"] =
+        [
+            Chat("mistral-5-flash", context: 1_000_000, reasoning: Levels("low", "high", "max")),
+            Chat("mistral-5-flash-2603", hidden: true, context: 1_000_000, reasoning: Levels("low", "high", "max")),
+            OfType("mistral-embed", "embedding"),
+        ];
+
+        await h.Handler.HandleModelsAsync("mistral", Ct);
+        Assert.Contains("mistral — 1 model (+1 hidden; /models mistral all)", h.Output);
+        Assert.Contains("mistral-5-flash", h.Output);
+        Assert.DoesNotContain("mistral-5-flash-2603", h.Output);
+        Assert.DoesNotContain("mistral-embed", h.Output);
+
+        h.Mark();
+        await h.Handler.HandleModelsAsync("mistral all", Ct);
+        Assert.Contains("mistral-5-flash-2603", h.Output);
+        Assert.Contains("hidden", h.Output);
+
+        var callsBefore = h.Catalog.Calls.Count;
+        await h.Handler.HandleModelsAsync("mistral mistral-5-flash refresh", Ct);
+        var refreshCalls = h.Catalog.Calls.Skip(callsBefore).ToList();
+        Assert.Equal(["list:mistral:refresh"], refreshCalls);
+
+        // Mistral IDs are case-sensitive: wrong-case spelling is refused with closest suggestion.
+        h.Mark();
+        await h.Handler.HandleModelAsync("mistral/MISTRAL-5-FLASH", Ct);
+        Assert.Contains("is not offered by mistral", h.Output);
+        Assert.Contains("Closest: mistral-5-flash", h.Output);
+
+        // Empty suffix "mistral/" validates the provider's default model ("mistral-5-flash").
+        h.Mark();
+        h.Catalog.Lists["mistral"] = [Chat("mistral-small-latest")];
+        await h.Handler.HandleModelAsync("mistral/", Ct);
+        Assert.Contains("'mistral-5-flash' is not offered by mistral", h.Output);
     }
 
     [Fact]

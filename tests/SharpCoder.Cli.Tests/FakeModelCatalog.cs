@@ -30,7 +30,10 @@ internal sealed class FakeModelCatalog : IModelCatalog
         ["copilot"] = "claude-sonnet-4.6",
         ["ollama-cloud"] = "gpt-oss:120b",
         ["ollama-local"] = "llama3",
+        ["mistral"] = "mistral-5-flash",
     };
+
+    public string? MistralEndpoint { get; set; } = "https://api.mistral.ai";
 
     public string? LocalEndpoint { get; set; } = "http://localhost:11434";
 
@@ -54,7 +57,9 @@ internal sealed class FakeModelCatalog : IModelCatalog
 
     public string? DescribeEndpoint(string? provider)
         => string.Equals(provider, "ollama-cloud", StringComparison.OrdinalIgnoreCase) ? "https://ollama.com"
-            : string.Equals(provider, "ollama-local", StringComparison.OrdinalIgnoreCase) ? LocalEndpoint : null;
+            : string.Equals(provider, "ollama-local", StringComparison.OrdinalIgnoreCase) ? LocalEndpoint
+            : string.Equals(provider, "mistral", StringComparison.OrdinalIgnoreCase) ? MistralEndpoint
+            : null;
 
     public string? GetDefaultModel(string? provider) => provider is not null && Defaults.TryGetValue(provider, out var m) ? m : null;
 

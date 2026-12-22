@@ -1829,11 +1829,11 @@ public sealed class AgentFactory : IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
         var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(configuredModel);
-        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+        if (!ModelListFormatter.IsListableProvider(provider) || !_catalog.CanList(provider))
             return;
 
-        // No model configured: the one the provider would use is checked the same way (Q21b).
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        // No model configured (or empty suffix like "mistral/"): check the provider's default model.
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         var label = provider == "copilot" ? "Copilot model catalog" : $"{provider} model list";
         var endpoint = provider == "ollama-local" ? _catalog.DescribeEndpoint(provider) : null;
         var seconds = StartupFetchTimeout.TotalSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
@@ -1900,10 +1900,10 @@ public sealed class AgentFactory : IAsyncDisposable
     private async Task<string?> CheckSwitchModelUnavailableAsync(string requestedModel, CancellationToken ct)
     {
         var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(requestedModel);
-        if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") || !_catalog.CanList(provider))
+        if (!ModelListFormatter.IsListableProvider(provider) || !_catalog.CanList(provider))
             return null;
 
-        var model = parsed ?? _catalog.GetDefaultModel(provider);
+        var model = string.IsNullOrWhiteSpace(parsed) ? _catalog.GetDefaultModel(provider) : parsed;
         if (string.IsNullOrWhiteSpace(model))
             return null;
 
@@ -1971,10 +1971,10 @@ public sealed class AgentFactory : IAsyncDisposable
             {
                 ct.ThrowIfCancellationRequested();
                 var provider = group.Key;
-                if (provider is not ("copilot" or "ollama-cloud" or "ollama-local") ||
+                if (!ModelListFormatter.IsListableProvider(provider) ||
                     !_catalog.CanList(provider))
                 {
-                    if (provider is "copilot" or "ollama-cloud" or "ollama-local")
+                    if (ModelListFormatter.IsListableProvider(provider))
                     {
                         _ui.Warning(
                             $"sub-agent model check skipped for {provider}: provider is not configured; " +
@@ -2020,7 +2020,7 @@ public sealed class AgentFactory : IAsyncDisposable
                 foreach (var model in group)
                 {
                     var (_, modelId) = ChatClientFactory.ParseProviderAndModel(model.ModelName);
-                    var effective = modelId ?? _catalog.GetDefaultModel(provider);
+                    var effective = string.IsNullOrWhiteSpace(modelId) ? _catalog.GetDefaultModel(provider) : modelId;
                     if (string.IsNullOrWhiteSpace(effective))
                     {
                         health.Add(new SubAgentModelHealthInfo(model.Id,
@@ -2094,8 +2094,9 @@ public sealed class AgentFactory : IAsyncDisposable
     /// </summary>
     internal static string? ResolveClientModel(IChatClient? client, string? configuredModel)
     {
-        if (!string.IsNullOrWhiteSpace(configuredModel))
-            return configuredModel.Trim();
+        var (provider, parsed) = ChatClientFactory.ParseProviderAndModel(configuredModel);
+        if (!string.IsNullOrWhiteSpace(parsed))
+            return configuredModel!.Trim();
 
         string? clientModel = null;
         try
@@ -2108,9 +2109,8 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         if (string.IsNullOrWhiteSpace(clientModel))
-            return null;
+            return string.IsNullOrWhiteSpace(configuredModel) ? null : configuredModel.Trim();
 
-        var (provider, _) = ChatClientFactory.ParseProviderAndModel(configuredModel);
         var trimmedModel = clientModel.Trim();
         return trimmedModel.StartsWith(provider + "/", StringComparison.OrdinalIgnoreCase)
             ? trimmedModel

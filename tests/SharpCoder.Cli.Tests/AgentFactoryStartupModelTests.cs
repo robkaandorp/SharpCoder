@@ -428,6 +428,68 @@ public class AgentFactoryStartupModelTests : IDisposable
         Assert.False(await factory.SwitchModelAsync("ollama-local/llama3", Ct));
     }
 
+    [Fact]
+    public async Task Mistral_AbsentOrNonChatModel_FailsClosed_FetchFailureWarnsAndContinues()
+    {
+        var rigAbsent = new Rig();
+        rigAbsent.Catalog.Credentialed.Add("mistral");
+        rigAbsent.Catalog.Configured.Add("mistral");
+        rigAbsent.Catalog.Lists["mistral"] = [Chat("mistral-5-flash"), OfType("mistral-embed", "embedding")];
+        await using (var factoryAbsent = rigAbsent.Create(Options("mistral/no-such-model")))
+        {
+            var exAbsent = await Assert.ThrowsAsync<InvalidOperationException>(() => factoryAbsent.CreateAsync(null, Ct));
+            Assert.Contains("is not available on mistral", exAbsent.Message, StringComparison.Ordinal);
+        }
+
+        var rigEmbed = new Rig();
+        rigEmbed.Catalog.Credentialed.Add("mistral");
+        rigEmbed.Catalog.Configured.Add("mistral");
+        rigEmbed.Catalog.Lists["mistral"] = [Chat("mistral-5-flash"), OfType("mistral-embed", "embedding")];
+        await using (var factoryEmbed = rigEmbed.Create(Options("mistral/mistral-embed")))
+        {
+            var exEmbed = await Assert.ThrowsAsync<InvalidOperationException>(() => factoryEmbed.CreateAsync(null, Ct));
+            Assert.Contains("not a chat model", exEmbed.Message, StringComparison.Ordinal);
+        }
+
+        var rigFail = new Rig();
+        rigFail.Catalog.Credentialed.Add("mistral");
+        rigFail.Catalog.Configured.Add("mistral");
+        rigFail.Catalog.ListFailures["mistral"] = new HttpRequestException("HTTP 503");
+        await using (var factoryFail = rigFail.Create(Options("mistral/mistral-5-flash")))
+        {
+            await factoryFail.CreateAsync(null, Ct);
+        }
+        Assert.Contains("warning:", rigFail.Warnings, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("mistral", rigFail.Warnings, StringComparison.OrdinalIgnoreCase);
+
+        // Empty suffix "mistral/" must still validate the default model ("mistral-5-flash").
+        var rigEmptySuffix = new Rig();
+        rigEmptySuffix.Catalog.Credentialed.Add("mistral");
+        rigEmptySuffix.Catalog.Configured.Add("mistral");
+        rigEmptySuffix.Catalog.Lists["mistral"] = [Chat("mistral-small-latest")];
+        await using (var factoryEmpty = rigEmptySuffix.Create(Options("mistral/")))
+        {
+            var exEmpty = await Assert.ThrowsAsync<InvalidOperationException>(() => factoryEmpty.CreateAsync(null, Ct));
+            Assert.Contains("model 'mistral-5-flash' is not available on mistral", exEmpty.Message, StringComparison.Ordinal);
+        }
+
+        // ResolveClientModel resolves "mistral/" via client metadata rather than keeping the bare prefix.
+        var resolved = AgentFactory.ResolveClientModel(new MetadataStubClient("mistral-5-flash"), "mistral/");
+        Assert.Equal("mistral/mistral-5-flash", resolved);
+    }
+
+    private sealed class MetadataStubClient(string defaultModel) : IChatClient
+    {
+        private readonly ChatClientMetadata _metadata = new("mistral", defaultModelId: defaultModel);
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null)
+            => serviceType == typeof(ChatClientMetadata) ? _metadata : null;
+        public void Dispose() { }
+    }
+
     // ── doubles ─────────────────────────────────────────────────────────────
 
     private sealed class StubClient : IChatClient

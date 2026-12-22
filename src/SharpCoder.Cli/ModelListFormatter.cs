@@ -78,6 +78,23 @@ internal static class ModelListFormatter
     /// <summary>Closest ids offered in an error message.</summary>
     public const int MaxClosest = 3;
 
+    /// <summary>Single source of truth for providers with a model catalog, in default listing order.</summary>
+    public static readonly string[] KnownProviders = ["copilot", "ollama-cloud", "ollama-local", "mistral"];
+
+    /// <summary>Whether <paramref name="provider"/> is one of the CLI's listable catalog providers.</summary>
+    public static bool IsListableProvider(string? provider)
+        => provider is not null && KnownProviders.Contains(provider, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether <paramref name="provider"/> marks left-out models with <see cref="ProviderModelInfo.Hidden"/> (rather than tool support).</summary>
+    public static bool UsesHiddenFilter(string provider)
+        => string.Equals(provider, "copilot", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(provider, "mistral", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether the provider's list endpoint already carries complete model details (context window and reasoning levels) without a separate detail call.</summary>
+    public static bool IsListCompleteProvider(string provider)
+        => string.Equals(provider, "copilot", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(provider, "mistral", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Strips terminal-control and format characters from a string that came from a provider or the user.</summary>
     public static string Clean(string? value)
     {
@@ -173,7 +190,6 @@ internal static class ModelListFormatter
         if (!string.IsNullOrWhiteSpace(filter))
             chat = chat.Where(m => m.Id.Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase));
 
-        var copilot = IsCopilot(provider);
         bool IsLeftOut(ProviderModelInfo m) => ModelListFormatter.IsLeftOut(provider, m);
 
         // Alphabetical (case-insensitive, ordinal) inside each group, so a list is easy to scan whatever
@@ -186,33 +202,35 @@ internal static class ModelListFormatter
 
         var rows = new List<Row>();
         foreach (var model in shown)
-            rows.Add(new Row(model, active is not null && model.Id == active, Note(model, copilot, leftOutShown: false)));
+            rows.Add(new Row(model, active is not null && model.Id == active, Note(provider, model, leftOutShown: false)));
         if (all)
         {
             foreach (var model in leftOut)
-                rows.Add(new Row(model, active is not null && model.Id == active, Note(model, copilot, leftOutShown: true)));
+                rows.Add(new Row(model, active is not null && model.Id == active, Note(provider, model, leftOutShown: true)));
         }
 
-        return new Listing(rows, all ? 0 : leftOut.Count, copilot ? "hidden" : "without tools");
+        return new Listing(rows, all ? 0 : leftOut.Count, LeftOutLabelFor(provider));
     }
 
-    private static bool IsCopilot(string provider) => string.Equals(provider, "copilot", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>
-    /// Whether a chat model is valid but not shown by default: a Copilot entry hidden from the model
-    /// picker, or an Ollama model that reports no tool support. Shared by <c>/models</c> and the picker.
+    /// Whether a chat model is valid but not shown by default: a Copilot or Mistral entry marked
+    /// hidden (picker-disabled, deprecated, or secondary alias), or an Ollama model that reports no
+    /// tool support. Shared by <c>/models</c> and the picker.
     /// </summary>
     public static bool IsLeftOut(string provider, ProviderModelInfo model)
-        => IsCopilot(provider) ? model.Hidden : model.SupportsTools == false;
+        => UsesHiddenFilter(provider) ? model.Hidden : model.SupportsTools == false;
 
     /// <summary>The word for what <see cref="IsLeftOut"/> leaves out: <c>hidden</c> or <c>without tools</c>.</summary>
-    public static string LeftOutLabelFor(string provider) => IsCopilot(provider) ? "hidden" : "without tools";
+    public static string LeftOutLabelFor(string provider) => UsesHiddenFilter(provider) ? "hidden" : "without tools";
 
-    private static string? Note(ProviderModelInfo model, bool copilot, bool leftOutShown)
+    /// <summary>Short note appended to a left-out row when shown (<c>hidden</c> or <c>no tools</c>).</summary>
+    public static string LeftOutNoteFor(string provider) => UsesHiddenFilter(provider) ? "hidden" : "no tools";
+
+    private static string? Note(string provider, ProviderModelInfo model, bool leftOutShown)
     {
         var notes = new List<string>();
         if (leftOutShown)
-            notes.Add(copilot ? "hidden" : "no tools");
+            notes.Add(LeftOutNoteFor(provider));
         if (model.Preview == true)
             notes.Add("preview");
         return notes.Count == 0 ? null : string.Join(", ", notes);

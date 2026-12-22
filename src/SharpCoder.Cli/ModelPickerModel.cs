@@ -412,7 +412,7 @@ internal sealed class ModelPickerModel
     {
         var notes = new List<string>();
         if (leftOutShown)
-            notes.Add(ModelListFormatter.LeftOutLabelFor(provider) == "hidden" ? "hidden" : "no tools");
+            notes.Add(ModelListFormatter.LeftOutNoteFor(provider));
         if (model.Preview == true)
             notes.Add("preview");
         return new PickerNode(

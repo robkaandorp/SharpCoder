@@ -76,6 +76,18 @@ public static class ChatClientFactory
     public static Uri DefaultCopilotApiEndpoint { get; } = new("https://api.githubcopilot.com");
 
     /// <summary>
+    /// The default Mistral API origin used when <c>MISTRAL_API_URL</c> is not set:
+    /// <c>https://api.mistral.ai</c>.
+    /// </summary>
+    public static Uri DefaultMistralApiEndpoint { get; } = new(MistralEndpoint.DefaultOrigin);
+
+    /// <summary>
+    /// The value the Mistral Responses API expects for the internal <c>extra_high</c> reasoning
+    /// effort (Mistral rejects <c>"xhigh"</c> on <c>mistral-5-*</c> and <c>zai-glm-*</c>).
+    /// </summary>
+    internal const string MistralExtraHighMapping = "max";
+
+    /// <summary>
     /// Resolves the API endpoint to send Copilot requests for <paramref name="token"/> to: the
     /// per-account endpoint GitHub advertises, or <see cref="DefaultCopilotApiEndpoint"/>.
     /// </summary>
@@ -458,6 +470,9 @@ public static class ChatClientFactory
             case "copilot":
                 return CreateCopilotClient(model ?? GetDefaultModel("copilot")!);
 
+            case "mistral":
+                return CreateMistralClient(string.IsNullOrWhiteSpace(model) ? GetDefaultModel("mistral")! : model);
+
             default:
                 throw new InvalidOperationException($"Unknown LLM provider: '{provider}'");
         }
@@ -465,18 +480,25 @@ public static class ChatClientFactory
 
     /// <summary>
     /// The model <see cref="Create"/> uses for <paramref name="provider"/> when none is given: the
-    /// provider's environment variable (<c>COPILOT_MODEL</c>, <c>OLLAMA_MODEL</c>)
+    /// provider's environment variable (<c>COPILOT_MODEL</c>, <c>OLLAMA_MODEL</c>, <c>MISTRAL_MODEL</c>)
     /// or its built-in default. <see cref="Create"/> itself uses this method, so the two cannot drift.
     /// </summary>
-    /// <param name="provider"><c>copilot</c>, <c>ollama-cloud</c> or <c>ollama-local</c> (case-insensitive).</param>
+    /// <param name="provider"><c>copilot</c>, <c>ollama-cloud</c>, <c>ollama-local</c> or <c>mistral</c> (case-insensitive).</param>
     /// <returns>The effective default model id, or <see langword="null"/> for an unknown provider.</returns>
     public static string? GetDefaultModel(string? provider) => provider?.ToLowerInvariant() switch
     {
         "copilot" => Environment.GetEnvironmentVariable("COPILOT_MODEL") ?? "claude-sonnet-4.6",
         "ollama-cloud" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "gpt-oss:120b",
         "ollama-local" => Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "llama3",
+        "mistral" => GetNonWhitespaceEnv("MISTRAL_MODEL") ?? "mistral-5-flash",
         _ => null,
     };
+
+    private static string? GetNonWhitespaceEnv(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
 
     /// <summary>
     /// Extracts an optional provider prefix from the model string.
@@ -500,7 +522,7 @@ public static class ChatClientFactory
         var prefix = modelOverride.Substring(0, slashIndex).ToLowerInvariant();
 
         // Only treat as provider prefix if it matches a known provider.
-        if (prefix is "copilot" or "ollama-cloud" or "ollama-local")
+        if (prefix is "copilot" or "ollama-cloud" or "ollama-local" or "mistral")
             return (prefix, modelOverride.Substring(slashIndex + 1));
 
         return (defaultProvider, modelOverride);
@@ -699,8 +721,14 @@ public static class ChatClientFactory
     /// count, backoff type and timeout are identical either way, so tests still exercise the real
     /// strategy.
     /// </param>
+    /// <param name="redactExceptionMessages">
+    /// When <see langword="true"/>, retry logs print only the exception type name rather than the
+    /// raw exception message so provider credentials or payloads in transport errors are never logged.
+    /// </param>
     internal static HttpMessageHandler CreateResilientHandler(
-        HttpMessageHandler? innerHandler = null, TimeSpan? retryDelay = null)
+        HttpMessageHandler? innerHandler = null,
+        TimeSpan? retryDelay = null,
+        bool redactExceptionMessages = false)
     {
         var retryPipeline = new ResiliencePipelineBuilder<HttpResponseMessage>()
             .AddRetry(new HttpRetryStrategyOptions
@@ -708,11 +736,13 @@ public static class ChatClientFactory
                 MaxRetryAttempts = 3,
                 Delay = retryDelay ?? TimeSpan.FromSeconds(5),
                 BackoffType = DelayBackoffType.Exponential,
-                OnRetry = static args =>
+                OnRetry = args =>
                 {
+                    var detail = args.Outcome.Exception is { } ex
+                        ? (redactExceptionMessages ? ex.GetType().Name : ex.Message)
+                        : $"HTTP {(int?)args.Outcome.Result?.StatusCode}";
                     Console.Error.WriteLine(
-                        $"[Resilience] HTTP retry #{args.AttemptNumber} after {args.RetryDelay.TotalSeconds:F0}s — " +
-                        (args.Outcome.Exception?.Message ?? $"HTTP {(int?)args.Outcome.Result?.StatusCode}"));
+                        $"[Resilience] HTTP retry #{args.AttemptNumber} after {args.RetryDelay.TotalSeconds:F0}s — {detail}");
                     return default;
                 },
             })
@@ -973,6 +1003,82 @@ public static class ChatClientFactory
         Func<HttpClient, IChatClient> clientFactory)
         => CreateCopilotClientCore(useResponsesApi, CopilotExtraHighMapping, terminalHandler, clientFactory);
 
+    internal static string? ResolveMistralApiKey() => GetNonWhitespaceEnv("MISTRAL_API_KEY");
+
+    internal static HttpClientHandler CreateMistralDefaultTerminalHandler()
+        => new() { AllowAutoRedirect = false };
+
+    private static IChatClient CreateMistralClient(
+        string model,
+        HttpMessageHandler? terminalHandler = null,
+        TimeSpan? retryDelay = null)
+    {
+        var apiKey = ResolveMistralApiKey()
+            ?? throw new InvalidOperationException("MISTRAL_API_KEY is required for mistral provider");
+
+        if (apiKey.Any(c => c <= 0x20 || c >= 0x7f))
+            throw new InvalidOperationException("MISTRAL_API_KEY contains invalid characters for an HTTP authorization header.");
+
+        var endpoint = MistralEndpoint.Resolve();
+        var terminal = terminalHandler ?? CreateMistralDefaultTerminalHandler();
+        // Order: MistralResponsesHandler (outer: one-time request normalization + post-Polly response
+        // normalization & bounded error conversion) -> ResilienceHandler (Polly sole retry owner with
+        // redacted exception logs) -> MistralDiagnosticsHandler (metadata-only per attempt) -> terminal.
+        var handlerChain = new MistralResponsesHandler(
+            CreateResilientHandler(
+                new MistralDiagnosticsHandler(terminal),
+                retryDelay,
+                redactExceptionMessages: true),
+            apiKey);
+        var httpClient = new HttpClient(handlerChain)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+
+        try
+        {
+            var openAiClient = new OpenAIClient(
+                new ApiKeyCredential(apiKey),
+                new OpenAIClientOptions
+                {
+                    Endpoint = endpoint.ResponsesApiBaseUri,
+                    Transport = new System.ClientModel.Primitives.HttpClientPipelineTransport(httpClient),
+                    // Disable OpenAI SDK retries so Polly (CreateResilientHandler) is the sole
+                    // retry owner (prevents multiplicative 16x retries on billable POST requests).
+                    RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0),
+                    NetworkTimeout = TimeSpan.FromMinutes(30),
+                });
+
+            var inner = new MistralResponsesChatClient(
+                openAiClient.GetResponsesClient().AsIChatClient(model),
+                apiKey);
+            return new OwnedHttpChatClient(inner, httpClient);
+        }
+        catch
+        {
+            try
+            {
+                httpClient.Dispose();
+            }
+            catch
+            {
+                // Preserve the original construction failure.
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Test seam: builds the full production Mistral client stack over an injectable
+    /// <paramref name="terminalHandler"/> and optional fast <paramref name="retryDelay"/>.
+    /// </summary>
+    internal static IChatClient CreateMistralClientForTest(
+        string model,
+        HttpMessageHandler terminalHandler,
+        TimeSpan? retryDelay = null)
+        => CreateMistralClient(model, terminalHandler, retryDelay);
+
     /// <summary>
     /// An <see cref="IChatClient"/> decorator that wraps an inner client together with an
     /// <see cref="HttpClient"/> this wrapper owns, and disposes both on <see cref="Dispose"/>.
@@ -997,7 +1103,7 @@ public static class ChatClientFactory
     /// repeated <see cref="Dispose"/> calls run the cleanup exactly once.
     /// </para>
     /// </remarks>
-    internal sealed class OwnedCopilotChatClient : IChatClient
+    internal class OwnedHttpChatClient : IChatClient
     {
         private readonly IChatClient _inner;
         private readonly HttpClient _ownedHttpClient;
@@ -1009,7 +1115,7 @@ public static class ChatClientFactory
         /// </summary>
         /// <param name="inner">The inner client. This wrapper owns its disposal.</param>
         /// <param name="ownedHttpClient">The <see cref="HttpClient"/> this wrapper owns.</param>
-        public OwnedCopilotChatClient(IChatClient inner, HttpClient ownedHttpClient)
+        public OwnedHttpChatClient(IChatClient inner, HttpClient ownedHttpClient)
         {
             ArgumentNullException.ThrowIfNull(inner);
             ArgumentNullException.ThrowIfNull(ownedHttpClient);
@@ -1069,7 +1175,7 @@ public static class ChatClientFactory
 
             if (innerFailure is not null && httpClientFailure is not null)
                 throw new AggregateException(
-                    "Both the inner Copilot client and its owned HttpClient failed to dispose.",
+                    "Both the inner client and its owned HttpClient failed to dispose.",
                     innerFailure, httpClientFailure);
 
             if (innerFailure is not null)
@@ -1079,6 +1185,9 @@ public static class ChatClientFactory
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(httpClientFailure).Throw();
         }
     }
+
+    internal sealed class OwnedCopilotChatClient(IChatClient inner, HttpClient ownedHttpClient)
+        : OwnedHttpChatClient(inner, ownedHttpClient);
 
     /// <summary>
     /// Builds the outbound handler chain used for the Copilot provider:

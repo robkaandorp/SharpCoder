@@ -12,8 +12,8 @@
     <IsPackable>true</IsPackable>
     <PackageId>SharpCoder.Providers</PackageId>
     <Authors>Rob</Authors>
-    <Description>Model-provider infrastructure for SharpCoder: IChatClient factories for GitHub Copilot and Ollama, with resilience, reasoning-effort mapping and opt-in diagnostics.</Description>
-    <PackageTags>ai;agent;llm;copilot;ollama;openai;providers</PackageTags>
+    <Description>Model-provider infrastructure for SharpCoder: IChatClient factories for GitHub Copilot, Ollama, and Mistral AI, with resilience, reasoning-effort mapping and opt-in diagnostics.</Description>
+    <PackageTags>ai;agent;llm;copilot;ollama;mistral;openai;providers</PackageTags>
     <RepositoryUrl>https://github.com/robkaandorp/SharpCoder</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

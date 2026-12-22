@@ -7,7 +7,7 @@ This is a **.NET tool** package. Install it with `dotnet tool install`, not `dot
 ## Requirements
 
 - The .NET 11 SDK (needed to install .NET tools); the tool targets `net11.0`.
-- A model provider credential — for example `GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, or a local Ollama server. Credentials can also come from a dotenv file passed with `--env <file>`.
+- A model provider credential — for example `GITHUB_TOKEN`/`GH_TOKEN`, `OLLAMA_API_KEY`, `MISTRAL_API_KEY`, or a local Ollama server. Credentials can also come from a dotenv file passed with `--env <file>`.
 
 ## Install
 

@@ -68,7 +68,7 @@ public class ModelPickerPtyTests
                      {
                          "CI", "GITHUB_ACTIONS", "TF_BUILD", "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI", "APPVEYOR", "BUILDKITE",
                          "CIRCLECI", "GITLAB_CI", "JENKINS_URL", "TEAMCITY_VERSION", "TRAVIS", "NO_COLOR", "CLICOLOR",
-                         "LLM_MODEL", "GH_TOKEN", "GITHUB_TOKEN", "OLLAMA_API_KEY",
+                         "LLM_MODEL", "GH_TOKEN", "GITHUB_TOKEN", "OLLAMA_API_KEY", "MISTRAL_API_KEY", "MISTRAL_API_URL", "MISTRAL_MODEL",
                      })
             {
                 psi.Environment.Remove(key);

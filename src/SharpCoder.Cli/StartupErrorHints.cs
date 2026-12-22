@@ -30,6 +30,10 @@ internal static class StartupErrorHints
             return "Set OLLAMA_API_KEY in the environment or --env <file> (or choose a different --model provider).";
         if (Contains(message, "GH_TOKEN") || Contains(message, "GITHUB_TOKEN"))
             return "Set GH_TOKEN or GITHUB_TOKEN in the environment or --env <file> for the copilot provider (or choose a different --model).";
+        if (Contains(message, "MISTRAL_API_URL"))
+            return "Set MISTRAL_API_URL to https://api.mistral.ai, https://api.eu.mistral.ai, or https://api.us.mistral.ai (or unset it for the default).";
+        if (Contains(message, "MISTRAL_API_KEY"))
+            return "Set MISTRAL_API_KEY in the environment or --env <file> for the mistral provider (or choose a different --model).";
         if (Contains(message, "OLLAMA_URL"))
             return "Check OLLAMA_URL in the environment or --env <file> (default: http://localhost:11434).";
 

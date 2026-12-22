@@ -314,7 +314,8 @@ public sealed class ContextCompactor
     /// Returns <c>true</c> if the exception (or any inner exception in its chain)
     /// contains a string indicating the context window was exceeded, such as
     /// "model_max_prompt_tokens_exceeded", "context window exceeds limit",
-    /// "maximum context length", "max prompt tokens", or "prompt too long".
+    /// "maximum context length", "max prompt tokens", "prompt too long", or
+    /// "invalid_request_prompt_too_long".
     /// </summary>
     /// <param name="ex">The exception to inspect.</param>
     /// <returns><c>true</c> if a context-overflow error was found; otherwise <c>false</c>.</returns>
@@ -327,7 +328,8 @@ public sealed class ContextCompactor
                 (msg.Contains("context window exceeds", StringComparison.OrdinalIgnoreCase) && msg.Contains("limit", StringComparison.OrdinalIgnoreCase)) ||
                 msg.Contains("maximum context length", StringComparison.OrdinalIgnoreCase) ||
                 msg.Contains("max prompt tokens", StringComparison.OrdinalIgnoreCase) ||
-                msg.Contains("prompt too long", StringComparison.OrdinalIgnoreCase))
+                msg.Contains("prompt too long", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
