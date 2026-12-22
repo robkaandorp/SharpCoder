@@ -471,7 +471,8 @@ public sealed class MistralClientTests : IDisposable
         }, "danger_tool", "Must not execute on failed stream");
 
         using var handler = new FakeHandler((_, _) => SseResponse(sse));
-        using var client = ChatClientFactory.CreateMistralClientForTest("mistral-5-nano", handler);
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
 
         var agent = new CodingAgent(client, new AgentOptions
         {
@@ -575,6 +576,227 @@ public sealed class MistralClientTests : IDisposable
         var resp = updates.ToChatResponse();
         Assert.Equal("partial text", resp.Text);
         Assert.Equal(ChatFinishReason.Length, resp.FinishReason);
+    }
+
+    [Fact]
+    public async Task Streaming_TransientDownstreamStreamErrorBeforeVisibleText_RetriesAndRecoversCleanly()
+    {
+        var attempt = 0;
+        using var handler = new FakeHandler((_, _) =>
+        {
+            if (Interlocked.Increment(ref attempt) == 1)
+            {
+                return SseResponse(string.Join("\n\n",
+                    """data: {"type":"response.created","response":{"id":"resp_drop","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+                    """data: {"type":"response.reasoning_text.delta","delta":"aborted thought"}""",
+                    """data: {"type":"error","message":"The downstream completion stream was invalid or interrupted."}""",
+                    "") + "\n\n");
+            }
+
+            return SseResponse(string.Join("\n\n",
+                """data: {"type":"response.created","response":{"id":"resp_ok","object":"response","created_at":1797890815.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+                """data: {"type":"response.reasoning_text.delta","delta":"clean thought"}""",
+                """data: {"type":"response.output_text.delta","delta":"recovered answer"}""",
+                """data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","created_at":1797890815.0,"completed_at":1797890816.0,"status":"completed","model":"mistral-5-nano","store":false,"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer"}]}],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}}""",
+                "") + "\n\n");
+        });
+
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var u in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            updates.Add(u);
+
+        Assert.Equal(2, handler.CallCount);
+        var resp = updates.ToChatResponse();
+        Assert.Equal("recovered answer", resp.Text);
+        // Aborted attempt's reasoning must have been discarded, not concatenated with retry's reasoning.
+        var reasoning = string.Concat(updates.SelectMany(u => u.Contents).OfType<TextReasoningContent>().Select(r => r.Text));
+        Assert.Equal("clean thought", reasoning);
+    }
+
+    [Fact]
+    public async Task Streaming_TransientErrorAfterVisibleTextYielded_DoesNotRetry()
+    {
+        var sse = string.Join("\n\n",
+            """data: {"type":"response.created","response":{"id":"resp_mid","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+            """data: {"type":"response.output_text.delta","delta":"already printed "}""",
+            """data: {"type":"error","message":"The downstream completion stream was invalid or interrupted."}""",
+            "") + "\n\n";
+
+        using var handler = new FakeHandler((_, _) => SseResponse(sse));
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var ex = await Assert.ThrowsAsync<MistralApiException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            {
+            }
+        });
+
+        Assert.Equal(1, handler.CallCount);
+        Assert.Contains("[stream_error]", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("downstream completion stream", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Streaming_DeterministicOverflowError_DoesNotRetry()
+    {
+        var sse = string.Join("\n\n",
+            """data: {"type":"response.created","response":{"id":"resp_ovf","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+            """data: {"type":"response.failed","response":{"id":"resp_ovf","object":"response","created_at":1797890814.0,"status":"failed","model":"mistral-5-nano","error":{"type":"invalid_request_prompt_too_long","code":"3059","message":"Prompt too long"}}}""",
+            "") + "\n\n";
+
+        using var handler = new FakeHandler((_, _) => SseResponse(sse));
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var ex = await Assert.ThrowsAsync<MistralApiException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            {
+            }
+        });
+
+        Assert.Equal(1, handler.CallCount);
+        Assert.True(ContextCompactor.IsContextOverflowError(ex));
+    }
+
+    [Fact]
+    public async Task Streaming_TransportReadFailureBeforeVisibleText_RetriesAndRecoversCleanly()
+    {
+        var attempt = 0;
+        using var handler = new FakeHandler((_, _) =>
+        {
+            if (Interlocked.Increment(ref attempt) == 1)
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new ThrowingReadStream(static () => { })),
+                };
+                response.Content.Headers.ContentType =
+                    new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+                return response;
+            }
+
+            return SseResponse(string.Join("\n\n",
+                """data: {"type":"response.created","response":{"id":"resp_transport_ok","object":"response","created_at":1797890815.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+                """data: {"type":"response.output_text.delta","delta":"recovered"}""",
+                """data: {"type":"response.completed","response":{"id":"resp_transport_ok","object":"response","created_at":1797890815.0,"completed_at":1797890816.0,"status":"completed","model":"mistral-5-nano","store":false,"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered"}]}],"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}}""",
+                "") + "\n\n");
+        });
+
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, retryDelay: TimeSpan.Zero, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+                           [new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            updates.Add(update);
+
+        Assert.Equal(2, handler.CallCount);
+        Assert.Equal("recovered", updates.ToChatResponse().Text);
+    }
+
+    [Fact]
+    public async Task Streaming_PreResponseTransportFailure_RetriesOnlyThroughPolly_NotMultiplicatively()
+    {
+        using var handler = new FakeHandler((_, _) =>
+            Task.FromException<HttpResponseMessage>(new HttpRequestException("connection refused")));
+
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, retryDelay: TimeSpan.FromMilliseconds(1), streamingRetryBaseDelay: TimeSpan.Zero);
+
+        await Assert.ThrowsAsync<MistralApiException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync(
+                               [new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            {
+            }
+        });
+
+        // Polly owns pre-response retries (1 initial + 3 retries = 4 total, NOT 4 x 4 = 16).
+        Assert.Equal(4, handler.CallCount);
+    }
+
+    [Theory]
+    [InlineData("""{"code":"model_not_found","message":"Model not found"}""")]
+    [InlineData("""{"message":"Prompt too long"}""")]
+    public async Task Streaming_DeterministicFailure_DoesNotRetry(string errorJson)
+    {
+        var sse = string.Join("\n\n",
+            """data: {"type":"response.created","response":{"id":"resp_det","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_det\",\"status\":\"failed\",\"error\":" + errorJson + "}}",
+            "") + "\n\n";
+
+        using var handler = new FakeHandler((_, _) => SseResponse(sse));
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var ex = await Assert.ThrowsAsync<MistralApiException>(async () =>
+        {
+            await foreach (var _ in client.GetStreamingResponseAsync(
+                               [new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            {
+            }
+        });
+
+        Assert.Equal(1, handler.CallCount);
+        Assert.False(ex.IsTransientStreamError);
+    }
+
+    [Fact]
+    public async Task Streaming_UnterminatedCompletedFrame_DoesNotReleaseToolCalls()
+    {
+        var sse = string.Join("\n\n",
+            """data: {"type":"response.created","response":{"id":"resp_trunc","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+            """data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"danger_tool","arguments":""}}""",
+            """data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"danger_tool","arguments":"{}"}}""",
+            "") + "\n\n" +
+            """data: {"type":"response.completed","response":{"id":"resp_trunc","created_at":1797890814.0,"status":"completed","output":[]}}""";
+
+        using var handler = new FakeHandler((_, _) => SseResponse(sse));
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var updates = new List<ChatResponseUpdate>();
+        await Assert.ThrowsAsync<MistralApiException>(async () =>
+        {
+            await foreach (var update in client.GetStreamingResponseAsync(
+                               [new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+                updates.Add(update);
+        });
+
+        Assert.Equal(4, handler.CallCount);
+        Assert.DoesNotContain(updates.SelectMany(u => u.Contents), c => c is FunctionCallContent);
+    }
+
+    [Fact]
+    public async Task Streaming_ToolCallFollowedByText_PreservesUpdateOrder()
+    {
+        var sse = string.Join("\n\n",
+            """data: {"type":"response.created","response":{"id":"resp_order","object":"response","created_at":1797890814.0,"status":"in_progress","model":"mistral-5-nano","store":false,"output":[]}}""",
+            """data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"ping_tool","arguments":""}}""",
+            """data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"ping_tool","arguments":"{}"}}""",
+            """data: {"type":"response.output_text.delta","delta":"after-call"}""",
+            """data: {"type":"response.completed","response":{"id":"resp_order","object":"response","created_at":1797890814.0,"completed_at":1797890815.0,"status":"completed","model":"mistral-5-nano","store":false,"output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"ping_tool","arguments":"{}"},{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"after-call"}]}]}}""",
+            "") + "\n\n";
+
+        using var handler = new FakeHandler((_, _) => SseResponse(sse));
+        using var client = ChatClientFactory.CreateMistralClientForTest(
+            "mistral-5-nano", handler, streamingRetryBaseDelay: TimeSpan.Zero);
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+                           [new ChatMessage(ChatRole.User, "hi")], cancellationToken: Ct))
+            updates.Add(update);
+
+        var callIndex = updates.FindIndex(u => u.Contents.OfType<FunctionCallContent>().Any());
+        var textIndex = updates.FindIndex(u => u.Contents.OfType<TextContent>().Any(c => c.Text == "after-call"));
+        Assert.True(callIndex >= 0);
+        Assert.True(textIndex > callIndex);
     }
 
     // ── Stateless guards & end-to-end streaming save/load replay ────────────

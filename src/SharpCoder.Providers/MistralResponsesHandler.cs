@@ -14,11 +14,13 @@ namespace SharpCoder.Providers;
 internal sealed class MistralApiException : InvalidOperationException
 {
     internal int? StatusCode { get; }
+    internal bool IsTransientStreamError { get; }
 
-    internal MistralApiException(string message, int? statusCode = null)
+    internal MistralApiException(string message, int? statusCode = null, bool isTransientStreamError = false)
         : base(message)
     {
         StatusCode = statusCode;
+        IsTransientStreamError = isTransientStreamError;
     }
 }
 
@@ -33,6 +35,7 @@ internal sealed class MistralResponseObservation
     internal static readonly AsyncLocal<MistralResponseObservation?> Current = new();
 
     internal string? IncompleteReason { get; set; }
+    internal bool ReceivedHttp200Stream { get; set; }
 }
 
 /// <summary>
@@ -128,7 +131,7 @@ internal sealed class MistralDiagnosticsHandler : DelegatingHandler
 ///   <c>background: true</c>, and non-POST continuation requests), and <c>reasoning.effort</c>
 ///   <c>"extra_high"</c>/<c>"xhigh"</c> → <c>"max"</c>.</description></item>
 ///   <item><description>Body-read or parsing failures after HTTP 200 never trigger Polly retries of
-///   a billable POST request.</description></item>
+///   a billable POST request; the client adapter separately bounds transient SSE retries.</description></item>
 ///   <item><description>Final non-2xx responses are bounded and converted into credential-free
 ///   <see cref="MistralApiException"/>s before <c>OpenAI 2.15.0</c> can buffer open SSE error
 ///   streams or oversized payloads without cancellation.</description></item>
@@ -403,18 +406,17 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
         string? rawType,
         string? rawCode,
         string? rawMessage,
-        string apiKey)
+        string apiKey,
+        bool isFromSseStream = false)
     {
         var safeType = SanitizeAndRedact(rawType, apiKey, 64);
         var safeCode = SanitizeAndRedact(rawCode, apiKey, 64);
         var safeMsg = SanitizeAndRedact(rawMessage, apiKey, MaxSanitizedErrorChars);
 
-        // Classify context overflow strictly from structured error metadata.
-        var isOverflow =
-            string.Equals(safeType, "invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(safeCode, "invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) ||
-            safeMsg.Contains("invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) ||
-            safeMsg.Contains("maximum context length", StringComparison.OrdinalIgnoreCase);
+        // Classify context overflow from structured metadata and the provider's human-readable
+        // overflow messages. In particular, do not retry a failed response merely because its
+        // message says "Prompt too long" without a machine-readable overflow tag.
+        var isOverflow = IsContextOverflow(safeType, safeCode, safeMsg);
 
         var sb = new StringBuilder();
         sb.Append(status is { } s ? $"Mistral API error (HTTP {s})" : "Mistral API error");
@@ -432,8 +434,41 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
         else
             sb.Append('.');
 
-        return new MistralApiException(sb.ToString(), status);
+        var isTransient = isFromSseStream &&
+                          IsTransientStreamError(safeType, safeCode, safeMsg);
+        return new MistralApiException(sb.ToString(), status, isTransient);
     }
+
+    /// <summary>
+    /// Classifies an already sanitized SSE error. Unknown server/stream errors are retryable;
+    /// deterministic request, authentication, permission, and lookup failures are not.
+    /// </summary>
+    internal static bool IsTransientStreamError(string? safeType, string? safeCode, string? safeMessage)
+        => !IsContextOverflow(safeType, safeCode, safeMessage) &&
+           !IsDeterministicClientError(safeType, safeCode);
+
+    private static bool IsContextOverflow(string? safeType, string? safeCode, string? safeMessage)
+        => string.Equals(safeType, "invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(safeCode, "invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) ||
+           safeMessage?.Contains("invalid_request_prompt_too_long", StringComparison.OrdinalIgnoreCase) == true ||
+           safeMessage?.Contains("maximum context length", StringComparison.OrdinalIgnoreCase) == true ||
+           safeMessage?.Contains("max prompt tokens", StringComparison.OrdinalIgnoreCase) == true ||
+           safeMessage?.Contains("prompt too long", StringComparison.OrdinalIgnoreCase) == true ||
+           safeMessage?.Contains("model_max_prompt_tokens_exceeded", StringComparison.OrdinalIgnoreCase) == true;
+
+    private static bool IsDeterministicClientError(string? safeType, string? safeCode)
+    {
+        if (safeCode is "1500" or "3051" or "3059")
+            return true;
+
+        return StartsWithAny(safeType, "invalid_request", "authentication", "permission", "not_found",
+                   "model_not_found", "bad_request", "context_length", "unauthorized", "invalid_api_key") ||
+               StartsWithAny(safeCode, "invalid_request", "authentication", "permission", "not_found",
+                   "model_not_found", "bad_request", "context_length", "unauthorized", "invalid_api_key");
+    }
+
+    private static bool StartsWithAny(string? value, params string[] prefixes)
+        => value is not null && prefixes.Any(prefix => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
 
     private static void ExtractStructuredErrorFields(
         JsonElement errObj,
@@ -766,10 +801,14 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
 
     private static async Task WrapSseResponseAsync(HttpResponseMessage response, string apiKey, CancellationToken ct)
     {
+        var observation = MistralResponseObservation.Current.Value;
+        if (observation is not null)
+            observation.ReceivedHttp200Stream = true;
+
         var originalContent = response.Content;
         var innerStream = await originalContent.ReadAsStreamAsync(ct).ConfigureAwait(false);
         var normalizingStream = new MistralSseTimestampNormalizingStream(
-            innerStream, originalContent, apiKey, MistralResponseObservation.Current.Value);
+            innerStream, originalContent, apiKey, observation);
 
         var replacement = new StreamContent(normalizingStream);
         CopyNonBodyHeaders(originalContent.Headers, replacement.Headers);
@@ -922,21 +961,35 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
                 if (_readOffset >= _readLength)
                 {
                     _readOffset = 0;
-                    _readLength = await _inner.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        _readLength = await _inner.ReadAsync(_readBuffer, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is IOException or HttpRequestException)
+                    {
+                        // A disconnected HTTP body can surface as IOException/HttpRequestException
+                        // instead of a clean zero-byte read. Keep the raw transport exception and
+                        // its potentially sensitive messages out of the public error contract.
+                        throw new MistralApiException(
+                            "Mistral SSE stream was interrupted while reading.",
+                            isTransientStreamError: true);
+                    }
+
                     if (_readLength == 0)
                     {
                         _eof = true;
-                        if (!_oversizedEvent && _eventBuffer.WrittenCount > 0)
-                        {
-                            ProcessCompleteEvent(_eventBuffer.WrittenSpan);
-                            _eventBuffer.Clear();
-                            ResetEventState();
-                        }
-
+                        // Only a fully framed event is dispatched. Processing an unterminated
+                        // leftover buffer here could turn a truncated response.completed frame
+                        // into a valid terminal event and release buffered tool calls.
                         if (!_sawCompleted && !_sawIncomplete)
                         {
                             throw new MistralApiException(
-                                "Mistral SSE stream ended prematurely before a terminal response event.");
+                                "Mistral SSE stream ended prematurely before a terminal response event.",
+                                isTransientStreamError: true);
                         }
 
                         if (_pendingChunks.Count > 0)
@@ -1032,7 +1085,8 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
 
         private void ResetEventState()
         {
-            _lastWasCr = false;
+            // Keep _lastWasCr intact so the trailing '\n' of a '\r\n\r\n' event boundary is
+            // recognized as the second half of '\r\n' rather than a stray blank line.
             _lineHasContent = false;
             _dataLineCount = 0;
         }
@@ -1101,7 +1155,7 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
                 // If an event: error line carried non-JSON text, still fail safely.
                 if (string.Equals(eventFieldName, "error", StringComparison.OrdinalIgnoreCase))
                 {
-                    throw FormatStructuredApiException(null, "stream_error", null, joinedData, _apiKey);
+                    throw FormatStructuredApiException(null, "stream_error", null, joinedData, _apiKey, isFromSseStream: true);
                 }
                 _pendingChunks.Enqueue(rawEvent.ToArray());
                 return;
@@ -1114,18 +1168,34 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
             }
 
             var eventType = root["type"] is JsonValue tv && tv.TryGetValue<string>(out var t) ? t : eventFieldName;
+            // The SSE event field is authoritative for failure frames. A provider payload must
+            // not be able to disguise event: error as an ordinary response event by adding its
+            // own "type" property.
+            if (string.Equals(eventFieldName, "error", StringComparison.OrdinalIgnoreCase))
+                eventType = "error";
+            else if (string.Equals(eventFieldName, "response.failed", StringComparison.OrdinalIgnoreCase))
+                eventType = "response.failed";
 
             if (string.Equals(eventType, "error", StringComparison.OrdinalIgnoreCase))
             {
-                ExtractStructuredErrorFieldsFromNode(root["error"] as JsonObject ?? root, out var et, out var ec, out var em);
-                throw FormatStructuredApiException(null, et ?? "stream_error", ec, em ?? "Mistral stream returned an error event.", _apiKey);
+                var nestedError = root["error"] as JsonObject;
+                ExtractStructuredErrorFieldsFromNode(nestedError ?? root, out var et, out var ec, out var em);
+                // When root["error"] is absent, root["type"] is just the SSE event name ("error");
+                // prefer an explicit code or "stream_error" for clearer diagnostics.
+                if (nestedError is null && string.Equals(et, "error", StringComparison.OrdinalIgnoreCase))
+                    et = null;
+                throw FormatStructuredApiException(
+                    null, et ?? ec ?? "stream_error", ec, em ?? "Mistral stream returned an error event.", _apiKey,
+                    isFromSseStream: true);
             }
 
             if (string.Equals(eventType, "response.failed", StringComparison.OrdinalIgnoreCase))
             {
                 var errObj = (root["response"] as JsonObject)?["error"] as JsonObject ?? root["error"] as JsonObject;
                 ExtractStructuredErrorFieldsFromNode(errObj, out var et, out var ec, out var em);
-                throw FormatStructuredApiException(null, et ?? "response_failed", ec, em ?? "Mistral response failed.", _apiKey);
+                throw FormatStructuredApiException(
+                    null, et ?? "response_failed", ec, em ?? "Mistral response failed.", _apiKey,
+                    isFromSseStream: true);
             }
 
             if (string.Equals(eventType, "response.output_item.added", StringComparison.OrdinalIgnoreCase) ||
@@ -1151,7 +1221,9 @@ internal sealed class MistralResponsesHandler : DelegatingHandler
                     if (string.Equals(respStatus, "failed", StringComparison.OrdinalIgnoreCase))
                     {
                         ExtractStructuredErrorFieldsFromNode(nestedResponse["error"] as JsonObject, out var et, out var ec, out var em);
-                        throw FormatStructuredApiException(null, et ?? "response_failed", ec, em ?? "Mistral response failed.", _apiKey);
+                        throw FormatStructuredApiException(
+                            null, et ?? "response_failed", ec, em ?? "Mistral response failed.", _apiKey,
+                            isFromSseStream: true);
                     }
 
                     _sawCompleted = true;

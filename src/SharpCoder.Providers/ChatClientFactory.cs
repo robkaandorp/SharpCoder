@@ -1011,7 +1011,8 @@ public static class ChatClientFactory
     private static IChatClient CreateMistralClient(
         string model,
         HttpMessageHandler? terminalHandler = null,
-        TimeSpan? retryDelay = null)
+        TimeSpan? retryDelay = null,
+        TimeSpan? streamingRetryBaseDelay = null)
     {
         var apiKey = ResolveMistralApiKey()
             ?? throw new InvalidOperationException("MISTRAL_API_KEY is required for mistral provider");
@@ -1022,8 +1023,9 @@ public static class ChatClientFactory
         var endpoint = MistralEndpoint.Resolve();
         var terminal = terminalHandler ?? CreateMistralDefaultTerminalHandler();
         // Order: MistralResponsesHandler (outer: one-time request normalization + post-Polly response
-        // normalization & bounded error conversion) -> ResilienceHandler (Polly sole retry owner with
+        // normalization & bounded error conversion) -> ResilienceHandler (pre-response HTTP retries with
         // redacted exception logs) -> MistralDiagnosticsHandler (metadata-only per attempt) -> terminal.
+        // MistralResponsesChatClient owns a separate bounded post-200 SSE retry loop.
         var handlerChain = new MistralResponsesHandler(
             CreateResilientHandler(
                 new MistralDiagnosticsHandler(terminal),
@@ -1043,15 +1045,16 @@ public static class ChatClientFactory
                 {
                     Endpoint = endpoint.ResponsesApiBaseUri,
                     Transport = new System.ClientModel.Primitives.HttpClientPipelineTransport(httpClient),
-                    // Disable OpenAI SDK retries so Polly (CreateResilientHandler) is the sole
-                    // retry owner (prevents multiplicative 16x retries on billable POST requests).
+                    // Disable OpenAI SDK retries. Polly handles pre-response HTTP failures and
+                    // the Mistral client handles post-200 SSE failures; no third retry layer.
                     RetryPolicy = new System.ClientModel.Primitives.ClientRetryPolicy(0),
                     NetworkTimeout = TimeSpan.FromMinutes(30),
                 });
 
             var inner = new MistralResponsesChatClient(
                 openAiClient.GetResponsesClient().AsIChatClient(model),
-                apiKey);
+                apiKey,
+                streamingRetryBaseDelay: streamingRetryBaseDelay);
             return new OwnedHttpChatClient(inner, httpClient);
         }
         catch
@@ -1071,13 +1074,14 @@ public static class ChatClientFactory
 
     /// <summary>
     /// Test seam: builds the full production Mistral client stack over an injectable
-    /// <paramref name="terminalHandler"/> and optional fast <paramref name="retryDelay"/>.
+    /// <paramref name="terminalHandler"/> and optional fast retry delays.
     /// </summary>
     internal static IChatClient CreateMistralClientForTest(
         string model,
         HttpMessageHandler terminalHandler,
-        TimeSpan? retryDelay = null)
-        => CreateMistralClient(model, terminalHandler, retryDelay);
+        TimeSpan? retryDelay = null,
+        TimeSpan? streamingRetryBaseDelay = null)
+        => CreateMistralClient(model, terminalHandler, retryDelay, streamingRetryBaseDelay);
 
     /// <summary>
     /// An <see cref="IChatClient"/> decorator that wraps an inner client together with an
