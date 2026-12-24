@@ -182,7 +182,7 @@ var result = await agent.ExecuteAsync("What does this screenshot show?", images,
 Console.WriteLine(result.Message);
 ```
 
-Images count toward `AgentSession.EstimatedContextTokens` with a flat per-attachment estimate. Image attachments are not persisted across `AgentSession.SaveAsync`/`LoadAsync` or `Fork()`.
+Images and PDFs count toward `AgentSession.EstimatedContextTokens` (images use a flat per-attachment estimate; `application/pdf` scales with byte size: `bytes / 200`, floor `1,500`, cap `200,000`). Sanitized leaf filenames are preserved on `DataContent.Name` in `BuildUserMessage`. Core `SharpCoder` also provides `ImageAttachmentValidation` (extension, canonical base-MIME, magic-byte signature, and ISO BMFF `ftyp`/HEIC brand checks), `AgentOptions.OnElideAttachmentAsync` (post-checkpoint offloading hook replacing elided attachments with text stubs), and `ToolAttachmentInjection` (turn-scoped side channel that injects tool-loaded attachments as synthetic `ChatRole.User` messages marked with `SyntheticUserMessageProperty` so providers reliably accept them across tool rounds and mid-loop compaction). In the library, raw `DataContent` stays in `AgentSession.MessageHistory` only as serialized by the caller; managed CLI sessions automatically offload incompatible or compacted attachments into `<session>/artifacts/attachments/`.
 
 ## Sub-agents
 
@@ -796,6 +796,7 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | `/models [provider] [all] [refresh] [text\|id]` | List the chat models of every configured provider (active one first), or of one named provider (`copilot`, `ollama-cloud`, `ollama-local`, `mistral`); an exact id shows its details |
 | `/reasoning [level]` | Show or set reasoning effort (`none`, `low`, `medium`, `high`, `extra-high`, `default`; saved in `session.json`) |
 | `/context-window [tokens]` | Show or set the context window in tokens (`200000`, `200k`, `1m`; saved in `session.json`) |
+| `/attach [path... \| clipboard \| list \| remove <n\|name> \| clear]` | Stage image/PDF attachments for the next prompt (also `--attach <path>`, inline `@path` / `@"..."` / `@'...'` with `\@path` escape, drag-and-drop pills, and `Ctrl+V`/`Alt+V` clipboard PNG paste) |
 | `/session` | Show the active managed session: name, id, folder, home, history mode and session statistics |
 | `/session open <name>` | Switch to an existing managed session, make it current for this workdir, and restore its saved model settings |
 | `/session rename <name>` | Rename/move the active folder, updating the manifest and workdir registry |
@@ -815,6 +816,8 @@ When `OLLAMA_API_KEY` is set, the CLI registers `web_search` and `web_fetch` reg
 | `/code [path]` | Open VS Code (`code`) on the workdir, or on an existing file/folder inside it. Runs on the host even in sandbox mode; `SHARPCODER_CODE` overrides the command line |
 | `/clear` | Clear the screen (does not clear the conversation history) |
 | `/exit`, `/quit`, `/q` | Finalize the managed session and exit |
+
+The CLI also provides main-session multimodal image & PDF support via `--attach <path>` (repeatable), `/attach`, inline `@path` / `@"..."` / `@'...'` (`\@path` literal escape), drag-and-drop `[Image #N: ...]` / `[PDF #N: ...]` prompt pills, `Ctrl+V`/`Alt+V` (and interactive `/attach clipboard`) OS clipboard PNG paste, and the read-only agent tool `inspect_attachment` (confined to `WorkDirectory` — with container `/workspace` mapping — and `<session>/artifacts/attachments/`, never exposed to sub-agents, omitted on proven text-only models and `--ssh-sandbox`, and available in `--read-only`). PDFs and HEIC/HEIF fail closed unless explicitly advertised in the active model's catalog metadata; standard images warn-and-allow when catalog metadata is unavailable and block when proven unsupported. Incompatible or compacted attachments are offloaded to `<session>/artifacts/attachments/` and replaced with text stubs (remaining stubs if switching back to a capable model), and vision sub-agents can inspect them via `artifacts/attachments/<filename>`.
 
 Managed per-turn autosaves are silent and automatic; `/save` is removed. `latest.json` is written atomically (temp file + replace), so an interrupted save cannot leave a truncated, unloadable JSON file.
 

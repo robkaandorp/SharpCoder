@@ -74,6 +74,15 @@ exposes the lookup. GitHub Enterprise (`*.ghe.com`) is not supported.
   Mistral diagnostics record metadata only (status, host, path, model id, timing)
   and never write credentials, prompts, tool payloads, or raw error bodies.
   These diagnostic files are not produced by either Ollama provider.
+- Model catalogs expose structured multimodal capabilities via
+  `ProviderModelInfo.Media` (`ProviderMediaCapabilities`: `SupportsVision`,
+  strict ASCII-validated `SupportedMediaTypes`, `MaxPromptImages`, and
+  `MaxPromptImageSizeBytes`), `ExplicitlySupportsPdf`, and
+  `EvaluateMediaSupport(mediaType)` across GitHub Copilot, Mistral, and Ollama
+  (`/api/show`). `application/pdf`, `image/heic`, and `image/heif` fail closed
+  (`MediaSupportLevel.Unsupported`) unless explicitly advertised in
+  `SupportedMediaTypes`; standard images return `Unknown` when capability
+  metadata is unavailable and `Unsupported` when proven absent or excluded.
 
 ## License and source
 
