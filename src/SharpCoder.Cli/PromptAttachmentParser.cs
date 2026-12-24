@@ -16,7 +16,7 @@ internal sealed record PromptAttachmentParseResult(
 }
 
 /// <summary>
-/// Extracts inline <c>@path</c> and <c>@"path with spaces"</c> media references from user prompts.
+/// Extracts inline <c>@path</c>, <c>@"path with spaces"</c>, and <c>@'path with spaces'</c> media references from user prompts.
 /// Matches only when <c>@</c> is at the start of the prompt or preceded by whitespace (never email
 /// addresses like <c>user@example.com</c>), outside inline backticks and CommonMark fenced code
 /// blocks (<c>```</c> / <c>~~~</c> with up to 3 leading spaces and matching delimiter/length).
@@ -300,21 +300,53 @@ internal static class PromptAttachmentParser
         path = string.Empty;
         endIndex = atIndex;
 
-        if (atIndex + 2 >= prompt.Length || prompt[atIndex + 1] != '"')
+        if (atIndex + 2 >= prompt.Length)
             return false;
 
-        var start = atIndex + 2;
-        var close = prompt.IndexOf('"', start);
-        if (close <= start)
+        var quote = prompt[atIndex + 1];
+        if (quote is not ('"' or '\''))
             return false;
 
-        var candidate = prompt[start..close];
-        if (candidate.Contains('\n', StringComparison.Ordinal) || candidate.Contains('\r', StringComparison.Ordinal))
-            return false;
+        var sb = new StringBuilder();
+        var i = atIndex + 2;
+        while (i < prompt.Length)
+        {
+            var ch = prompt[i];
+            if (ch is '\n' or '\r')
+                return false;
 
-        path = candidate;
-        endIndex = close + 1;
-        return true;
+            // Match backslash-escaped quote (e.g. \" or \') while keeping all other backslashes
+            // literal for Windows paths.
+            if (ch == '\\' && i + 1 < prompt.Length && prompt[i + 1] == quote)
+            {
+                sb.Append(quote);
+                i += 2;
+                continue;
+            }
+
+            if (ch == quote)
+            {
+                // PowerShell escapes literal single quotes inside '...' by doubling them ('').
+                if (quote == '\'' && i + 1 < prompt.Length && prompt[i + 1] == '\'')
+                {
+                    sb.Append('\'');
+                    i += 2;
+                    continue;
+                }
+
+                if (sb.Length == 0)
+                    return false;
+
+                path = sb.ToString();
+                endIndex = i + 1;
+                return true;
+            }
+
+            sb.Append(ch);
+            i++;
+        }
+
+        return false;
     }
 
     private static bool TryMatchUnquotedToken(
@@ -327,7 +359,7 @@ internal static class PromptAttachmentParser
         endIndex = atIndex;
 
         var start = atIndex + 1;
-        if (start >= prompt.Length || char.IsWhiteSpace(prompt[start]) || prompt[start] == '"')
+        if (start >= prompt.Length || char.IsWhiteSpace(prompt[start]) || prompt[start] is '"' or '\'')
             return false;
 
         var end = start;

@@ -21,7 +21,8 @@ internal sealed class ReplInputBuffer
         int Id,
         string Label,
         string Content,
-        bool FromEditor);
+        bool FromEditor,
+        long AttachmentStagingId = 0);
 
     internal readonly record struct PlaceholderSpan(int Start, int Length);
 
@@ -51,6 +52,11 @@ internal sealed class ReplInputBuffer
 
     private readonly List<Element> _elements = [];
     private int _nextPasteId = 1;
+    private int _nextImagePillId = 1;
+    private int _nextPdfPillId = 1;
+
+    /// <summary>Invoked whenever an atomic attachment pill is explicitly deleted or cleared from the buffer.</summary>
+    public Action<long>? OnAttachmentTokenRemoved { get; set; }
 
     /// <summary>Logical cursor index in <c>[0..Count]</c>, where each placeholder counts as one atom.</summary>
     public int CursorIndex { get; private set; }
@@ -155,12 +161,65 @@ internal sealed class ReplInputBuffer
             InsertText(text);
     }
 
-    /// <summary>Clears the entire buffer and resets the paste counter.</summary>
+    /// <summary>
+    /// Inserts an atomic visual pill for a staged image or PDF attachment (e.g.
+    /// <c>[Image #1: ui.png]</c> or <c>[PDF #1: spec.pdf]</c>). Expanding the buffer emits the
+    /// readable filename with any leading <c>@</c> stripped so <see cref="PromptAttachmentParser"/>
+    /// never re-interprets a pill expansion as a separate inline attachment request.
+    /// </summary>
+    public void InsertAttachmentPill(long stagingId, string displayName, bool isPdf)
+    {
+        var safeName = ImageAttachmentValidation.SanitizeDisplayName(displayName)
+            ?? (isPdf ? "document.pdf" : "image.png");
+        var expandedName = safeName.TrimStart('@');
+        if (expandedName.Length == 0)
+            expandedName = isPdf ? "document.pdf" : "image.png";
+        var id = isPdf ? _nextPdfPillId++ : _nextImagePillId++;
+        var kind = isPdf ? "PDF" : "Image";
+        var label = $"[{kind} #{id}: {safeName}]";
+        var token = new PlaceholderToken(id, label, expandedName, FromEditor: false, AttachmentStagingId: stagingId);
+        _elements.Insert(CursorIndex, new Element(token));
+        CursorIndex++;
+    }
+
+    /// <summary>Returns a snapshot of the buffer's current elements and cursor (preserving attachment pills).</summary>
+    internal object SnapshotDraft() =>
+        (_elements.ToArray(), CursorIndex, _nextPasteId, _nextImagePillId, _nextPdfPillId);
+
+    /// <summary>Restores a snapshot previously captured by <see cref="SnapshotDraft"/> without firing removal callbacks.</summary>
+    internal void RestoreDraft(object snapshot)
+    {
+        var (elements, cursor, pasteId, imageId, pdfId) =
+            ((Element[], int, int, int, int))snapshot;
+        _elements.Clear();
+        _elements.AddRange(elements);
+        CursorIndex = Math.Clamp(cursor, 0, _elements.Count);
+        _nextPasteId = pasteId;
+        _nextImagePillId = imageId;
+        _nextPdfPillId = pdfId;
+    }
+
+    /// <summary>Returns all active attachment pills currently present in the buffer.</summary>
+    public IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)> GetAttachmentPills()
+    {
+        var result = new List<(long, string, bool)>();
+        foreach (var el in _elements)
+        {
+            if (el.Token is { AttachmentStagingId: > 0 } tok)
+                result.Add((tok.AttachmentStagingId, tok.Content, tok.Label.StartsWith("[PDF ", StringComparison.Ordinal)));
+        }
+        return result;
+    }
+
+    /// <summary>Clears the entire buffer and resets the paste/attachment pill counters.</summary>
     public void Clear()
     {
+        NotifyRemovedRange(0, _elements.Count);
         _elements.Clear();
         CursorIndex = 0;
         _nextPasteId = 1;
+        _nextImagePillId = 1;
+        _nextPdfPillId = 1;
     }
 
     /// <summary>
@@ -385,7 +444,7 @@ internal sealed class ReplInputBuffer
         if (CursorIndex <= 0)
             return false;
         CursorIndex--;
-        _elements.RemoveAt(CursorIndex);
+        RemoveAtCore(CursorIndex);
         return true;
     }
 
@@ -393,7 +452,7 @@ internal sealed class ReplInputBuffer
     {
         if (CursorIndex >= _elements.Count)
             return false;
-        _elements.RemoveAt(CursorIndex);
+        RemoveAtCore(CursorIndex);
         return true;
     }
 
@@ -406,7 +465,7 @@ internal sealed class ReplInputBuffer
         var count = end - CursorIndex;
         if (count <= 0)
             return false;
-        _elements.RemoveRange(CursorIndex, count);
+        RemoveRangeCore(CursorIndex, count);
         return true;
     }
 
@@ -419,7 +478,7 @@ internal sealed class ReplInputBuffer
         var count = CursorIndex - start;
         if (count <= 0)
             return false;
-        _elements.RemoveRange(start, count);
+        RemoveRangeCore(start, count);
         CursorIndex = start;
         return true;
     }
@@ -433,11 +492,11 @@ internal sealed class ReplInputBuffer
         {
             // At start of a continuation line: delete the preceding newline.
             CursorIndex--;
-            _elements.RemoveAt(CursorIndex);
+            RemoveAtCore(CursorIndex);
             return true;
         }
         var count = CursorIndex - lineStart;
-        _elements.RemoveRange(lineStart, count);
+        RemoveRangeCore(lineStart, count);
         CursorIndex = lineStart;
         return true;
     }
@@ -450,11 +509,48 @@ internal sealed class ReplInputBuffer
         if (lineEnd == CursorIndex)
         {
             // At end of a logical line: delete the newline itself.
-            _elements.RemoveAt(CursorIndex);
+            RemoveAtCore(CursorIndex);
             return true;
         }
-        _elements.RemoveRange(CursorIndex, lineEnd - CursorIndex);
+        RemoveRangeCore(CursorIndex, lineEnd - CursorIndex);
         return true;
+    }
+
+    private void RemoveAtCore(int index)
+    {
+        var el = _elements[index];
+        _elements.RemoveAt(index);
+        if (el.Token is { AttachmentStagingId: > 0 } token)
+            OnAttachmentTokenRemoved?.Invoke(token.AttachmentStagingId);
+    }
+
+    private void RemoveRangeCore(int start, int count)
+    {
+        NotifyRemovedRange(start, count);
+        _elements.RemoveRange(start, count);
+    }
+
+    private void NotifyRemovedRange(int start, int count)
+    {
+        var callback = OnAttachmentTokenRemoved;
+        if (callback is null || count <= 0)
+            return;
+
+        List<long>? removedIds = null;
+        for (var i = start; i < start + count; i++)
+        {
+            if (_elements[i].Token is { AttachmentStagingId: > 0 } token)
+            {
+                removedIds ??= [];
+                removedIds.Add(token.AttachmentStagingId);
+            }
+        }
+
+        if (removedIds is null)
+            return;
+
+        foreach (var id in removedIds)
+            callback(id);
     }
 
     internal static bool ShouldCollapse(string normalized) =>

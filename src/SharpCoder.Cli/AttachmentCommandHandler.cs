@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,13 +23,20 @@ internal sealed class AttachmentCommandHandler(
     ConsoleUi ui,
     PendingAttachments pending,
     string workDirectory,
-    Func<CancellationToken, Task<(string? ModelDisplay, ProviderModelInfo? ModelInfo)>> resolveActiveModelAsync)
+    Func<CancellationToken, Task<(string? ModelDisplay, ProviderModelInfo? ModelInfo)>> resolveActiveModelAsync,
+    Func<CancellationToken, Task<ClipboardImageResult>>? readClipboardImage = null,
+    Func<bool>? canUseClipboard = null)
 {
+    private const int MaxReportedErrors = ImageAttachmentValidation.MaxAttachmentCount;
+
     private readonly ConsoleUi _ui = ui;
     private readonly PendingAttachments _pending = pending;
     private readonly string _workDirectory = workDirectory;
     private readonly Func<CancellationToken, Task<(string? ModelDisplay, ProviderModelInfo? ModelInfo)>> _resolveActiveModelAsync =
         resolveActiveModelAsync;
+    private readonly Func<CancellationToken, Task<ClipboardImageResult>> _readClipboardImage =
+        readClipboardImage ?? ClipboardImageReader.TryReadPngAsync;
+    private readonly Func<bool> _canUseClipboard = canUseClipboard ?? (() => true);
 
     public async Task HandleAsync(string? arg, CancellationToken ct = default)
     {
@@ -42,6 +50,22 @@ internal sealed class AttachmentCommandHandler(
             (tokens.Count == 1 && string.Equals(tokens[0], "list", StringComparison.OrdinalIgnoreCase)))
         {
             ShowList();
+            return;
+        }
+
+        if (string.Equals(tokens[0], "clipboard", StringComparison.OrdinalIgnoreCase))
+        {
+            if (tokens.Count > 1)
+            {
+                _ui.Error("/attach clipboard takes no arguments.");
+                return;
+            }
+            if (!_canUseClipboard())
+            {
+                _ui.Error("/attach clipboard requires an interactive terminal (unavailable in redirected, plain, or --raw mode).");
+                return;
+            }
+            await TryStageClipboardImageAsync(ct).ConfigureAwait(false);
             return;
         }
 
@@ -155,6 +179,137 @@ internal sealed class AttachmentCommandHandler(
             return;
         }
 
+        await TryStagePathsCoreAsync(loaded, existing, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Validates and stages already-resolved media paths (used by drag-and-drop detection in
+    /// <see cref="InteractiveReplReader"/>). Returns the assigned staging IDs and metadata for
+    /// atomic prompt pills.
+    /// </summary>
+    public async Task<IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)>> TryStagePathsAsync(
+        IReadOnlyList<string> resolvedPaths,
+        CancellationToken ct = default)
+    {
+        if (resolvedPaths.Count == 0)
+            return [];
+
+        var existing = _pending.Snapshot();
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seenResolved = new HashSet<string>(existing.Select(e => e.SourcePath), pathComparer);
+        var remainingCount = ImageAttachmentValidation.MaxAttachmentCount - existing.Count;
+        var remainingBytes = ImageAttachmentValidation.MaxTotalBytes - existing.Sum(e => e.SizeBytes);
+
+        var loaded = new List<StagedAttachment>(Math.Min(resolvedPaths.Count, Math.Max(0, remainingCount)));
+        var errors = new List<string>();
+        var loadAttempts = 0;
+        foreach (var resolved in resolvedPaths)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!seenResolved.Add(resolved))
+                continue;
+
+            if (remainingCount <= 0 || loadAttempts >= ImageAttachmentValidation.MaxAttachmentCount)
+            {
+                if (errors.Count < MaxReportedErrors)
+                    errors.Add($"Too many attachments: maximum is {ImageAttachmentValidation.MaxAttachmentCount} per message.");
+                break;
+            }
+
+            loadAttempts++;
+            if (AttachmentInputLoader.TryLoadResolvedFile(
+                    resolved,
+                    Path.GetFileName(resolved),
+                    remainingBytes,
+                    allowSignatureOnly: false,
+                    ct,
+                    out var item,
+                    out var error) &&
+                item is not null)
+            {
+                loaded.Add(item);
+                remainingCount--;
+                remainingBytes -= item.SizeBytes;
+            }
+            else
+            {
+                if (errors.Count < MaxReportedErrors)
+                    errors.Add(error ?? $"Could not load '{TerminalSanitizer.SanitizeSingleLine(Path.GetFileName(resolved), 120)}'.");
+                if (remainingBytes <= 0 || errors.Count >= MaxReportedErrors)
+                    break;
+            }
+        }
+
+        if (errors.Count > 0)
+        {
+            foreach (var err in errors)
+                _ui.Error(err);
+            return [];
+        }
+
+        if (loaded.Count == 0)
+        {
+            _ui.Info($"already staged — {PendingAttachments.FormatCountLabel(_pending.Count)} pending.");
+            return [];
+        }
+
+        return await TryStagePathsCoreAsync(loaded, existing, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Captures a PNG image from the OS clipboard, validates signature/limits/capabilities, and stages it.
+    /// Returns the assigned staging ID and filename on success, or <see langword="null"/> otherwise.
+    /// </summary>
+    public async Task<(long StagingId, string DisplayName)?> TryStageClipboardImageAsync(CancellationToken ct = default)
+    {
+        var clip = await _readClipboardImage(ct).ConfigureAwait(false);
+        if (!clip.Succeeded || clip.PngBytes is null || clip.PngBytes.Length == 0)
+        {
+            _ui.Warning(clip.ErrorMessage ?? "No image found on the clipboard.");
+            return null;
+        }
+
+        if (clip.PngBytes.Length > ImageAttachmentValidation.MaxTotalBytes)
+        {
+            _ui.Error(
+                $"Clipboard image ({AttachmentInputLoader.FormatBytes(clip.PngBytes.Length)}) exceeds the maximum allowed size of " +
+                $"{AttachmentInputLoader.FormatBytes(ImageAttachmentValidation.MaxTotalBytes)}.");
+            return null;
+        }
+
+        if (!ImageAttachmentValidation.HasValidSignature(clip.PngBytes, "image/png"))
+        {
+            _ui.Error("Clipboard data does not contain a valid PNG image signature.");
+            return null;
+        }
+
+        var fileName = ImageAttachmentValidation.SanitizeDisplayName(clip.FileName) ?? ClipboardImageReader.GenerateFileName();
+        var item = new StagedAttachment(
+            new ImageAttachment
+            {
+                Data = clip.PngBytes,
+                MediaType = "image/png",
+                Name = fileName,
+            },
+            $"clipboard:{fileName}",
+            clip.PngBytes.Length);
+
+        var existing = _pending.Snapshot();
+        var staged = await TryStagePathsCoreAsync([item], existing, ct).ConfigureAwait(false);
+        if (staged.Count == 0)
+            return null;
+
+        return (staged[0].StagingId, staged[0].DisplayName);
+    }
+
+    /// <summary>Unstages one attachment when its atomic pill is deleted from the prompt buffer.</summary>
+    public void UnstageById(long stagingId) => _pending.TryRemoveById(stagingId, out _);
+
+    private async Task<IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)>> TryStagePathsCoreAsync(
+        List<StagedAttachment> loaded,
+        IReadOnlyList<StagedAttachment> existing,
+        CancellationToken ct)
+    {
         var (modelDisplay, modelInfo) = await _resolveActiveModelAsync(ct).ConfigureAwait(false);
         var combined = new List<StagedAttachment>(existing.Count + loaded.Count);
         combined.AddRange(existing);
@@ -168,10 +323,14 @@ internal sealed class AttachmentCommandHandler(
         {
             foreach (var err in compat.Errors)
                 _ui.Error(err);
-            return;
+            return [];
         }
 
-        _pending.AddRange(loaded);
+        var ids = _pending.AddRangeTracked(loaded);
+        var result = new (long StagingId, string DisplayName, bool IsPdf)[loaded.Count];
+        for (var i = 0; i < loaded.Count; i++)
+            result[i] = (ids[i], loaded[i].DisplayName, loaded[i].IsPdf);
+
         if (loaded.Count == 1)
         {
             var item = loaded[0];
@@ -186,6 +345,8 @@ internal sealed class AttachmentCommandHandler(
                 $"staged {loaded.Count} attachments ({names}) — " +
                 $"{PendingAttachments.FormatCountLabel(_pending.Count)} pending.");
         }
+
+        return result;
     }
 
     /// <summary>

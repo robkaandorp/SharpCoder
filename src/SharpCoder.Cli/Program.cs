@@ -240,7 +240,10 @@ internal static class Program
                     : factory.ResolvedModel;
                 var info = await factory.LookupModelInfoWithListFallbackAsync(model, ct).ConfigureAwait(false);
                 return (model, info);
-            });
+            },
+            canUseClipboard: () => ui.CanUseInteractiveReplEditor &&
+                                   !Console.IsInputRedirected &&
+                                   !Console.IsOutputRedirected);
         var sessionCommands = new SessionCommandHandler(
             sessions,
             ui,
@@ -748,7 +751,11 @@ internal static class Program
             setTreatControlCAsInput: v =>
             {
                 try { Console.TreatControlCAsInput = v; } catch { }
-            });
+            },
+            workDirectory: options.WorkDirectory,
+            tryStageDroppedPaths: attachmentCommands.TryStagePathsAsync,
+            tryPasteClipboardImage: attachmentCommands.TryStageClipboardImageAsync,
+            onAttachmentPillRemoved: attachmentCommands.UnstageById);
         string? pendingDraft = null;
 
         while (!shutdownToken.IsCancellationRequested)

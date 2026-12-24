@@ -48,6 +48,10 @@ internal sealed class InteractiveReplReader
     private readonly Action<bool>? _setTreatControlCAsInput;
     private readonly bool _isUnix;
     private readonly InputOwnershipGate? _inputOwnership;
+    private readonly string? _workDirectory;
+    private readonly Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)>>>? _tryStageDroppedPaths;
+    private readonly Func<CancellationToken, Task<(long StagingId, string DisplayName)?>>? _tryPasteClipboardImage;
+    private readonly Action<long>? _onAttachmentPillRemoved;
 
     private int _renderedRows = 1;
     private int _cursorRow;
@@ -59,7 +63,11 @@ internal sealed class InteractiveReplReader
         Func<string, CancellationToken, Task<ExternalEditorLauncher.EditResult>> openEditor,
         Action<bool>? setTreatControlCAsInput = null,
         bool? isUnix = null,
-        InputOwnershipGate? inputOwnership = null)
+        InputOwnershipGate? inputOwnership = null,
+        string? workDirectory = null,
+        Func<IReadOnlyList<string>, CancellationToken, Task<IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)>>>? tryStageDroppedPaths = null,
+        Func<CancellationToken, Task<(long StagingId, string DisplayName)?>>? tryPasteClipboardImage = null,
+        Action<long>? onAttachmentPillRemoved = null)
     {
         _ui = ui;
         _keySource = keySource;
@@ -68,6 +76,10 @@ internal sealed class InteractiveReplReader
         _setTreatControlCAsInput = setTreatControlCAsInput;
         _isUnix = isUnix ?? !OperatingSystem.IsWindows();
         _inputOwnership = inputOwnership ?? ui.InputOwnership;
+        _workDirectory = workDirectory;
+        _tryStageDroppedPaths = tryStageDroppedPaths;
+        _tryPasteClipboardImage = tryPasteClipboardImage;
+        _onAttachmentPillRemoved = onAttachmentPillRemoved;
     }
 
     /// <summary>
@@ -78,7 +90,30 @@ internal sealed class InteractiveReplReader
         string? initialDraft = null,
         CancellationToken cancellationToken = default)
     {
-        var buffer = new ReplInputBuffer();
+        var attachmentRemoved = false;
+        object? savedDraftSnapshot = null;
+        var buffer = new ReplInputBuffer
+        {
+            OnAttachmentTokenRemoved = id =>
+            {
+                attachmentRemoved = true;
+                _onAttachmentPillRemoved?.Invoke(id);
+            },
+        };
+
+        void RefreshAfterEdit()
+        {
+            if (attachmentRemoved)
+            {
+                attachmentRemoved = false;
+                _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
+                _ui.WriteReplPrompt();
+                _ui.BeginReplInput();
+                _renderedRows = 1;
+                _cursorRow = 0;
+            }
+            Render(buffer);
+        }
         _renderedRows = 1;
         _cursorRow = 0;
 
@@ -119,6 +154,13 @@ internal sealed class InteractiveReplReader
                 {
                     if (!string.IsNullOrEmpty(evt.PasteText))
                     {
+                        if (_tryStageDroppedPaths is not null &&
+                            DroppedPathParser.TryParseMediaPaths(evt.PasteText, _workDirectory, out var mediaPaths))
+                        {
+                            await HandleDroppedMediaPathsAsync(buffer, mediaPaths, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+
                         _history.ResetNavigation();
                         buffer.InsertPaste(evt.PasteText);
                         Render(buffer);
@@ -131,14 +173,24 @@ internal sealed class InteractiveReplReader
                 var alt = key.Modifiers.HasFlag(ConsoleModifiers.Alt);
                 var shift = key.Modifiers.HasFlag(ConsoleModifiers.Shift);
 
+                // Ctrl+V / Alt+V: capture OS clipboard image when available.
+                if (_tryPasteClipboardImage is not null &&
+                    ((ctrl && !alt && (key.Key == ConsoleKey.V || key.KeyChar == '\x16')) ||
+                     (alt && !ctrl && key.Key == ConsoleKey.V)))
+                {
+                    await HandleClipboardImagePasteAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
                 // Ctrl+C: clear non-empty draft; exit cleanly if prompt is already empty.
                 if (ctrl && !alt && (key.Key == ConsoleKey.C || key.KeyChar == '\x03'))
                 {
                     if (!buffer.IsEmpty)
                     {
                         _history.ResetNavigation();
+                        savedDraftSnapshot = null;
                         buffer.Clear();
-                        Render(buffer);
+                        RefreshAfterEdit();
                         continue;
                     }
                     return new ReplReadResult(null, null, EndedWithNewline: false, RenderedRows: _renderedRows);
@@ -153,7 +205,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.Delete())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -162,6 +215,7 @@ internal sealed class InteractiveReplReader
                 if (ctrl && !alt && (key.Key == ConsoleKey.E || key.KeyChar == '\x05'))
                 {
                     await HandleExternalEditorAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    savedDraftSnapshot = null;
                     continue;
                 }
 
@@ -202,7 +256,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.DeleteWordBackward())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -213,7 +268,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.DeleteWordForward())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -223,7 +279,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.Backspace())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -233,7 +290,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.Delete())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -244,7 +302,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.DeleteToLineStart())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -254,7 +313,8 @@ internal sealed class InteractiveReplReader
                     if (buffer.DeleteToLineEnd())
                     {
                         _history.ResetNavigation();
-                        Render(buffer);
+                        savedDraftSnapshot = null;
+                        RefreshAfterEdit();
                     }
                     continue;
                 }
@@ -310,10 +370,15 @@ internal sealed class InteractiveReplReader
                     {
                         Render(buffer);
                     }
-                    else if (_history.TryMovePrevious(buffer.Expand(), out var prev))
+                    else
                     {
-                        LoadHistoryIntoBuffer(buffer, prev);
-                        Render(buffer);
+                        var candidateSnapshot = savedDraftSnapshot ?? buffer.SnapshotDraft();
+                        if (_history.TryMovePrevious(buffer.Expand(), out var prev))
+                        {
+                            savedDraftSnapshot = candidateSnapshot;
+                            LoadHistoryIntoBuffer(buffer, prev);
+                            Render(buffer);
+                        }
                     }
                     continue;
                 }
@@ -326,7 +391,17 @@ internal sealed class InteractiveReplReader
                     }
                     else if (_history.TryMoveNext(out var next))
                     {
-                        LoadHistoryIntoBuffer(buffer, next);
+                        if (savedDraftSnapshot is not null &&
+                            string.Equals(next, CaptureExpandedText(savedDraftSnapshot), StringComparison.Ordinal))
+                        {
+                            buffer.RestoreDraft(savedDraftSnapshot);
+                            savedDraftSnapshot = null;
+                        }
+                        else
+                        {
+                            savedDraftSnapshot = null;
+                            LoadHistoryIntoBuffer(buffer, next);
+                        }
                         Render(buffer);
                     }
                     continue;
@@ -387,9 +462,16 @@ internal sealed class InteractiveReplReader
             _setTreatControlCAsInput?.Invoke(true);
         }
 
+        var priorPills = buffer.GetAttachmentPills();
         if (result.Succeeded)
         {
             _history.ResetNavigation();
+            // Unstage any attachment pill whose filename was deleted in the external editor.
+            foreach (var pill in priorPills)
+            {
+                if (!result.Content.Contains(pill.DisplayName, StringComparison.Ordinal))
+                    _onAttachmentPillRemoved?.Invoke(pill.StagingId);
+            }
             buffer.SetFromEditor(result.Content);
         }
         else if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
@@ -402,6 +484,80 @@ internal sealed class InteractiveReplReader
         _ui.BeginBracketedPaste();
         _renderedRows = 1;
         _cursorRow = 0;
+        if (!buffer.IsEmpty)
+            Render(buffer);
+    }
+
+    private static string CaptureExpandedText(object snapshot)
+    {
+        var temp = new ReplInputBuffer();
+        temp.RestoreDraft(snapshot);
+        return temp.Expand();
+    }
+
+    private async Task HandleDroppedMediaPathsAsync(
+        ReplInputBuffer buffer,
+        IReadOnlyList<string> mediaPaths,
+        CancellationToken cancellationToken)
+    {
+        // Keep bracketed paste enabled while staging so any paste arriving mid-wait stays intact.
+        _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
+        IReadOnlyList<(long StagingId, string DisplayName, bool IsPdf)> staged = [];
+        try
+        {
+            staged = await _tryStageDroppedPaths!(mediaPaths, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ui.WriteReplPrompt();
+            _ui.BeginReplInput();
+            _renderedRows = 1;
+            _cursorRow = 0;
+        }
+
+        if (staged.Count > 0)
+        {
+            _history.ResetNavigation();
+            for (var i = 0; i < staged.Count; i++)
+            {
+                if (i > 0)
+                    buffer.InsertChar(' ');
+                var item = staged[i];
+                buffer.InsertAttachmentPill(item.StagingId, item.DisplayName, item.IsPdf);
+            }
+            buffer.InsertChar(' ');
+        }
+
+        if (!buffer.IsEmpty)
+            Render(buffer);
+    }
+
+    private async Task HandleClipboardImagePasteAsync(
+        ReplInputBuffer buffer,
+        CancellationToken cancellationToken)
+    {
+        // Keep bracketed paste enabled while capturing the clipboard image.
+        _ui.ClearReplPromptForExternalEditor(_renderedRows, _cursorRow);
+        (long StagingId, string DisplayName)? staged = null;
+        try
+        {
+            staged = await _tryPasteClipboardImage!(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ui.WriteReplPrompt();
+            _ui.BeginReplInput();
+            _renderedRows = 1;
+            _cursorRow = 0;
+        }
+
+        if (staged is { } item)
+        {
+            _history.ResetNavigation();
+            buffer.InsertAttachmentPill(item.StagingId, item.DisplayName, isPdf: false);
+            buffer.InsertChar(' ');
+        }
+
         if (!buffer.IsEmpty)
             Render(buffer);
     }

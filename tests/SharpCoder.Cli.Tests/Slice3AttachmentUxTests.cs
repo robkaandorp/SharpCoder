@@ -268,6 +268,46 @@ public sealed class Slice3AttachmentUxTests : IDisposable
     }
 
     [Fact]
+    public void PromptAttachmentParser_SupportsSingleQuotedPathsAndEscapedApostrophes()
+    {
+        WriteTempFile("my dir/SharpCoder_Cli 2026-12-24.png", ValidPng);
+        WriteTempFile("O'Brien.png", ValidPng);
+
+        var singleQuoted = PromptAttachmentParser.Parse(
+            "Describe @'my dir/SharpCoder_Cli 2026-12-24.png'.", _workDir);
+        Assert.True(singleQuoted.Succeeded);
+        Assert.Single(singleQuoted.Attachments);
+        Assert.Equal("SharpCoder_Cli 2026-12-24.png", singleQuoted.Attachments[0].DisplayName);
+        Assert.Equal("Describe SharpCoder_Cli 2026-12-24.png.", singleQuoted.PromptText);
+
+        // PowerShell-style doubled apostrophe inside @'...' (SanitizeDisplayName strips ' for stub safety)
+        var doubledApostrophe = PromptAttachmentParser.Parse("Check @'O''Brien.png'", _workDir);
+        Assert.True(doubledApostrophe.Succeeded);
+        Assert.Single(doubledApostrophe.Attachments);
+        Assert.EndsWith("O'Brien.png", doubledApostrophe.Attachments[0].SourcePath, StringComparison.Ordinal);
+        Assert.Equal("OBrien.png", doubledApostrophe.Attachments[0].DisplayName);
+        Assert.Equal("Check OBrien.png", doubledApostrophe.PromptText);
+
+        // Backslash-escaped apostrophe inside @'...'
+        var escapedApostrophe = PromptAttachmentParser.Parse("Check @'O\\'Brien.png'", _workDir);
+        Assert.True(escapedApostrophe.Succeeded);
+        Assert.Single(escapedApostrophe.Attachments);
+        Assert.EndsWith("O'Brien.png", escapedApostrophe.Attachments[0].SourcePath, StringComparison.Ordinal);
+        Assert.Equal("OBrien.png", escapedApostrophe.Attachments[0].DisplayName);
+
+        // Unclosed single quote leaves text untouched.
+        var unclosed = PromptAttachmentParser.Parse("Check @'unclosed.png", _workDir);
+        Assert.True(unclosed.Succeeded);
+        Assert.Empty(unclosed.Attachments);
+        Assert.Equal("Check @'unclosed.png", unclosed.PromptText);
+
+        // Missing single-quoted media file fails pre-flight.
+        var missing = PromptAttachmentParser.Parse("Check @'my dir/missing.png'", _workDir);
+        Assert.False(missing.Succeeded);
+        Assert.Contains(missing.Errors, e => e.Contains("not found", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public void PromptAttachmentParser_FailsPreFlightForMissingMediaFile()
     {
         var result = PromptAttachmentParser.Parse("Check @does-not-exist.png please", _workDir);

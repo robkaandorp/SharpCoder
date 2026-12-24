@@ -892,7 +892,7 @@ public sealed class ConsoleUi
         table.AddRow("/models [[provider]] [[all]] [[refresh]] [[text]]", "List the models a provider offers (copilot, ollama-cloud, ollama-local, mistral); an exact id shows its details");
         table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
         table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
-        table.AddRow("/attach [[path... | list | remove <n|name> | clear]]", "Stage image/PDF attachments for the next prompt (or inline @path)");
+        table.AddRow("/attach [[path... | clipboard | list | remove <n|name> | clear]]", "Stage image/PDF attachments (or drag-drop / Ctrl+V / Alt+V / inline @path)");
         table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/session open [[name]]", "Switch to an existing managed session");
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");
@@ -916,7 +916,7 @@ public sealed class ConsoleUi
         SpectreWidgets.WriteWidget(RenderConsole, table);
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             "[dim]Prompt keys: Ctrl+E external editor · Shift+Enter / Alt+Enter / \\+Enter newline · " +
-            "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · multiline paste supported[/]");
+            "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · Ctrl+V/Alt+V clipboard image · drag-drop & multiline paste[/]");
     }
 
     /// <summary>

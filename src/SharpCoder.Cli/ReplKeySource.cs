@@ -237,6 +237,12 @@ internal sealed class ConsoleReplKeySource : IReplKeySource
             return true;
         }
 
+        if (next.KeyChar is 'v' or 'V')
+        {
+            evt = ReplKeyEvent.FromKey(new ConsoleKeyInfo('v', ConsoleKey.V, false, alt: true, false));
+            return true;
+        }
+
         // Preserve any unrelated following key after a genuine Escape press.
         _pendingRaw.Enqueue(next);
         evt = ReplKeyEvent.FromKey(new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false));

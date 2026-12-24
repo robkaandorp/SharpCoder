@@ -12,7 +12,8 @@ namespace SharpCoder.Cli;
 internal sealed class PendingAttachments
 {
     private readonly object _gate = new();
-    private readonly List<StagedAttachment> _items = [];
+    private readonly List<(long Id, StagedAttachment Item)> _items = [];
+    private long _nextId = 1;
     private volatile int _count;
 
     /// <summary>Current staged attachment count (lock-free read safe for status-bar heartbeats).</summary>
@@ -22,17 +23,29 @@ internal sealed class PendingAttachments
     public IReadOnlyList<StagedAttachment> Snapshot()
     {
         lock (_gate)
-            return _items.Count == 0 ? [] : _items.ToArray();
+        {
+            if (_items.Count == 0)
+                return [];
+            var result = new StagedAttachment[_items.Count];
+            for (var i = 0; i < _items.Count; i++)
+                result[i] = _items[i].Item;
+            return result;
+        }
     }
 
     /// <summary>Appends one staged attachment.</summary>
-    public void Add(StagedAttachment item)
+    public void Add(StagedAttachment item) => AddTracked(item);
+
+    /// <summary>Appends one staged attachment and returns its unique staging ID.</summary>
+    public long AddTracked(StagedAttachment item)
     {
         ArgumentNullException.ThrowIfNull(item);
         lock (_gate)
         {
-            _items.Add(item);
+            var id = _nextId++;
+            _items.Add((id, item));
             _count = _items.Count;
+            return id;
         }
     }
 
@@ -42,8 +55,53 @@ internal sealed class PendingAttachments
         ArgumentNullException.ThrowIfNull(items);
         lock (_gate)
         {
-            _items.AddRange(items);
+            foreach (var item in items)
+                _items.Add((_nextId++, item));
             _count = _items.Count;
+        }
+    }
+
+    /// <summary>Appends multiple staged attachments atomically and returns their assigned staging IDs.</summary>
+    public IReadOnlyList<long> AddRangeTracked(IReadOnlyList<StagedAttachment> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count == 0)
+            return [];
+
+        var ids = new long[items.Count];
+        lock (_gate)
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                var id = _nextId++;
+                _items.Add((id, items[i]));
+                ids[i] = id;
+            }
+            _count = _items.Count;
+        }
+        return ids;
+    }
+
+    /// <summary>Removes one staged attachment by its unique staging ID.</summary>
+    public bool TryRemoveById(long stagingId, out StagedAttachment? removed)
+    {
+        removed = null;
+        if (stagingId <= 0)
+            return false;
+
+        lock (_gate)
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].Id == stagingId)
+                {
+                    removed = _items[i].Item;
+                    _items.RemoveAt(i);
+                    _count = _items.Count;
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -59,7 +117,7 @@ internal sealed class PendingAttachments
         {
             if (int.TryParse(selector, out var oneBased) && oneBased >= 1 && oneBased <= _items.Count)
             {
-                removed = _items[oneBased - 1];
+                removed = _items[oneBased - 1].Item;
                 _items.RemoveAt(oneBased - 1);
                 _count = _items.Count;
                 return true;
@@ -67,7 +125,7 @@ internal sealed class PendingAttachments
 
             for (var i = 0; i < _items.Count; i++)
             {
-                var item = _items[i];
+                var item = _items[i].Item;
                 if (string.Equals(item.DisplayName, selector, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(Path.GetFileName(item.SourcePath), selector, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(item.SourcePath, selector, StringComparison.OrdinalIgnoreCase))
