@@ -428,6 +428,9 @@ internal static partial class SessionHistoryReplay
             "edit_session_artifact" or "write_session_artifact" or "delete_session_artifact" => (
                 CompactSubject.Path(TryGetStringArg(args, "path")),
                 string.Empty),
+            AttachmentTools.InspectAttachmentToolName => (
+                CompactSubject.Path(TryGetStringArg(args, "path")),
+                string.Empty),
             "list_session_artifacts" or "list_skills" => (
                 CompactSubject.Plain(string.Empty),
                 string.Empty),

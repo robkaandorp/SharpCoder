@@ -897,6 +897,39 @@ internal sealed class SessionManager : IDisposable
     /// Loads a <c>artifacts/attachments/&lt;file&gt;</c> selector from <paramref name="origin"/>
     /// through the pinned no-follow boundary while holding a folder transition lease.
     /// </summary>
+    /// <summary>
+    /// Loads a <c>artifacts/attachments/&lt;file&gt;</c> selector from <paramref name="origin"/>
+    /// through the pinned no-follow boundary while holding a folder transition lease, returning a
+    /// typed outcome status.
+    /// </summary>
+    internal async Task<SessionAttachmentLoadResult> LoadOriginAttachmentSelectorDetailedAsync(
+        ManagedSession origin,
+        string selector,
+        bool includeHeif,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        if (!HistoryEnabled || origin.Directory is null)
+        {
+            if (SessionAttachmentStore.TryExtractSelectorLeaf(selector, out _, out var err))
+                return new SessionAttachmentLoadResult(
+                    SessionAttachmentLoadStatus.UnsafeOrInvalid,
+                    null,
+                    "Session attachments are unavailable in --no-session-history mode.");
+            if (err is not null)
+                return new SessionAttachmentLoadResult(SessionAttachmentLoadStatus.UnsafeOrInvalid, null, err);
+            return new SessionAttachmentLoadResult(SessionAttachmentLoadStatus.NotFound, null, null);
+        }
+
+        using var lease = EnterOriginArtifactWrite(origin);
+        return await SessionAttachmentStore.TryLoadSelectorDetailedAsync(
+            origin,
+            _home.Path,
+            selector,
+            includeHeif,
+            ct).ConfigureAwait(false);
+    }
+
     internal async Task<ImageAttachment?> LoadOriginAttachmentSelectorAsync(
         ManagedSession origin,
         string selector,

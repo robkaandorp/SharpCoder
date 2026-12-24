@@ -20,6 +20,21 @@ internal sealed record SessionAttachmentEntry(
     DateTimeOffset UpdatedAtUtc,
     string MediaType);
 
+/// <summary>Outcome category for a confined session attachment selector load.</summary>
+internal enum SessionAttachmentLoadStatus
+{
+    Loaded,
+    NotFound,
+    UnsafeOrInvalid,
+    IoError,
+}
+
+/// <summary>Typed result of loading one session attachment selector without relying on exception message matching.</summary>
+internal sealed record SessionAttachmentLoadResult(
+    SessionAttachmentLoadStatus Status,
+    ImageAttachment? Attachment,
+    string? Error);
+
 /// <summary>
 /// Manages binary image/PDF attachments offloaded under one managed session's
 /// <c>artifacts/attachments/</c> directory through <see cref="SessionFileBoundary.OwnedDirectoryHandle"/>.
@@ -274,18 +289,45 @@ internal static class SessionAttachmentStore
         bool includeHeif,
         CancellationToken ct = default)
     {
+        var result = await TryLoadSelectorDetailedAsync(session, homePath, selector, includeHeif, ct)
+            .ConfigureAwait(false);
+        return result.Status switch
+        {
+            SessionAttachmentLoadStatus.Loaded => result.Attachment,
+            SessionAttachmentLoadStatus.NotFound when result.Error is null => null,
+            _ => throw new InvalidOperationException(result.Error ?? "Failed to load offloaded attachment."),
+        };
+    }
+
+    /// <summary>
+    /// Confined selector load returning a typed <see cref="SessionAttachmentLoadStatus"/> so callers
+    /// can distinguish verified <see cref="SessionAttachmentLoadStatus.NotFound"/> from unsafe/symlink/corrupt
+    /// entries without parsing exception text.
+    /// </summary>
+    public static async Task<SessionAttachmentLoadResult> TryLoadSelectorDetailedAsync(
+        ManagedSession session,
+        string? homePath,
+        string selector,
+        bool includeHeif,
+        CancellationToken ct = default)
+    {
         ArgumentNullException.ThrowIfNull(session);
         ct.ThrowIfCancellationRequested();
 
         if (!TryExtractSelectorLeaf(selector, out var leaf, out var selectorError))
         {
             if (selectorError is not null)
-                throw new InvalidOperationException(selectorError);
-            return null;
+                return new SessionAttachmentLoadResult(SessionAttachmentLoadStatus.UnsafeOrInvalid, null, selectorError);
+            return new SessionAttachmentLoadResult(SessionAttachmentLoadStatus.NotFound, null, null);
         }
 
         if (string.IsNullOrWhiteSpace(session.Directory))
-            throw new InvalidOperationException("No managed session directory is active for attachment selectors.");
+        {
+            return new SessionAttachmentLoadResult(
+                SessionAttachmentLoadStatus.UnsafeOrInvalid,
+                null,
+                "No managed session directory is active for attachment selectors.");
+        }
 
         var mediaType = ImageAttachmentValidation.InferMediaType(leaf, includeHeif);
         if (mediaType is null)
@@ -293,7 +335,9 @@ internal static class SessionAttachmentStore
             var supported = includeHeif
                 ? ".png, .jpg, .jpeg, .gif, .webp, .heic, .heif, .pdf"
                 : ".png, .jpg, .jpeg, .gif, .webp, .pdf";
-            throw new InvalidOperationException(
+            return new SessionAttachmentLoadResult(
+                SessionAttachmentLoadStatus.UnsafeOrInvalid,
+                null,
                 $"Unsupported attachment type for '{DisplayPrefix}/{leaf}'. Supported extensions: {supported}.");
         }
 
@@ -304,48 +348,125 @@ internal static class SessionAttachmentStore
                 createMissing: false,
                 trustedHomePath: homePath))
         {
-            throw new InvalidOperationException(
-                $"Offloaded attachment '{DisplayPrefix}/{leaf}' is unavailable (missing or unsafe attachments directory).");
+            // Distinguish verified absence (neither artifacts/ nor artifacts/attachments/ exists and
+            // session directory is clean) from a symlink/reparse/permission failure.
+            if (IsAttachmentsDirectoryVerifiedAbsent(session, homePath))
+            {
+                return new SessionAttachmentLoadResult(
+                    SessionAttachmentLoadStatus.NotFound,
+                    null,
+                    $"Offloaded attachment '{DisplayPrefix}/{leaf}' was not found.");
+            }
+            return new SessionAttachmentLoadResult(
+                SessionAttachmentLoadStatus.UnsafeOrInvalid,
+                null,
+                $"Offloaded attachment '{DisplayPrefix}/{leaf}' is unavailable (unsafe or unreadable attachments directory).");
         }
 
         using (dir!)
         {
             if (!dir.TryOpenRegularFileForRead(leaf, out var stream, out var isMissing))
             {
-                throw new InvalidOperationException(isMissing
-                    ? $"Offloaded attachment '{DisplayPrefix}/{leaf}' was not found."
-                    : $"Offloaded attachment '{DisplayPrefix}/{leaf}' is not a safe regular file.");
+                return new SessionAttachmentLoadResult(
+                    isMissing ? SessionAttachmentLoadStatus.NotFound : SessionAttachmentLoadStatus.UnsafeOrInvalid,
+                    null,
+                    isMissing
+                        ? $"Offloaded attachment '{DisplayPrefix}/{leaf}' was not found."
+                        : $"Offloaded attachment '{DisplayPrefix}/{leaf}' is not a safe regular file.");
             }
 
             await using (stream!)
             {
                 if (stream.Length <= 0)
-                    throw new InvalidOperationException($"Offloaded attachment '{DisplayPrefix}/{leaf}' is empty.");
+                {
+                    return new SessionAttachmentLoadResult(
+                        SessionAttachmentLoadStatus.IoError,
+                        null,
+                        $"Offloaded attachment '{DisplayPrefix}/{leaf}' is empty.");
+                }
                 if (stream.Length > MaxAttachmentBytes)
                 {
-                    throw new InvalidOperationException(
+                    return new SessionAttachmentLoadResult(
+                        SessionAttachmentLoadStatus.IoError,
+                        null,
                         $"Offloaded attachment '{DisplayPrefix}/{leaf}' exceeds the {MaxAttachmentBytes:n0}-byte limit.");
                 }
 
                 var data = await ReadBoundedExactAsync(stream, MaxAttachmentBytes, ct).ConfigureAwait(false);
                 if (data is null)
                 {
-                    throw new InvalidOperationException(
+                    return new SessionAttachmentLoadResult(
+                        SessionAttachmentLoadStatus.IoError,
+                        null,
                         $"Offloaded attachment '{DisplayPrefix}/{leaf}' exceeds the {MaxAttachmentBytes:n0}-byte limit.");
                 }
 
                 if (!ImageAttachmentValidation.HasValidSignature(data, mediaType))
                 {
-                    throw new InvalidOperationException(
+                    return new SessionAttachmentLoadResult(
+                        SessionAttachmentLoadStatus.IoError,
+                        null,
                         $"Offloaded attachment '{DisplayPrefix}/{leaf}' does not have a valid {mediaType} signature.");
                 }
 
-                return new ImageAttachment
-                {
-                    Data = data,
-                    MediaType = mediaType,
-                    Name = leaf,
-                };
+                return new SessionAttachmentLoadResult(
+                    SessionAttachmentLoadStatus.Loaded,
+                    new ImageAttachment
+                    {
+                        Data = data,
+                        MediaType = mediaType,
+                        Name = leaf,
+                    },
+                    null);
+            }
+        }
+    }
+
+    private static bool IsEntryVerifiedAbsent(string path)
+    {
+        try
+        {
+            if (Path.Exists(path))
+                return false;
+            return File.ResolveLinkTarget(path, returnFinalTarget: false) is null;
+        }
+        catch (FileNotFoundException)
+        {
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsAttachmentsDirectoryVerifiedAbsent(ManagedSession session, string? homePath)
+    {
+        if (string.IsNullOrWhiteSpace(session.Directory))
+            return false;
+
+        // Open the pinned session root itself first — if it fails (symlink/escape), it's NOT verified absent.
+        if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpenNested(
+                session.Directory, [], out var sessionDir, createMissing: false, trustedHomePath: homePath))
+        {
+            return false;
+        }
+
+        using (sessionDir!)
+        {
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpenNested(
+                    session.Directory, [ArtifactsSegment], out var artifactsDir, createMissing: false, trustedHomePath: homePath))
+            {
+                return IsEntryVerifiedAbsent(Path.Combine(sessionDir.FullPath, ArtifactsSegment));
+            }
+
+            using (artifactsDir!)
+            {
+                return IsEntryVerifiedAbsent(Path.Combine(artifactsDir.FullPath, SubdirectoryName));
             }
         }
     }
