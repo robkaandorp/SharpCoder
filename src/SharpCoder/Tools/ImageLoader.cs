@@ -12,8 +12,8 @@ namespace SharpCoder.Tools;
 /// </summary>
 internal static class ImageLoader
 {
-    internal const int MaxImageCount = 8;
-    internal const long MaxTotalBytes = 20_971_520; // 20 MiB
+    internal const int MaxImageCount = ImageAttachmentValidation.MaxAttachmentCount;
+    internal const long MaxTotalBytes = ImageAttachmentValidation.MaxTotalBytes;
 
     private const int CopyBufferSize = 81920;
 
@@ -65,59 +65,28 @@ internal static class ImageLoader
         string workingDirectory,
         IReadOnlyList<string> paths,
         CancellationToken ct = default)
-    {
-        if (workingDirectory is null)
-            throw new ArgumentNullException(nameof(workingDirectory));
-        if (workingDirectory.Trim().Length == 0)
-            throw new ArgumentException("Working directory must not be empty or whitespace.", nameof(workingDirectory));
-        if (paths is null)
-            throw new ArgumentNullException(nameof(paths));
+        => LoadAsync(workingDirectory, paths, additionalRoot: null, virtualWorkDirectory: null, ct);
 
-        for (var i = 0; i < paths.Count; i++)
-        {
-            if (paths[i] is null)
-                throw new ArgumentException($"Path element at index {i} is null.", nameof(paths));
-        }
-
-        return LoadCoreAsync(workingDirectory, paths, ct);
-    }
-
-    /// <summary>
-    /// Loads the given paths, confining every path to <paramref name="workingDirectory"/> or, when
-    /// configured, to <paramref name="additionalRoot"/>.
-    /// <para>
-    /// When <paramref name="additionalRoot"/> is null this call is indistinguishable from
-    /// <see cref="LoadAsync(string, IReadOnlyList{string}, CancellationToken)"/>: the original
-    /// single-root loader runs, with no extra per-path work.
-    /// </para>
-    /// <para>
-    /// When an additional root IS configured, absolute paths are accepted when they are contained
-    /// within EITHER root, and relative paths are resolved against the primary root first — only
-    /// when the resolved file does not exist there is the additional root tried, so the primary
-    /// root always wins when the same relative path exists under both. Containment is enforced
-    /// separately for each root, so <c>../</c> escapes from either root are still rejected.
-    /// </para>
-    /// </summary>
     internal static Task<ImageLoadResult> LoadAsync(
         string workingDirectory,
         IReadOnlyList<string> paths,
         string? additionalRoot,
         CancellationToken ct)
-    {
-        // Not configured → the untouched original single-root loader, argument validation included.
-        if (additionalRoot is null)
-        {
-            return LoadAsync(workingDirectory, paths, ct);
-        }
+        => LoadAsync(workingDirectory, paths, additionalRoot, virtualWorkDirectory: null, ct);
 
+    internal static Task<ImageLoadResult> LoadAsync(
+        string workingDirectory,
+        IReadOnlyList<string> paths,
+        string? additionalRoot,
+        string? virtualWorkDirectory,
+        CancellationToken ct)
+    {
         if (workingDirectory is null)
             throw new ArgumentNullException(nameof(workingDirectory));
         if (workingDirectory.Trim().Length == 0)
             throw new ArgumentException("Working directory must not be empty or whitespace.", nameof(workingDirectory));
         if (paths is null)
             throw new ArgumentNullException(nameof(paths));
-        if (additionalRoot.Trim().Length == 0)
-            throw new ArgumentException("Additional root must not be empty or whitespace.", nameof(additionalRoot));
 
         for (var i = 0; i < paths.Count; i++)
         {
@@ -125,7 +94,15 @@ internal static class ImageLoader
                 throw new ArgumentException($"Path element at index {i} is null.", nameof(paths));
         }
 
-        return LoadDualRootCoreAsync(workingDirectory, additionalRoot, paths, ct);
+        if (additionalRoot is null)
+        {
+            return LoadCoreAsync(workingDirectory, virtualWorkDirectory, paths, ct);
+        }
+
+        if (additionalRoot.Trim().Length == 0)
+            throw new ArgumentException("Additional root must not be empty or whitespace.", nameof(additionalRoot));
+
+        return LoadDualRootCoreAsync(workingDirectory, additionalRoot, virtualWorkDirectory, paths, ct);
     }
 
     /// <summary>
@@ -135,6 +112,7 @@ internal static class ImageLoader
     /// </summary>
     private static async Task<ImageLoadResult> LoadCoreAsync(
         string workingDirectory,
+        string? virtualWorkDirectory,
         IReadOnlyList<string> paths,
         CancellationToken ct)
     {
@@ -162,7 +140,7 @@ internal static class ImageLoader
             string? resolved;
             try
             {
-                resolved = PathSafety.ResolveWithinRoot(workingDirectory, path);
+                resolved = PathSafety.ResolveWithinRoot(workingDirectory, path, virtualWorkDirectory);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -247,6 +225,12 @@ internal static class ImageLoader
                 return ImageLoadResult.CreateFailure($"Could not read image '{path}': {ex.Message}");
             }
 
+            if (!ImageAttachmentValidation.HasValidSignature(data, mediaType))
+            {
+                return ImageLoadResult.CreateFailure(
+                    $"File '{path}' does not have a valid {mediaType} file signature.");
+            }
+
             attachments.Add(new ImageAttachment
             {
                 Data = data,
@@ -273,6 +257,7 @@ internal static class ImageLoader
     private static async Task<ImageLoadResult> LoadDualRootCoreAsync(
         string workingDirectory,
         string additionalRoot,
+        string? virtualWorkDirectory,
         IReadOnlyList<string> paths,
         CancellationToken ct)
     {
@@ -297,7 +282,7 @@ internal static class ImageLoader
             string? resolved;
             try
             {
-                resolved = ResolveAcrossRoots(workingDirectory, additionalRoot, path);
+                resolved = ResolveAcrossRoots(workingDirectory, additionalRoot, virtualWorkDirectory, path);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -406,6 +391,12 @@ internal static class ImageLoader
             return (ImageLoadResult.CreateFailure($"Could not read image '{path}': {ex.Message}"), cumulativeBytes);
         }
 
+        if (!ImageAttachmentValidation.HasValidSignature(data, mediaType))
+        {
+            return (ImageLoadResult.CreateFailure(
+                $"File '{path}' does not have a valid {mediaType} file signature."), cumulativeBytes);
+        }
+
         attachments.Add(new ImageAttachment
         {
             Data = data,
@@ -421,17 +412,21 @@ internal static class ImageLoader
     /// Returns the canonical full path, or <c>null</c> when the path is contained in neither root.
     /// Only reached when an additional root is actually configured.
     /// </summary>
-    private static string? ResolveAcrossRoots(string workingDirectory, string additionalRoot, string path)
+    private static string? ResolveAcrossRoots(
+        string workingDirectory,
+        string additionalRoot,
+        string? virtualWorkDirectory,
+        string path)
     {
         if (Path.IsPathRooted(path))
         {
             // An absolute path is accepted when contained in EITHER root.
-            return PathSafety.ResolveWithinRoot(workingDirectory, path)
+            return PathSafety.ResolveWithinRoot(workingDirectory, path, virtualWorkDirectory)
                 ?? PathSafety.ResolveWithinRoot(additionalRoot, path);
         }
 
         // Relative path: the primary root wins whenever the file exists there.
-        var primary = PathSafety.ResolveWithinRoot(workingDirectory, path);
+        var primary = PathSafety.ResolveWithinRoot(workingDirectory, path, virtualWorkDirectory);
         if (primary is not null && FileExists(primary))
         {
             return primary;
@@ -528,17 +523,6 @@ internal static class ImageLoader
         }
     }
 
-    private static string? InferMediaType(string path)
-    {
-        var extension = Path.GetExtension(path);
-        if (string.IsNullOrEmpty(extension)) return null;
-
-        if (string.Equals(extension, ".png", StringComparison.OrdinalIgnoreCase)) return "image/png";
-        if (string.Equals(extension, ".jpg", StringComparison.OrdinalIgnoreCase)) return "image/jpeg";
-        if (string.Equals(extension, ".jpeg", StringComparison.OrdinalIgnoreCase)) return "image/jpeg";
-        if (string.Equals(extension, ".gif", StringComparison.OrdinalIgnoreCase)) return "image/gif";
-        if (string.Equals(extension, ".webp", StringComparison.OrdinalIgnoreCase)) return "image/webp";
-        if (string.Equals(extension, ".pdf", StringComparison.OrdinalIgnoreCase)) return "application/pdf";
-        return null;
-    }
+    private static string? InferMediaType(string path) =>
+        ImageAttachmentValidation.InferMediaType(path, includeHeif: false);
 }

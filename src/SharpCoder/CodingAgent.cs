@@ -143,7 +143,8 @@ public sealed class CodingAgent : IAsyncDisposable
                 AutoLoadWorkspaceInstructions = source.AutoLoadWorkspaceInstructions,
                 CustomInstructions = source.CustomInstructions,
                 ChildCustomToolsFactory = source.ChildCustomToolsFactory,
-                AdditionalImagesRoot = source.AdditionalImagesRoot
+                AdditionalImagesRoot = source.AdditionalImagesRoot,
+                AttachmentSelectorLoader = source.AttachmentSelectorLoader
             };
             foreach (var model in source.AvailableModels)
                 snapshot.AvailableModels.Add(model);
@@ -480,11 +481,16 @@ public sealed class CodingAgent : IAsyncDisposable
                     response.Usage.InputTokenCount, response.Usage.OutputTokenCount, response.Usage.TotalTokenCount);
             }
 
+            // Build the committed transcript once so both AgentSession.MessageHistory and
+            // AgentResult.Messages contain the exact same stamped tool results and any
+            // tool-injected attachment messages (including for stateless session == null runs).
+            var committedMessages = attemptState.BuildCommittedResponseMessages(response.Messages);
+
             // Update session with new messages. Cumulative token counters and session.Usage were
             // already updated by the recorder as each model call ended.
             if (session != null)
             {
-                UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc);
+                UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc, committedMessages);
             }
 
             if (response.FinishReason == ChatFinishReason.ToolCalls)
@@ -492,11 +498,11 @@ public sealed class CodingAgent : IAsyncDisposable
                 _logger.LogWarning(
                     "Agent reached MaxSteps limit ({MaxSteps}) with {ToolCalls} tool calls. Task may be incomplete.",
                     _options.MaxSteps, toolCalls);
-                return BuildResult("MaxStepsReached", finalText, response, toolCalls, diagnostics, recorder);
+                return BuildResult("MaxStepsReached", finalText, response, toolCalls, diagnostics, recorder, committedMessages);
             }
 
             _logger.LogInformation("Task complete ({ToolCalls} tool calls).", toolCalls);
-            return BuildResult("Success", finalText, response, toolCalls, diagnostics, recorder);
+            return BuildResult("Success", finalText, response, toolCalls, diagnostics, recorder, committedMessages);
         }
         catch (OperationCanceledException)
         {
@@ -730,9 +736,11 @@ public sealed class CodingAgent : IAsyncDisposable
                 response.Usage.InputTokenCount, response.Usage.OutputTokenCount, response.Usage.TotalTokenCount);
         }
 
+        var committedMessages = attemptState.BuildCommittedResponseMessages(response.Messages);
+
         if (session != null)
         {
-            UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc);
+            UpdateSession(session, activeUserMessage, response, recordingClient, attemptState, turnStartedUtc, committedMessages);
         }
 
         if (response.FinishReason == ChatFinishReason.ToolCalls)
@@ -741,13 +749,13 @@ public sealed class CodingAgent : IAsyncDisposable
                 "Agent reached MaxSteps limit ({MaxSteps}) with {ToolCalls} tool calls. Task may be incomplete.",
                 _options.MaxSteps, toolCalls);
             yield return StreamingUpdate.Completed(
-                BuildResult("MaxStepsReached", finalText, response, toolCalls, diagnostics, recorder));
+                BuildResult("MaxStepsReached", finalText, response, toolCalls, diagnostics, recorder, committedMessages));
         }
         else
         {
             _logger.LogInformation("Streaming task complete ({ToolCalls} tool calls).", toolCalls);
             yield return StreamingUpdate.Completed(
-                BuildResult("Success", finalText, response, toolCalls, diagnostics, recorder));
+                BuildResult("Success", finalText, response, toolCalls, diagnostics, recorder, committedMessages));
         }
     }
 
@@ -845,6 +853,9 @@ public sealed class CodingAgent : IAsyncDisposable
         int round = 0;
         var budgetExhausted = false;
         var overflowRetriedThisRound = false;
+        // Synthetic user messages carrying tool-loaded attachments that have not yet been consumed
+        // by a successful provider round; protected from mid-loop compaction & overflow recovery.
+        List<ChatMessage>? unconsumedAttachmentMessages = null;
         string? lastModelId = null;
         // Terminal tool-free round text is tracked separately from the aggregate narration.
         // Sub-agents return this value so a progress sentence from an earlier tool round is
@@ -926,8 +937,9 @@ public sealed class CodingAgent : IAsyncDisposable
                     _logger.LogWarning(streamError, "Context overflow — compacting and retrying once");
                     var beforeTokens = UsageEstimator.EstimateMessagesTokens(
                         messages.Skip(messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0));
+                    var protectedForOverflow = BuildProtectedMessages(activeUserMessage, unconsumedAttachmentMessages);
                     if (await _compactor.ForceCompactLiveAsync(
-                            session, messages, _options, recorder, activeUserMessage,
+                            session, messages, _options, recorder, protectedForOverflow,
                             CompactionCheckpointReason.Overflow, ct).ConfigureAwait(false))
                     {
                         var afterTokens = UsageEstimator.EstimateMessagesTokens(
@@ -967,8 +979,10 @@ public sealed class CodingAgent : IAsyncDisposable
             }
 
             // A successful model response starts a new logical round, so the next overflow may be
-            // retried once. The flag stays set across a retry of the SAME failing request.
+            // retried once and any tool-loaded attachments from the prior round have now been
+            // consumed by the provider. The flag stays set across a retry of the SAME failing request.
             overflowRetriedThisRound = false;
+            unconsumedAttachmentMessages = null;
 
             // Reconstruct the response from streaming updates or use the legacy non-streaming response.
             var response = useStreaming ? streamUpdates!.ToChatResponse() : nonStreamResponse!;
@@ -1034,6 +1048,8 @@ public sealed class CodingAgent : IAsyncDisposable
             // resumed on the next turn.
             var processedInBatch = 0;
             var executedBatch = new List<(FunctionResultContent Frc, TimeSpan Elapsed, long FinishedTimestamp, DateTimeOffset FinishedUtc)>(functionCalls.Count);
+            List<(string ToolName, IReadOnlyList<ImageAttachment> Attachments)>? batchAttachments = null;
+            var batchAttachmentBudget = new ToolAttachmentInjection.BatchBudget();
             foreach (var fc in functionCalls)
             {
                 if (steps >= _options.MaxSteps)
@@ -1078,10 +1094,19 @@ public sealed class CodingAgent : IAsyncDisposable
                         // Built-in tools publish structured metrics into this async-local scope;
                         // hosts consume ToolCallUpdate.Facts instead of scraping the result text.
                         var invokeArgs = new AIFunctionArguments(fc.Arguments ?? new Dictionary<string, object?>());
+                        IReadOnlyList<ImageAttachment>? publishedAttachments = null;
                         facts = await ToolCallMetrics.CaptureAsync(async () =>
                         {
-                            result = await tool.InvokeAsync(invokeArgs, ct);
+                            publishedAttachments = await ToolAttachmentInjection.CaptureAsync(async () =>
+                            {
+                                result = await tool.InvokeAsync(invokeArgs, ct);
+                            }, batchAttachmentBudget).ConfigureAwait(false);
                         }).ConfigureAwait(false);
+                        if (publishedAttachments is { Count: > 0 })
+                        {
+                            batchAttachments ??= new List<(string, IReadOnlyList<ImageAttachment>)>();
+                            batchAttachments.Add((fc.Name, publishedAttachments));
+                        }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -1145,6 +1170,37 @@ public sealed class CodingAgent : IAsyncDisposable
                 }
             }
 
+            if (budgetExhausted)
+            {
+                foreach (var skipped in functionCalls.Skip(processedInBatch))
+                {
+                    var skippedResult = new ChatMessage(ChatRole.Tool,
+                        new AIContent[]
+                        {
+                            new FunctionResultContent(
+                                skipped.CallId,
+                                "Error: this tool call was not executed because the agent reached its MaxSteps budget.")
+                        });
+                    messages.Add(skippedResult);
+                    allResponseMessages.Add(skippedResult);
+                }
+            }
+
+            // Inject any attachments published by tools that executed in this batch BEFORE stamping
+            // the batch's full runtime footer so the context estimate reflects the new attachments
+            // (and so attachments loaded before budget exhaustion are still persisted consistently).
+            if (batchAttachments is { Count: > 0 })
+            {
+                unconsumedAttachmentMessages ??= new List<ChatMessage>(batchAttachments.Count);
+                foreach (var (sourceToolName, injected) in batchAttachments)
+                {
+                    var syntheticMsg = ToolAttachmentInjection.BuildSyntheticUserMessage(injected, sourceToolName);
+                    messages.Add(syntheticMsg);
+                    allResponseMessages.Add(syntheticMsg);
+                    unconsumedAttachmentMessages.Add(syntheticMsg);
+                }
+            }
+
             if (executedBatch.Count > 0)
             {
                 // Place the full footer on the final projectable executed call (unless budgetExhausted
@@ -1187,22 +1243,6 @@ public sealed class CodingAgent : IAsyncDisposable
                 }
             }
 
-            if (budgetExhausted)
-            {
-                foreach (var skipped in functionCalls.Skip(processedInBatch))
-                {
-                    var skippedResult = new ChatMessage(ChatRole.Tool,
-                        new AIContent[]
-                        {
-                            new FunctionResultContent(
-                                skipped.CallId,
-                                "Error: this tool call was not executed because the agent reached its MaxSteps budget.")
-                        });
-                    messages.Add(skippedResult);
-                    allResponseMessages.Add(skippedResult);
-                }
-            }
-
             if (structured)
             {
                 yield return StreamingUpdate.RoundProgress(new RoundProgressUpdate
@@ -1220,14 +1260,14 @@ public sealed class CodingAgent : IAsyncDisposable
             // Mid-loop compaction: check before next API call. Its summary calls are recorded
             // into this execution's summary (UsageSource.Compaction); with a null session the
             // recorder reports them to OnUsage only.
-            // The active user message must survive mid-loop summarization: the next provider
-            // round is still fulfilling this task, and a prompt containing only a summary and
-            // tool messages may cause the provider to return no continuation.
+            // The active user message and any unconsumed tool-loaded attachments must survive
+            // mid-loop summarization so the next provider round can still inspect them.
             var countBeforeCompaction = messages.Count;
             var firstNonSystemIdx = messages.Count > 0 && messages[0].Role == ChatRole.System ? 1 : 0;
             var firstNonSystemBefore = firstNonSystemIdx < messages.Count ? messages[firstNonSystemIdx] : null;
+            var protectedForMidLoop = BuildProtectedMessages(activeUserMessage, unconsumedAttachmentMessages);
             var compacted = await _compactor.CompactIfNeededAsync(
-                session, messages, _options, recorder, activeUserMessage, chatOptions, ct);
+                session, messages, _options, recorder, protectedForMidLoop, chatOptions, ct);
             var firstNonSystemAfter = firstNonSystemIdx < messages.Count ? messages[firstNonSystemIdx] : null;
             if (compacted
                 || messages.Count != countBeforeCompaction
@@ -1436,7 +1476,13 @@ public sealed class CodingAgent : IAsyncDisposable
                     var startedAt = _timeProvider.GetTimestamp();
                     try
                     {
-                        var result = await context.Function.InvokeAsync(context.Arguments, callCt).ConfigureAwait(false);
+                        object? result = null;
+                        var publishedAttachments = await ToolAttachmentInjection.CaptureAsync(async () =>
+                        {
+                            result = await context.Function.InvokeAsync(context.Arguments, callCt).ConfigureAwait(false);
+                        }, attemptState.CurrentBatchBudget).ConfigureAwait(false);
+                        if (publishedAttachments is { Count: > 0 })
+                            attemptState.RecordToolAttachments(context.Function.Name, publishedAttachments);
                         // Clone any tool-returned FunctionResultContent so neither M.E.AI nor SharpCoder
                         // can mutate or cross-contaminate a tool-owned singleton instance across invocations.
                         return result is FunctionResultContent returnedFrc
@@ -1520,10 +1566,25 @@ public sealed class CodingAgent : IAsyncDisposable
 
         foreach (var image in images)
         {
-            contents.Add(new DataContent(image.Data, image.MediaType));
+            contents.Add(new DataContent(image.Data, image.MediaType)
+            {
+                Name = ImageAttachmentValidation.SanitizeDisplayName(image.Name),
+            });
         }
 
         return new ChatMessage(ChatRole.User, contents);
+    }
+
+    private static IReadOnlyList<ChatMessage> BuildProtectedMessages(
+        ChatMessage activeUserMessage,
+        List<ChatMessage>? unconsumedAttachmentMessages)
+    {
+        if (unconsumedAttachmentMessages is null || unconsumedAttachmentMessages.Count == 0)
+            return new[] { activeUserMessage };
+
+        var list = new List<ChatMessage>(1 + unconsumedAttachmentMessages.Count) { activeUserMessage };
+        list.AddRange(unconsumedAttachmentMessages);
+        return list;
     }
 
     private void UpdateSession(
@@ -1532,12 +1593,18 @@ public sealed class CodingAgent : IAsyncDisposable
         ChatResponse response,
         UsageRecordingChatClient? recordingClient,
         SdkToolLoopRuntimeAttemptState? attemptState,
-        DateTimeOffset turnStartedUtc)
+        DateTimeOffset turnStartedUtc,
+        IList<ChatMessage>? committedResponseMessages = null)
     {
         // Append the canonical stamped user message and response messages (with loop-produced
         // tool results replaced by fresh stamped copies so tool/SDK objects are never mutated).
         session.MessageHistory.Add(activeUserMessage);
-        if (attemptState is not null)
+        if (committedResponseMessages is not null)
+        {
+            foreach (var msg in committedResponseMessages)
+                session.MessageHistory.Add(msg);
+        }
+        else if (attemptState is not null)
         {
             foreach (var msg in attemptState.BuildCommittedResponseMessages(response.Messages))
                 session.MessageHistory.Add(msg);
@@ -1589,13 +1656,13 @@ public sealed class CodingAgent : IAsyncDisposable
     }
 
     private static AgentResult BuildResult(string status, string message, ChatResponse response, int toolCalls,
-        SessionDiagnostics? diagnostics, UsageRecorder recorder)
+        SessionDiagnostics? diagnostics, UsageRecorder recorder, IList<ChatMessage>? committedMessages = null)
     {
         return new AgentResult
         {
             Status = status,
             Message = message,
-            Messages = response.Messages,
+            Messages = committedMessages ?? response.Messages,
             ModelId = response.ModelId,
             FinishReason = response.FinishReason,
             Usage = response.Usage,

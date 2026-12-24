@@ -133,6 +133,12 @@ public sealed class AgentFactory : IAsyncDisposable
     internal IModelCatalog Catalog => _catalog;
 
     /// <summary>
+    /// Active managed session coordinator used for attachment offloading during compaction and
+    /// <c>/model</c> switches, and for resolving per-session sub-agent <c>AdditionalImagesRoot</c>.
+    /// </summary>
+    internal SessionManager? SessionManager { get; set; }
+
+    /// <summary>
     /// Live model settings shared with the REPL commands, <c>/config</c> and the status
     /// bar. Program sets this before <see cref="CreateAsync(AgentSession?)"/>; the factory
     /// publishes the resolved model and every later <c>/model</c> switch into it.
@@ -431,10 +437,11 @@ public sealed class AgentFactory : IAsyncDisposable
                 _factory.SubAgentOriginSession = origin;
                 _factory._sshGate?.ClearBlanketGrant();
 
+                var originChangedSincePrepare = !ReferenceEquals(origin, _targetOrigin);
                 var sshManager = _factory._sshManager;
                 var swapped = false;
 
-                if (sshManager is not null)
+                if (!originChangedSincePrepare && sshManager is not null)
                 {
                     swapped = sshManager.ReadSnapshotUnderLock(liveSnapshot =>
                     {
@@ -454,7 +461,7 @@ public sealed class AgentFactory : IAsyncDisposable
                         return true;
                     });
                 }
-                else if (_factory._clientVersion == _expectedClientVersion)
+                else if (!originChangedSincePrepare && _factory._clientVersion == _expectedClientVersion)
                 {
                     _factory.SubscribeSubAgentEvents(replacement, origin);
                     _previous = _factory._agent;
@@ -466,7 +473,8 @@ public sealed class AgentFactory : IAsyncDisposable
 
                 if (!swapped)
                 {
-                    // Either SSH state or the active model client changed after preparation:
+                    // Either SSH state, active model client, or target session origin (e.g. /new
+                    // or /fork, where the destination folder did not exist at Prepare time) changed:
                     // keep Commit() 100% infallible and rebuild cleanly in FinishHousekeepingAsync().
                     _staleToDispose = replacement;
                     _needsPostCommitSync = true;
@@ -567,9 +575,11 @@ public sealed class AgentFactory : IAsyncDisposable
             if (_agent is null || _agentOptions is null || _client is null || _baseline is null)
                 throw new InvalidOperationException("Agent has not been created yet.");
 
+            var effectivePreparedOrigin = targetOrigin
+                ?? (_originSessionProvider is not null ? _originSessionProvider() : SubAgentOriginSession);
             var snapshot = _sshManager?.Snapshot;
             var options = snapshot is not null
-                ? BuildAgentOptions(snapshot)
+                ? BuildAgentOptions(snapshot, effectivePreparedOrigin)
                 : _agentOptions;
             var replacement = new CodingAgent(_client, options);
             return new PreparedAgentRebind(
@@ -578,7 +588,110 @@ public sealed class AgentFactory : IAsyncDisposable
                 options,
                 snapshot?.ProfileRevision ?? 0,
                 _clientVersion,
-                targetOrigin);
+                effectivePreparedOrigin);
+        }
+    }
+
+    /// <summary>
+    /// Offloads any inline image/PDF attachments in <paramref name="session"/> that are unsupported
+    /// by <paramref name="modelDisplay"/> into <c>&lt;session&gt;/artifacts/attachments/</c> (or
+    /// removes them with a warning in <c>--no-session-history</c> mode). Fast-exits with zero
+    /// network lookups when the session contains no inline images or PDFs.
+    /// </summary>
+    internal async Task<AttachmentOffloadResult> OffloadActiveAttachmentsAsync(
+        AgentSession? session,
+        string? modelDisplay,
+        CancellationToken ct = default,
+        ManagedSession? origin = null)
+    {
+        if (session is null || SessionManager is null || !SessionAttachmentOffloader.HasAnyImageOrPdf(session))
+            return AttachmentOffloadResult.Empty;
+
+        // Capture origin BEFORE any async catalog lookup so a concurrent switch cannot redirect writes.
+        var capturedOrigin = origin ?? SessionManager.Active;
+        var activeModel = string.IsNullOrWhiteSpace(modelDisplay) ? _resolvedModel : modelDisplay.Trim();
+        ProviderModelInfo? modelInfo = await LookupModelInfoWithListFallbackAsync(activeModel, ct)
+            .ConfigureAwait(false);
+
+        var result = await SessionAttachmentOffloader.OffloadIncompatibleAsync(
+            SessionManager,
+            session,
+            activeModel,
+            modelInfo,
+            ct,
+            origin: capturedOrigin).ConfigureAwait(false);
+
+        if (result.Count > 0 || result.HasFailures)
+        {
+            var notice = SessionAttachmentOffloader.FormatNotice(result, activeModel);
+            if (!string.IsNullOrWhiteSpace(notice))
+            {
+                if (result.HasFailures && result.Count == 0)
+                    _ui.Error(notice);
+                else
+                    _ui.Warning(notice);
+            }
+        }
+
+        if (result.UnknownImagesRetained)
+        {
+            var safeModel = SessionAttachmentOffloader.SanitizeSingleLine(activeModel, 120);
+            _ui.Warning($"Could not verify vision capabilities for '{(safeModel.Length == 0 ? "active model" : safeModel)}'; standard images were kept inline.");
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Looks up model capability metadata with a hard timeout (<c>WaitAsync</c>). When a detailed
+    /// lookup (such as Ollama <c>/api/show</c>) fails, falls back to the cached provider list so
+    /// list-level evidence (e.g., <c>SupportsVision == false</c>) is never discarded.
+    /// </summary>
+    private async Task<ProviderModelInfo?> LookupModelInfoWithListFallbackAsync(string? activeModel, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(activeModel))
+            return null;
+
+        var (provider, modelId) = _catalog.ParseProviderAndModel(activeModel);
+        if (string.IsNullOrWhiteSpace(provider) || !_catalog.CanList(provider))
+            return null;
+
+        modelId ??= _catalog.GetDefaultModel(provider);
+        if (string.IsNullOrWhiteSpace(modelId))
+            return null;
+
+        try
+        {
+            using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lookupCts.CancelAfter(ModelCommandHandler.LookupTimeout);
+            return await _catalog.GetAsync(provider, modelId, refresh: false, lookupCts.Token)
+                .WaitAsync(ModelCommandHandler.LookupTimeout, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall back to list-level capabilities (e.g. Ollama /api/tags when /api/show fails).
+            try
+            {
+                using var listCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                listCts.CancelAfter(ModelCommandHandler.LookupTimeout);
+                var list = await _catalog.ListAsync(provider, refresh: false, listCts.Token)
+                    .WaitAsync(ModelCommandHandler.LookupTimeout, ct)
+                    .ConfigureAwait(false);
+                return ProviderModelInfo.Find(list, provider, modelId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
@@ -1198,7 +1311,16 @@ public sealed class AgentFactory : IAsyncDisposable
         var initialAgent = new CodingAgent(_client, initialOptions);
         _resolvedShell = initialAgent.ResolvedBashShell ?? _options.Shell.ToString();
         if (baselineSubAgents is not null)
-            baselineSubAgents.CustomInstructions = ReplaceShellPlaceholder(baselineSubAgents.CustomInstructions);
+        {
+            var expanded = ReplaceShellPlaceholder(baselineSubAgents.CustomInstructions);
+            if (!string.Equals(expanded, baselineSubAgents.CustomInstructions, StringComparison.Ordinal))
+            {
+                baselineSubAgents.CustomInstructions = expanded;
+                await initialAgent.DisposeAsync().ConfigureAwait(false);
+                initialOptions = BuildAgentOptions(initialSnapshot);
+                initialAgent = new CodingAgent(_client, initialOptions);
+            }
+        }
 
         lock (_agentPublishLock)
         {
@@ -1431,7 +1553,7 @@ public sealed class AgentFactory : IAsyncDisposable
             KnownHostsPaths: resolvedConfig?.KnownHostsPaths);
     }
 
-    private AgentOptions BuildAgentOptions(SshProfileSnapshot sshSnapshot)
+    private AgentOptions BuildAgentOptions(SshProfileSnapshot sshSnapshot, ManagedSession? targetOrigin = null)
     {
         var baseline = _baseline ?? throw new InvalidOperationException("Baseline has not been captured.");
         var profile = ResolveCapabilityProfile(sshSnapshot);
@@ -1449,6 +1571,39 @@ public sealed class AgentFactory : IAsyncDisposable
         {
             effectiveReasoning = _liveReasoningSet ? _liveReasoning : baseline.ReasoningEffort;
             effectiveContextTokens = _liveMaxContextTokens ?? baseline.MaxContextTokens;
+        }
+
+        var effectiveOrigin = targetOrigin
+            ?? (_originSessionProvider is not null ? _originSessionProvider() : SubAgentOriginSession);
+        var sessions = SessionManager;
+        var hasManagedOrigin = sessions is { HistoryEnabled: true } && effectiveOrigin is not null;
+
+        SubAgentOptions? subAgents = null;
+        if (!isRemoteOnly && baseline.SubAgentOptions is not null)
+        {
+            Func<string, CancellationToken, Task<ImageAttachment?>>? selectorLoader = null;
+            if (hasManagedOrigin)
+            {
+                var capturedSessions = sessions!;
+                var capturedOrigin = effectiveOrigin!;
+                selectorLoader = (selector, ct) =>
+                    capturedSessions.LoadOriginAttachmentSelectorAsync(capturedOrigin, selector, includeHeif: false, ct);
+            }
+
+            subAgents = CloneSubAgentOptions(baseline.SubAgentOptions, selectorLoader);
+        }
+
+        Func<DataContent, CancellationToken, ValueTask<string?>>? compactionOffloadHook = null;
+        if (hasManagedOrigin)
+        {
+            var capturedSessions = sessions!;
+            var capturedOrigin = effectiveOrigin!;
+            compactionOffloadHook = async (dataContent, ct) =>
+                await capturedSessions.SaveOffloadedAttachmentAsync(
+                    capturedOrigin,
+                    ContextCompactor.CurrentCompactingSessionId,
+                    dataContent,
+                    ct).ConfigureAwait(false);
         }
 
         var agentOptions = new AgentOptions
@@ -1483,7 +1638,8 @@ public sealed class AgentFactory : IAsyncDisposable
             OnCompacting = _ui.Compacting,
             OnCompacted = _ui.Compacted,
             OnCompactionCheckpointAsync = CompactionCheckpointHook,
-            SubAgents = isRemoteOnly ? null : baseline.SubAgentOptions,
+            OnElideAttachmentAsync = compactionOffloadHook,
+            SubAgents = subAgents,
         };
 
         // Retained per Q7 across all profiles: web tools, session artifacts, interactive questions.
@@ -1514,6 +1670,33 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         return agentOptions;
+    }
+
+    private static SubAgentOptions CloneSubAgentOptions(
+        SubAgentOptions source,
+        Func<string, CancellationToken, Task<ImageAttachment?>>? attachmentSelectorLoader)
+    {
+        var copy = new SubAgentOptions
+        {
+            MaxConcurrentSubAgents = source.MaxConcurrentSubAgents,
+            DefaultTimeout = source.DefaultTimeout,
+            MaxTimeout = source.MaxTimeout,
+            ClientFactory = source.ClientFactory,
+            DefaultClient = source.DefaultClient,
+            DefaultEnableBash = source.DefaultEnableBash,
+            DefaultEnableFileOps = source.DefaultEnableFileOps,
+            DefaultEnableFileWrites = source.DefaultEnableFileWrites,
+            DefaultEnableSkills = source.DefaultEnableSkills,
+            MaxSteps = source.MaxSteps,
+            AutoLoadWorkspaceInstructions = source.AutoLoadWorkspaceInstructions,
+            CustomInstructions = source.CustomInstructions,
+            ChildCustomToolsFactory = source.ChildCustomToolsFactory,
+            AdditionalImagesRoot = source.AdditionalImagesRoot,
+            AttachmentSelectorLoader = attachmentSelectorLoader,
+        };
+        foreach (var model in source.AvailableModels)
+            copy.AvailableModels.Add(model);
+        return copy;
     }
 
     private async Task ConnectStartupSshAsync(CancellationToken ct)

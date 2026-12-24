@@ -45,6 +45,88 @@ public sealed record ProviderModelInfo(
     public IReadOnlyList<string> CapabilityList => Capabilities ?? [];
 
     /// <summary>
+    /// Structured vision/image/PDF capabilities and limits reported by the provider, or
+    /// <see langword="null"/> when the catalog carried no media metadata.
+    /// </summary>
+    public ProviderMediaCapabilities? Media { get; init; }
+
+    private static readonly HashSet<string> StandardImageMediaTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+    };
+
+    /// <summary>
+    /// <see langword="true"/> only when the provider catalog explicitly advertises
+    /// <c>application/pdf</c> in <see cref="ProviderMediaCapabilities.SupportedMediaTypes"/>.
+    /// </summary>
+    public bool ExplicitlySupportsPdf =>
+        Media?.SupportedMediaTypes is { Count: > 0 } types &&
+        types.Any(t => string.Equals(t, "application/pdf", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Evaluates whether the model supports the given IANA media type. PDFs and HEIC/HEIF fail closed:
+    /// <c>application/pdf</c>, <c>image/heic</c>, and <c>image/heif</c> return
+    /// <see cref="MediaSupportLevel.Unsupported"/> unless explicitly listed in
+    /// <see cref="ProviderMediaCapabilities.SupportedMediaTypes"/>. Standard images return
+    /// <see cref="MediaSupportLevel.Unknown"/> when the catalog carried no vision metadata, and
+    /// <see cref="MediaSupportLevel.Unsupported"/> when the catalog proves vision is unavailable or
+    /// excludes the specific MIME type. Non-image, non-PDF types return
+    /// <see cref="MediaSupportLevel.Unsupported"/>.
+    /// </summary>
+    public MediaSupportLevel EvaluateMediaSupport(string? mediaType)
+    {
+        if (string.IsNullOrWhiteSpace(mediaType))
+            return MediaSupportLevel.Unknown;
+
+        var span = mediaType.AsSpan().Trim();
+        var semi = span.IndexOf(';');
+        if (semi >= 0)
+            span = span[..semi].Trim();
+        if (span.Length == 0)
+            return MediaSupportLevel.Unknown;
+
+        var normalized = span.ToString().ToLowerInvariant();
+        if (normalized == "application/pdf")
+            return ExplicitlySupportsPdf ? MediaSupportLevel.Supported : MediaSupportLevel.Unsupported;
+
+        if (!normalized.StartsWith("image/", StringComparison.Ordinal))
+            return MediaSupportLevel.Unsupported;
+
+        // HEIC/HEIF are only supported by a small subset of models (e.g. Gemini) and must be
+        // explicitly advertised in SupportedMediaTypes rather than falling through to Unknown.
+        if (normalized is "image/heic" or "image/heif")
+        {
+            return Media?.SupportedMediaTypes is { Count: > 0 } explicitTypes &&
+                   explicitTypes.Any(t => string.Equals(t, normalized, StringComparison.OrdinalIgnoreCase))
+                ? MediaSupportLevel.Supported
+                : MediaSupportLevel.Unsupported;
+        }
+
+        if (Media is not { } media)
+            return MediaSupportLevel.Unknown;
+
+        if (media.SupportsVision == false)
+            return MediaSupportLevel.Unsupported;
+
+        if (media.SupportedMediaTypes is { Count: > 0 } supportedTypes)
+        {
+            return supportedTypes.Any(t => string.Equals(t, normalized, StringComparison.OrdinalIgnoreCase))
+                ? MediaSupportLevel.Supported
+                : MediaSupportLevel.Unsupported;
+        }
+
+        if (media.SupportsVision == true)
+            return StandardImageMediaTypes.Contains(normalized)
+                ? MediaSupportLevel.Supported
+                : MediaSupportLevel.Unknown;
+
+        return MediaSupportLevel.Unknown;
+    }
+
+    /// <summary>
     /// <see langword="true"/> when the model can be used for chat: the provider reports type
     /// <c>chat</c>, or reports no type at all.
     /// </summary>
@@ -148,6 +230,33 @@ public enum ReasoningCheckKind
 /// <param name="WireValue">The value that would be sent to the provider for the requested level.</param>
 /// <param name="Offered">The values the provider reported; empty when none.</param>
 public sealed record ReasoningCheck(ReasoningCheckKind Kind, string? WireValue, IReadOnlyList<string> Offered);
+
+/// <summary>Structured vision/image/PDF capabilities and limits reported for one model.</summary>
+/// <param name="SupportsVision">
+/// Whether vision is supported: <see langword="true"/> when advertised, <see langword="false"/> when
+/// reported capabilities exclude vision, or <see langword="null"/> when unknown.
+/// </param>
+/// <param name="SupportedMediaTypes">Normalized lowercase IANA media types advertised by the provider, or <see langword="null"/> when not listed.</param>
+/// <param name="MaxPromptImages">Maximum number of images allowed per prompt, when reported.</param>
+/// <param name="MaxPromptImageSizeBytes">Maximum per-image payload size in bytes, when reported.</param>
+public sealed record ProviderMediaCapabilities(
+    bool? SupportsVision = null,
+    IReadOnlyList<string>? SupportedMediaTypes = null,
+    int? MaxPromptImages = null,
+    long? MaxPromptImageSizeBytes = null);
+
+/// <summary>Result of evaluating whether a model supports a given attachment media type.</summary>
+public enum MediaSupportLevel
+{
+    /// <summary>The provider catalog carried no decisive metadata for this media type.</summary>
+    Unknown = 0,
+
+    /// <summary>The provider catalog indicates this media type is supported.</summary>
+    Supported,
+
+    /// <summary>The provider catalog excludes this media type (or PDF support was not explicitly advertised).</summary>
+    Unsupported,
+}
 
 /// <summary>Which GitHub Copilot HTTP endpoint a model is sent to.</summary>
 public enum CopilotEndpointKind

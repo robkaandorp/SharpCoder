@@ -31,7 +31,8 @@ internal sealed class ModelCommandHandler(
     Func<string, string?, string?, CancellationToken, Task>? recordChange = null,
     Action<string>? markLive = null,
     IModelCatalog? catalog = null,
-    IModelPicker? picker = null)
+    IModelPicker? picker = null,
+    Func<string?, CancellationToken, Task>? onModelSwitched = null)
 {
     private const string ReasoningChoices = "none, low, medium, high, extra-high, default";
 
@@ -47,6 +48,7 @@ internal sealed class ModelCommandHandler(
     private readonly Action<string>? _markLive = markLive;
     private readonly IModelCatalog _catalog = catalog ?? NullModelCatalog.Instance;
     private readonly IModelPicker? _picker = picker;
+    private readonly Func<string?, CancellationToken, Task>? _onModelSwitched = onModelSwitched;
 
     /// <summary>Deadline of the lookups made around <c>/model</c> and <c>/reasoning</c>; tests shorten it.</summary>
     internal static TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(5);
@@ -146,11 +148,32 @@ internal sealed class ModelCommandHandler(
         }
 
         _markLive?.Invoke("model.name");
-        if (switched)
-            await RecordAsync("model", previous.DisplayModel, _settings.Current.DisplayModel).ConfigureAwait(false);
-        if (parts.Length == 2)
-            await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous.Reasoning),
-                RuntimeModelSettings.FormatReasoning(reasoning)).ConfigureAwait(false);
+        try
+        {
+            if (switched)
+                await RecordAsync("model", previous.DisplayModel, _settings.Current.DisplayModel).ConfigureAwait(false);
+            if (parts.Length == 2)
+                await RecordAsync("reasoning", RuntimeModelSettings.FormatReasoning(previous.Reasoning),
+                    RuntimeModelSettings.FormatReasoning(reasoning)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsRecoverable(ex))
+        {
+            _ui.Warning($"failed to record model change: {ex.Message}");
+        }
+
+        // Reconcile attachments on every explicit /model <name> selection (not only when switched),
+        // so repeating the same model after a transient catalog failure can still offload cleanly.
+        if (_onModelSwitched is not null)
+        {
+            try
+            {
+                await _onModelSwitched(_settings.Current.DisplayModel, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsRecoverable(ex))
+            {
+                _ui.Warning($"failed to offload incompatible attachments: {ex.Message}");
+            }
+        }
 
         ShowModel(switched ? null : "model unchanged");
         await ShowModelNoticesAsync(parts[0], switched, parts.Length == 2, ct).ConfigureAwait(false);

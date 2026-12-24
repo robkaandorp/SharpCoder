@@ -19,6 +19,7 @@ namespace SharpCoder.Cli;
 internal static class SessionFileBoundary
 {
     private const int PosixErrnoNoEntry = 2; // ENOENT on Linux, macOS and FreeBSD
+    private const int PosixErrnoExist = 17; // EEXIST on Linux, macOS and FreeBSD
     private const int PosixErrnoLoopLinux = 40;
     private const int PosixErrnoLoopBsd = 62; // macOS and FreeBSD ELOOP
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
@@ -209,75 +210,200 @@ internal static class SessionFileBoundary
         public static bool TryOpen(
             string sessionRoot,
             string? childDirectoryName,
-            out OwnedDirectoryHandle? handle)
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out OwnedDirectoryHandle? handle)
+            => TryOpenNested(
+                sessionRoot,
+                childDirectoryName is null ? [] : [childDirectoryName],
+                out handle,
+                createMissing: false);
+
+        /// <summary>
+        /// Walks and pins <paramref name="sessionRoot"/> followed by zero or more direct child
+        /// directory segments (for example <c>["artifacts", "attachments"]</c>) without following
+        /// symlinks or reparse points at any step. When <paramref name="createMissing"/> is
+        /// <see langword="true"/>, missing child segments are created with private permissions
+        /// relative to their already-pinned parent directory (never before validating the parent).
+        /// </summary>
+        public static bool TryOpenNested(
+            string sessionRoot,
+            IReadOnlyList<string> childSegments,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out OwnedDirectoryHandle? handle,
+            bool createMissing = false,
+            string? trustedHomePath = null)
         {
             handle = null;
             try
             {
                 if (string.IsNullOrWhiteSpace(sessionRoot))
                     return false;
-                if (childDirectoryName is not null && !IsSingleSegmentName(childDirectoryName))
-                    return false;
+                for (var i = 0; i < childSegments.Count; i++)
+                {
+                    if (!IsSingleSegmentName(childSegments[i]))
+                        return false;
+                }
 
                 var fullRoot = Path.GetFullPath(sessionRoot);
+                if (HasReparsePointWithinHome(fullRoot, trustedHomePath))
+                    return false;
+
                 if (TryGetUnixFlags(out var u))
                 {
-                    var rootFd = PosixOpen(fullRoot, u.OpenDirNoFollow);
-                    if (rootFd < 0)
+                    var currentFd = PosixOpen(fullRoot, u.OpenDirNoFollow);
+                    if (currentFd < 0)
                         return false;
 
-                    if (childDirectoryName is null)
+                    var currentPath = fullRoot;
+                    for (var i = 0; i < childSegments.Count; i++)
                     {
-                        handle = new OwnedDirectoryHandle(fullRoot, rootFd);
-                        return true;
+                        var segment = childSegments[i];
+                        var nextFd = PosixOpenAt(currentFd, segment, u.OpenDirNoFollow);
+                        if (nextFd < 0 && createMissing && Marshal.GetLastPInvokeError() == PosixErrnoNoEntry)
+                        {
+                            // Create child strictly inside the pinned parent fd with 0700 mode;
+                            // EEXIST from a racing creator is handled by re-opening with O_NOFOLLOW.
+                            if (PosixMkdirAt(currentFd, segment, 0x1C0) == 0 ||
+                                Marshal.GetLastPInvokeError() == PosixErrnoExist)
+                            {
+                                nextFd = PosixOpenAt(currentFd, segment, u.OpenDirNoFollow);
+                                if (nextFd >= 0)
+                                    _ = PosixFchmod(nextFd, 0x1C0);
+                            }
+                        }
+
+                        PosixClose(currentFd);
+                        if (nextFd < 0)
+                            return false;
+
+                        currentFd = nextFd;
+                        currentPath = Path.Combine(currentPath, segment);
                     }
 
-                    var childFd = PosixOpenAt(rootFd, childDirectoryName, u.OpenDirNoFollow);
-                    PosixClose(rootFd);
-                    if (childFd < 0)
-                        return false;
-
-                    handle = new OwnedDirectoryHandle(Path.Combine(fullRoot, childDirectoryName), childFd);
+                    handle = new OwnedDirectoryHandle(currentPath, currentFd);
                     return true;
                 }
 
-                // Windows (and non-POSIX fallback): pin a real directory handle via CreateFileW
-                // with FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT so the directory
-                // cannot be swapped out while operations run through this handle.
+                // Windows (and non-POSIX fallback): verify sessionRoot and every child step before
+                // creating directories or applying permissions, pinning each directory handle with
+                // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
                 if (!Directory.Exists(fullRoot) || IsReparsePointOrLink(fullRoot))
                     return false;
-                var target = childDirectoryName is null
-                    ? fullRoot
-                    : Path.Combine(fullRoot, childDirectoryName);
-                if (!Directory.Exists(target) || IsReparsePointOrLink(target))
-                    return false;
 
-                SafeFileHandle? winDirHandle = null;
-                string canonical = target;
-                if (OperatingSystem.IsWindows())
+                var currentDir = fullRoot;
+                SafeFileHandle? pinnedWinHandle = null;
+                string canonical = fullRoot;
+                try
                 {
-                    winDirHandle = OpenWindowsDirectoryHandle(target);
-                    if (winDirHandle is null || winDirHandle.IsInvalid)
+                    if (OperatingSystem.IsWindows())
                     {
-                        winDirHandle?.Dispose();
-                        return false;
+                        pinnedWinHandle = OpenWindowsDirectoryHandle(currentDir);
+                        if (pinnedWinHandle is null || pinnedWinHandle.IsInvalid)
+                            return false;
+                        var finalRoot = TryGetWindowsFinalPath(pinnedWinHandle);
+                        if (finalRoot is null)
+                            return false;
+                        canonical = NormalizeWindowsFinalPath(finalRoot);
                     }
-                    var finalDir = TryGetWindowsFinalPath(winDirHandle);
-                    if (finalDir is null)
-                    {
-                        winDirHandle.Dispose();
-                        return false;
-                    }
-                    canonical = NormalizeWindowsFinalPath(finalDir);
-                }
 
-                handle = new OwnedDirectoryHandle(canonical, dirFd: -1, winDirHandle);
-                return true;
+                    for (var i = 0; i < childSegments.Count; i++)
+                    {
+                        var segment = childSegments[i];
+                        var nextDir = Path.Combine(currentDir, segment);
+                        if (File.Exists(nextDir) || IsReparsePointOrLink(nextDir))
+                            return false;
+
+                        if (!Directory.Exists(nextDir))
+                        {
+                            if (!createMissing)
+                                return false;
+                            Directory.CreateDirectory(nextDir);
+                            if (IsReparsePointOrLink(nextDir))
+                                return false;
+                        }
+
+                        if (OperatingSystem.IsWindows())
+                        {
+                            var parentPrefix = EnsureTrailingSeparator(canonical);
+                            var nextHandle = OpenWindowsDirectoryHandle(nextDir);
+                            if (nextHandle is null || nextHandle.IsInvalid)
+                            {
+                                nextHandle?.Dispose();
+                                return false;
+                            }
+
+                            var finalNext = TryGetWindowsFinalPath(nextHandle);
+                            if (finalNext is null)
+                            {
+                                nextHandle.Dispose();
+                                return false;
+                            }
+
+                            var normalizedNext = NormalizeWindowsFinalPath(finalNext);
+                            if (!normalizedNext.StartsWith(parentPrefix, StringComparison.OrdinalIgnoreCase))
+                            {
+                                nextHandle.Dispose();
+                                return false;
+                            }
+
+                            pinnedWinHandle?.Dispose();
+                            pinnedWinHandle = nextHandle;
+                            canonical = normalizedNext;
+                        }
+                        else
+                        {
+                            canonical = nextDir;
+                        }
+
+                        currentDir = nextDir;
+                    }
+
+                    var resultHandle = new OwnedDirectoryHandle(canonical, dirFd: -1, pinnedWinHandle);
+                    pinnedWinHandle = null;
+                    handle = resultHandle;
+                    return true;
+                }
+                finally
+                {
+                    pinnedWinHandle?.Dispose();
+                }
             }
             catch (Exception ex) when (IsBoundaryError(ex))
             {
                 return false;
             }
+        }
+
+        private static bool HasReparsePointWithinHome(string fullRoot, string? trustedHomePath)
+        {
+            if (IsReparsePointOrLink(fullRoot))
+                return true;
+
+            // Check every directory segment from trustedHomePath (exclusive of OS-level symlinks
+            // above the SharpCoder home such as macOS /tmp -> /private/tmp) down to fullRoot.
+            if (!string.IsNullOrWhiteSpace(trustedHomePath))
+            {
+                var fullHome = Path.GetFullPath(trustedHomePath);
+                if (IsReparsePointOrLink(fullHome))
+                    return true;
+                if (WorkspacePaths.IsAtOrUnder(fullRoot, fullHome))
+                {
+                    var comparison = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    var current = fullRoot;
+                    while (!string.IsNullOrEmpty(current) &&
+                           !string.Equals(current, fullHome, comparison))
+                    {
+                        if (IsReparsePointOrLink(current))
+                            return true;
+                        var parent = Path.GetDirectoryName(current);
+                        if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+                            break;
+                        current = parent;
+                    }
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -286,7 +412,7 @@ internal static class SessionFileBoundary
         /// </summary>
         public bool TryOpenRegularFileForRead(
             string fileName,
-            out FileStream? stream,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out FileStream? stream,
             out bool isMissing)
         {
             stream = null;
@@ -469,6 +595,130 @@ internal static class SessionFileBoundary
             finally
             {
                 try { if (File.Exists(fullTemp)) File.Delete(fullTemp); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Publishes binary bytes to a new regular file inside the pinned directory with user-only
+        /// permissions and strictly no-replace semantics. Returns <see langword="false"/> if
+        /// <paramref name="fileName"/> already exists (so callers can advance a sequence counter
+        /// without clobbering existing blobs); throws <see cref="IOException"/> on other failures.
+        /// </summary>
+        public async Task<bool> WriteBinaryNoReplaceAsync(
+            string fileName,
+            byte[] bytes,
+            CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            if (!IsSingleSegmentName(fileName))
+                throw new IOException($"Invalid session binary file name '{fileName}'.");
+
+            var tempName = $".{fileName}.{Guid.NewGuid():N}.tmp";
+
+            if (_dirFd >= 0 && TryGetUnixFlags(out var u))
+            {
+                var linked = false;
+                try
+                {
+                    var tempFd = PosixOpenAtCreate(_dirFd, tempName, u.OpenWriteCreateExclNoFollow, 0x180);
+                    if (tempFd < 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        throw new IOException($"Failed to create temporary attachment file '{tempName}' (errno {errno}).");
+                    }
+
+                    using (var tempHandle = new SafeFileHandle((nint)tempFd, ownsHandle: true))
+                    {
+                        PosixFchmod(tempFd, 0x180);
+                        await using var fs = new FileStream(tempHandle, FileAccess.Write, bufferSize: 16384, isAsync: false);
+                        await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
+                        await fs.FlushAsync(ct).ConfigureAwait(false);
+                        _ = PosixFsync(tempFd);
+                    }
+
+                    // linkat fails atomically with EEXIST if fileName already exists (no-replace),
+                    // and never follows symlinks at the destination.
+                    if (PosixLinkAt(_dirFd, tempName, _dirFd, fileName, 0) != 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        if (errno == PosixErrnoExist)
+                            return false;
+                        throw new IOException($"Failed to publish attachment file '{fileName}' (errno {errno}).");
+                    }
+
+                    linked = true;
+                    _ = PosixUnlinkAt(_dirFd, tempName, 0);
+                    _ = PosixFsync(_dirFd);
+                    return true;
+                }
+                finally
+                {
+                    if (!linked)
+                        _ = PosixUnlinkAt(_dirFd, tempName, 0);
+                }
+            }
+
+            // Windows fallback: verify pinned directory handle still resolves to _pinnedPath,
+            // write to a uniquely named CreateNew sibling temp handle, verify containment, then
+            // move with overwrite: false.
+            VerifyWindowsDirectoryPinned();
+            var fullTarget = Path.Combine(_pinnedPath, fileName);
+            var fullTemp = Path.Combine(_pinnedPath, tempName);
+            try
+            {
+                using (var tempHandle = File.OpenHandle(
+                           fullTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.WriteThrough))
+                {
+                    if (!VerifyWindowsHandleWithinDirectory(tempHandle, _canonicalPrefix))
+                        throw new IOException($"Temporary attachment file '{tempName}' escaped the owned directory.");
+                    await using var fs = new FileStream(tempHandle, FileAccess.Write, bufferSize: 16384, isAsync: false);
+                    await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    await fs.FlushAsync(ct).ConfigureAwait(false);
+                }
+                SessionPermissions.SetUserOnlyFile(fullTemp);
+                if (File.Exists(fullTarget) || Directory.Exists(fullTarget) || IsReparsePointOrLink(fullTarget))
+                    return false;
+                try
+                {
+                    File.Move(fullTemp, fullTarget, overwrite: false);
+                }
+                catch (IOException) when (File.Exists(fullTarget) || Directory.Exists(fullTarget))
+                {
+                    return false;
+                }
+                SessionPermissions.SetUserOnlyFile(fullTarget);
+                return true;
+            }
+            finally
+            {
+                try { if (File.Exists(fullTemp)) File.Delete(fullTemp); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Reads size and modification timestamp of a single regular file through the pinned
+        /// no-follow regular-file boundary so symlinks, FIFOs, and special files are safely skipped.
+        /// </summary>
+        public bool TryGetRegularFileMetadata(string fileName, out long length, out DateTimeOffset lastWriteUtc)
+        {
+            length = 0;
+            lastWriteUtc = default;
+            if (!TryOpenRegularFileForRead(fileName, out var stream, out _))
+                return false;
+
+            using (stream!)
+            {
+                try
+                {
+                    length = stream.Length;
+                    lastWriteUtc = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+                    return true;
+                }
+                catch (Exception ex) when (IsBoundaryError(ex))
+                {
+                    return false;
+                }
             }
         }
 
@@ -1118,6 +1368,12 @@ internal static class SessionFileBoundary
 
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     private static extern int PosixOpenAtCreate(int dirfd, string pathname, int flags, uint mode);
+
+    [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true)]
+    private static extern int PosixMkdirAt(int dirfd, string pathname, uint mode);
+
+    [DllImport("libc", EntryPoint = "linkat", SetLastError = true)]
+    private static extern int PosixLinkAt(int olddirfd, string oldpath, int newdirfd, string newpath, int flags);
 
     [DllImport("libc", EntryPoint = "renameat", SetLastError = true)]
     private static extern int PosixRenameAt(int olddirfd, string oldpath, int newdirfd, string newpath);

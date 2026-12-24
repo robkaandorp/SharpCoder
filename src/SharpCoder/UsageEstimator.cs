@@ -15,8 +15,8 @@ namespace SharpCoder;
 /// <para>
 /// This is also the single home of the character-length heuristics shared with
 /// <see cref="AgentSession.EstimatedContextTokens"/>: <see cref="EstimateArgumentsLength"/>,
-/// <see cref="EstimateResultLength"/> and the image/PDF classification with its flat
-/// <see cref="ImageCharacterWeight"/>.
+/// <see cref="EstimateResultLength"/>, the image/PDF classification with flat
+/// <see cref="ImageCharacterWeight"/> for images, and byte-scaled PDF token estimation.
 /// </para>
 /// <para>
 /// Distribution uses largest-remainder rounding: each category first receives
@@ -50,21 +50,28 @@ internal static class UsageEstimator
     internal const int InputCategoryCount = 8;
 
     /// <summary>
-    /// Character weight of one image or PDF attachment: the flat
+    /// Character weight of one image attachment: the flat
     /// <see cref="AgentSession.ImageTokenEstimate"/> expressed in characters (~4 chars per token).
     /// </summary>
     internal const long ImageCharacterWeight = AgentSession.ImageTokenEstimate * 4;
 
+    /// <summary>Conservative byte-to-token divisor used to scale estimates for large PDF payloads.</summary>
+    internal const long PdfBytesPerToken = 200;
+
+    /// <summary>Upper bound on the estimated token cost of one PDF attachment.</summary>
+    internal const long MaxPdfTokenEstimate = 200_000;
+
     /// <summary>
     /// Estimates the token count of a sequence of messages with the shared heuristic:
     /// total character weight divided by 4, plus a flat <see cref="AgentSession.ImageTokenEstimate"/>
-    /// per image/PDF attachment. Counts text, reasoning text, tool calls (name + arguments) and
+    /// per image attachment and a size-scaled estimate (floor <see cref="AgentSession.ImageTokenEstimate"/>)
+    /// per PDF attachment. Counts text, reasoning text, tool calls (name + arguments) and
     /// tool results. Used for context-window estimates before any exact API usage is available.
     /// </summary>
     internal static long EstimateMessagesTokens(IEnumerable<ChatMessage> messages)
     {
         long chars = 0;
-        long imageCount = 0;
+        long attachmentTokens = 0;
         foreach (var msg in messages)
         {
             if (msg is null) continue;
@@ -85,12 +92,12 @@ internal static class UsageEstimator
                         chars += SafeEstimateResultLength(fr);
                         break;
                     case DataContent dc when IsImageOrPdf(dc):
-                        imageCount++;
+                        attachmentTokens += EstimateAttachmentTokens(dc);
                         break;
                 }
             }
         }
-        return chars / 4 + imageCount * AgentSession.ImageTokenEstimate;
+        return chars / 4 + attachmentTokens;
     }
 
     /// <summary>
@@ -147,10 +154,35 @@ internal static class UsageEstimator
     /// <summary>True when the data content is an image (<c>image/*</c>) or a PDF.</summary>
     internal static bool IsImageOrPdf(DataContent dc)
     {
-        var mt = dc.MediaType ?? string.Empty;
-        return mt.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ||
-               mt.Equals("application/pdf", StringComparison.OrdinalIgnoreCase);
+        var mt = ImageAttachmentValidation.NormalizeBaseMediaType(dc.MediaType);
+        return mt.StartsWith("image/", StringComparison.Ordinal) ||
+               mt == "application/pdf";
     }
+
+    /// <summary>True when the data content is a PDF (<c>application/pdf</c>).</summary>
+    internal static bool IsPdf(DataContent dc)
+        => ImageAttachmentValidation.NormalizeBaseMediaType(dc.MediaType) == "application/pdf";
+
+    /// <summary>
+    /// Estimated token cost of one image or PDF attachment: flat <see cref="AgentSession.ImageTokenEstimate"/>
+    /// for images, and byte-scaled (floor <see cref="AgentSession.ImageTokenEstimate"/>, capped at
+    /// <see cref="MaxPdfTokenEstimate"/>) for PDFs.
+    /// </summary>
+    internal static long EstimateAttachmentTokens(DataContent dc)
+    {
+        if (IsPdf(dc))
+        {
+            long byteCount = dc.Data.Length;
+            long scaled = byteCount / PdfBytesPerToken;
+            return Math.Min(MaxPdfTokenEstimate, Math.Max(AgentSession.ImageTokenEstimate, scaled));
+        }
+
+        return AgentSession.ImageTokenEstimate;
+    }
+
+    /// <summary>Estimated character weight of one image or PDF attachment (~4 chars per token).</summary>
+    internal static long EstimateAttachmentCharacterWeight(DataContent dc)
+        => EstimateAttachmentTokens(dc) * 4;
 
     /// <summary>
     /// Measures the input character weights of a request, indexed by the input category constants.
@@ -212,7 +244,7 @@ internal static class UsageEstimator
                             break;
                         case DataContent dc when IsImageOrPdf(dc):
                             index = ImagesIndex;
-                            weight = ImageCharacterWeight;
+                            weight = EstimateAttachmentCharacterWeight(dc);
                             break;
                         default:
                             continue;

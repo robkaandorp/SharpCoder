@@ -496,9 +496,10 @@ internal static class ModelPickerView
             spans.Add(new Span(reasoning, reasoning == "—" ? Dim : p.Good));
         }
 
-        if (m.CapabilityList.Count > 0)
+        var capabilities = ModelListFormatter.FormatCapabilities(m);
+        if (capabilities.Count > 0)
         {
-            spans.Add(new Span(" · " + string.Join(", ", m.CapabilityList.Select(ModelListFormatter.Clean)), Dim));
+            spans.Add(new Span(" · " + string.Join(", ", capabilities), Dim));
         }
 
         return spans;

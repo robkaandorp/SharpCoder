@@ -217,6 +217,7 @@ internal static class Program
             ArtifactTools = artifactTools,
             QuestionTools = questionTools,
             ModelSettings = modelSettings,
+            SessionManager = sessions,
             InputOwnership = inputOwnership,
             SubAgentOriginSessionProvider = () => sessions.Active,
             PreDotenvSshAuthSock = preDotenvSshAuthSock,
@@ -237,12 +238,20 @@ internal static class Program
             rebindAgent: factory.RebindAgentToActiveSessionAsync,
             inputOwnership: inputOwnership,
             prepareRebind: factory.PrepareRebindForSession,
-            applySessionModelSettings: (target, isNew, ct) => factory.ApplySessionModelSettingsAsync(
-                target,
-                isNew,
-                configManager.ApplySessionModelSources,
-                sessions.RecordInitialModelAsync,
-                ct));
+            applySessionModelSettings: async (target, isNew, ct) =>
+            {
+                await factory.ApplySessionModelSettingsAsync(
+                    target,
+                    isNew,
+                    configManager.ApplySessionModelSources,
+                    sessions.RecordInitialModelAsync,
+                    ct).ConfigureAwait(false);
+                if (!isNew)
+                {
+                    await factory.OffloadActiveAttachmentsAsync(
+                        target.Session, factory.ResolvedModel, CancellationToken.None, origin: target).ConfigureAwait(false);
+                }
+            });
         var subAgentCommands = new SubAgentCommandHandler(
             ui,
             () => options.SubAgents,
@@ -281,7 +290,9 @@ internal static class Program
             recordChange: sessions.RecordSettingsChangeAsync,
             markLive: configManager.MarkLive,
             catalog: factory.Catalog,
-            picker: modelPicker);
+            picker: modelPicker,
+            onModelSwitched: (model, _) => factory.OffloadActiveAttachmentsAsync(
+                sessions.Active?.Session, model, CancellationToken.None));
         using var localGitRunner = new SshLocalGitRunner(preDotenvProcessBaseline);
         var sshGitSync = new SshGitSyncService(
             factory.SshManager,
@@ -367,6 +378,11 @@ internal static class Program
                     {
                         await sessions.RecordInitialModelAsync(active, factory.ResolvedModel, CancellationToken.None)
                             .ConfigureAwait(false);
+                    }
+                    if (restoreFromSession)
+                    {
+                        await factory.OffloadActiveAttachmentsAsync(
+                            session, factory.ResolvedModel, startupCts.Token, origin: active).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (startupCts.IsCancellationRequested || shutdownCts.IsCancellationRequested)

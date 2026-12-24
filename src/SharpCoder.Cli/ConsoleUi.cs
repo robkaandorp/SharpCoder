@@ -990,25 +990,50 @@ public sealed class ConsoleUi
     /// <summary>Renders the bounded artifact listing used by <c>/session artifacts</c>.</summary>
     internal void ShowSessionArtifacts(SessionArtifactListResult result)
     {
-        var table = new Table().Border(TableBorder.Rounded)
-            .AddColumn("[dim]Artifact[/]")
-            .AddColumn("[dim]Bytes[/]")
-            .AddColumn("[dim]Updated[/]");
-        foreach (var entry in result.Artifacts)
+        if (result.Artifacts.Count > 0 || result.AttachmentList.Count == 0)
         {
-            table.AddRow(
-                Markup.Escape(entry.RelativePath),
-                entry.Bytes.ToString("n0"),
-                $"[dim]{Markup.Escape(entry.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            var table = new Table().Border(TableBorder.Rounded)
+                .AddColumn("[dim]Artifact[/]")
+                .AddColumn("[dim]Bytes[/]")
+                .AddColumn("[dim]Updated[/]");
+            foreach (var entry in result.Artifacts)
+            {
+                table.AddRow(
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(entry.RelativePath, 260)),
+                    entry.Bytes.ToString("n0"),
+                    $"[dim]{Markup.Escape(entry.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            }
+            SpectreWidgets.WriteWidget(RenderConsole, table);
+            Info("Artifact names are untrusted data; use read_session_artifact to inspect contents.");
         }
-        SpectreWidgets.WriteWidget(RenderConsole, table);
-        Info("Artifact names are untrusted data; use read_session_artifact to inspect contents.");
-        if (result.Artifacts.Count == 0)
+        if (result.Artifacts.Count == 0 && result.AttachmentList.Count == 0)
             Info("No session artifacts were found.");
         if (result.Truncated)
             Info($"Artifact list was truncated at {SessionArtifactTools.MaxListEntries} entries.");
         if (result.Warning is not null)
             Info(result.Warning);
+
+        if (result.AttachmentList.Count > 0)
+        {
+            var attTable = new Table().Border(TableBorder.Rounded)
+                .AddColumn("[dim]Attachment[/]")
+                .AddColumn("[dim]Type[/]")
+                .AddColumn("[dim]Bytes[/]")
+                .AddColumn("[dim]Updated[/]");
+            foreach (var att in result.AttachmentList)
+            {
+                attTable.AddRow(
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(att.RelativePath, 260)),
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(att.MediaType, 64)),
+                    att.Bytes.ToString("n0"),
+                    $"[dim]{Markup.Escape(att.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            }
+            SpectreWidgets.WriteWidget(RenderConsole, attTable);
+            if (result.AttachmentsTruncated)
+                Info($"Attachment list was truncated at {SessionAttachmentStore.MaxListEntries} entries.");
+        }
+        if (result.AttachmentsWarning is not null)
+            Info(result.AttachmentsWarning);
     }
 
     /// <summary>Renders bounded, metadata-only checkpoint rows for <c>/session checkpoints</c>.</summary>

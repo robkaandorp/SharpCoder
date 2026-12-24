@@ -409,6 +409,7 @@ internal sealed class SessionCommandHandler(
                     using var transition = await _sessions
                         .BeginSessionFolderTransitionAsync(origin, ct).ConfigureAwait(false);
                     var info = await _sessions.RenameAsync(rest, ct).ConfigureAwait(false);
+                    await RebindAfterSwitchAsync(CancellationToken.None).ConfigureAwait(false);
                     _ui.SessionRenamed(info);
                 }).ConfigureAwait(false);
                 return;

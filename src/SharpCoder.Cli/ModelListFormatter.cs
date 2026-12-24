@@ -322,6 +322,30 @@ internal static class ModelListFormatter
         (ReasoningEffort.ExtraHigh, "extra-high"),
     ];
 
+    /// <summary>
+    /// Formats a model's capability labels consistently for both <c>/models</c> detail tables and
+    /// the <c>/model</c> picker. Any raw <c>pdf</c> label is stripped unless
+    /// <see cref="ProviderModelInfo.ExplicitlySupportsPdf"/> is true, in which case <c>pdf</c> is appended.
+    /// </summary>
+    public static IReadOnlyList<string> FormatCapabilities(ProviderModelInfo model)
+    {
+        var capabilities = new List<string>(model.CapabilityList.Count + 1);
+        foreach (var raw in model.CapabilityList)
+        {
+            var cleaned = Clean(raw);
+            if (cleaned.Length == 0)
+                continue;
+            if (string.Equals(cleaned, "pdf", StringComparison.OrdinalIgnoreCase))
+                continue;
+            capabilities.Add(cleaned);
+        }
+
+        if (model.ExplicitlySupportsPdf)
+            capabilities.Add("pdf");
+
+        return capabilities;
+    }
+
     /// <summary>The detail table of one model (context, limits, capabilities).</summary>
     public static Table BuildDetailTable(string provider, ProviderModelInfo model)
     {
@@ -332,6 +356,8 @@ internal static class ModelListFormatter
                 table.AddRow(field, Markup.Escape(Clean(value)));
         }
 
+        var capabilities = FormatCapabilities(model);
+
         Add("Model", $"{provider}/{model.Id}");
         Add("Name", model.DisplayName);
         Add("Vendor", model.Vendor);
@@ -339,11 +365,28 @@ internal static class ModelListFormatter
         Add("Context window", model.ContextWindowTokens is { } c ? $"{FormatTokens(c)} tokens" : null);
         Add("Prompt budget", model.MaxPromptTokens is { } p ? $"{FormatTokens(p)} tokens" : null);
         Add("Output limit", model.MaxOutputTokens is { } o ? $"{FormatTokens(o)} tokens" : null);
-        Add("Capabilities", model.CapabilityList.Count == 0 ? null : string.Join(", ", model.CapabilityList));
+        Add("Capabilities", capabilities.Count == 0 ? null : string.Join(", ", capabilities));
+        if (model.Media is { } media)
+        {
+            Add("Media types", media.SupportedMediaTypes is { Count: > 0 } mt ? string.Join(", ", mt) : null);
+            Add("Max images", media.MaxPromptImages is { } maxImg ? maxImg.ToString(CultureInfo.InvariantCulture) : null);
+            Add("Max image size", media.MaxPromptImageSizeBytes is { } maxSize ? FormatBytes(maxSize) : null);
+        }
         Add("Endpoints", model.SupportedEndpoints is { Count: > 0 } e ? string.Join(", ", e) : null);
         Add("Status", string.Join(", ", new[] { model.Preview == true ? "preview" : null, model.Hidden ? "hidden" : null }.Where(s => s is not null)));
         Add("Reasoning", ReasoningCell(model));
         return table;
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024L && bytes % (1024L * 1024L) == 0)
+            return $"{(bytes / (1024L * 1024L)).ToString(CultureInfo.InvariantCulture)} MiB";
+        if (bytes >= 1024L * 1024L)
+            return $"{(bytes / (1024d * 1024d)).ToString("0.#", CultureInfo.InvariantCulture)} MiB";
+        if (bytes >= 1024L)
+            return $"{(bytes / 1024d).ToString("0.#", CultureInfo.InvariantCulture)} KiB";
+        return $"{bytes.ToString(CultureInfo.InvariantCulture)} bytes";
     }
 
     /// <summary>

@@ -288,6 +288,28 @@ internal sealed class SessionManager : IDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Atomically replaces <c>latest.json</c> and updates the manifest timestamp on an explicit
+    /// <paramref name="origin"/> session without re-reading <see cref="Active"/> across awaits.
+    /// </summary>
+    internal async Task SaveLatestForOriginAsync(
+        ManagedSession origin,
+        AgentSession session,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        ArgumentNullException.ThrowIfNull(session);
+        if (!HistoryEnabled || origin.LatestPath is null || origin.Manifest is null || origin.ManifestPath is null)
+            return;
+        if (!string.Equals(session.SessionId, origin.Session.SessionId, StringComparison.Ordinal))
+            throw new InvalidOperationException("The target AgentSession does not match the bound ManagedSession origin.");
+
+        await SessionFileWriter.SaveAtomicAsync(session, origin.LatestPath, ct).ConfigureAwait(false);
+        origin.Manifest.UpdatedAt = _utcNow();
+        await AtomicFile.WriteJsonAsync(origin.ManifestPath, origin.Manifest, SessionJson.Options, ct)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>Resolves a model-supplied relative artifact path inside the active session folder.</summary>
     public string ResolveArtifactPath(string? relativePath) =>
         SessionArtifactPaths.Resolve(RequireArtifactsRoot(), relativePath);
@@ -822,6 +844,122 @@ internal sealed class SessionManager : IDisposable
     }
 
     /// <summary>
+    /// Ensures <c>&lt;session&gt;/artifacts/attachments/</c> exists for <paramref name="session"/>
+    /// through the pinned no-follow boundary while holding the session's transition write lease.
+    /// </summary>
+    internal string? EnsureAttachmentsDirectory(ManagedSession? session)
+    {
+        if (!HistoryEnabled || session?.Directory is null)
+            return null;
+        using var lease = EnterOriginArtifactWrite(session);
+        return SessionAttachmentStore.EnsureDirectory(session, _home.Path);
+    }
+
+    /// <summary>
+    /// Persists an attachment offloaded during compaction into an explicit <paramref name="origin"/>
+    /// session's <c>artifacts/attachments/</c> folder after verifying session identity. Returns
+    /// <see langword="null"/> when history is disabled or the compacting session does not match
+    /// <paramref name="origin"/>.
+    /// </summary>
+    internal async Task<string?> SaveOffloadedAttachmentAsync(
+        ManagedSession origin,
+        string? expectedSessionId,
+        Microsoft.Extensions.AI.DataContent dataContent,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        if (!HistoryEnabled || origin.Directory is null || origin.ArtifactsDirectory is null)
+            return null;
+
+        if (!string.IsNullOrWhiteSpace(expectedSessionId) &&
+            !string.Equals(origin.Session.SessionId, expectedSessionId, StringComparison.Ordinal))
+        {
+            // Never write an attachment from one AgentSession into a different session's folder.
+            return null;
+        }
+
+        var bytes = dataContent.Data.ToArray();
+        if (bytes.Length == 0 || bytes.Length > SessionAttachmentStore.MaxAttachmentBytes)
+            return null;
+
+        using var lease = EnterOriginArtifactWrite(origin);
+        var stored = await SessionAttachmentStore.SaveAsync(
+            origin,
+            _home.Path,
+            bytes,
+            dataContent.MediaType,
+            dataContent.Name,
+            ct).ConfigureAwait(false);
+        return stored.RelativePath;
+    }
+
+    /// <summary>
+    /// Loads a <c>artifacts/attachments/&lt;file&gt;</c> selector from <paramref name="origin"/>
+    /// through the pinned no-follow boundary while holding a folder transition lease.
+    /// </summary>
+    internal async Task<ImageAttachment?> LoadOriginAttachmentSelectorAsync(
+        ManagedSession origin,
+        string selector,
+        bool includeHeif,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        if (!HistoryEnabled || origin.Directory is null)
+        {
+            if (SessionAttachmentStore.TryExtractSelectorLeaf(selector, out _, out var err))
+                throw new InvalidOperationException("Session attachments are unavailable in --no-session-history mode.");
+            if (err is not null)
+                throw new InvalidOperationException(err);
+            return null;
+        }
+
+        using var lease = EnterOriginArtifactWrite(origin);
+        return await SessionAttachmentStore.TryLoadSelectorAsync(
+            origin,
+            _home.Path,
+            selector,
+            includeHeif,
+            ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Appends a bounded, non-fatal <c>attachments_offloaded</c> record to the session event log.</summary>
+    public Task RecordAttachmentsOffloadedAsync(
+        ManagedSession origin,
+        int savedCount,
+        int failedCount,
+        string targetModel,
+        IReadOnlyList<string> mediaTypes,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        _ = ct;
+        if (!CanWriteOriginMetadata(origin))
+            return Task.CompletedTask;
+
+        var safeModel = SessionAttachmentOffloader.SanitizeSingleLine(targetModel, 100);
+        if (safeModel.Length == 0)
+            safeModel = "active model";
+        var normalizedTypes = mediaTypes
+            .Select(ImageAttachmentValidation.NormalizeBaseMediaType)
+            .Where(t => t.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var types = normalizedTypes.Count == 0 ? "unknown" : string.Join(",", normalizedTypes);
+        var failPart = failedCount > 0 ? $", {failedCount} failed" : string.Empty;
+        var detail = SessionAttachmentOffloader.SanitizeSingleLine(
+            $"{savedCount} moved{failPart} for {safeModel} ({types})",
+            SessionEventLog.MaxDetailChars);
+        return TryAppendEventAsync(new SessionEventRecord
+        {
+            Kind = "attachments_offloaded",
+            TimestampUtc = _utcNow(),
+            SessionId = origin.Session.SessionId,
+            Name = origin.Manifest?.DisplayName,
+            Detail = detail,
+        }, origin.EventsPath);
+    }
+
+    /// <summary>
     /// Prepared destination for a two-phase session open. Owns both the registry lock and the
     /// destination session lock until the caller commits it or disposes the preparation, so a
     /// concurrent rename or registry writer cannot race between preparation and commit.
@@ -1169,43 +1307,67 @@ internal sealed class SessionManager : IDisposable
     /// </summary>
     private void CopyRegularSessionFiles(string sourceRoot, string targetRoot)
     {
-        CopyDirectory(sourceRoot, targetRoot);
+        CopyDirectory([], targetRoot);
 
-        void CopyDirectory(string sourceDirectory, string targetDirectory)
+        void CopyDirectory(List<string> childSegments, string targetDirectory)
         {
-            SessionPermissions.CreateDirectory(targetDirectory, _home.Path);
-            foreach (var file in Directory.EnumerateFiles(sourceDirectory))
+            if (!SessionFileBoundary.OwnedDirectoryHandle.TryOpenNested(
+                    sourceRoot,
+                    childSegments,
+                    out var sourceDir,
+                    createMissing: false,
+                    trustedHomePath: _home.Path))
             {
-                var fileName = Path.GetFileName(file);
-                if (fileName.Equals(".lock", StringComparison.Ordinal) ||
-                    fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
-                    IsReparsePoint(file))
+                return;
+            }
+
+            using (sourceDir!)
+            {
+                SessionPermissions.CreateDirectory(targetDirectory, _home.Path);
+                foreach (var entryPath in Directory.EnumerateFileSystemEntries(sourceDir.FullPath))
                 {
-                    continue;
+                    var name = Path.GetFileName(entryPath);
+                    if (string.IsNullOrWhiteSpace(name) ||
+                        name.Equals(".lock", StringComparison.Ordinal) ||
+                        name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    // Open regular files strictly through the pinned no-follow handle so symlinks,
+                    // dangling links, FIFOs, sockets, and device nodes are rejected at open time.
+                    if (sourceDir.TryOpenRegularFileForRead(name, out var srcStream, out _))
+                    {
+                        using (srcStream!)
+                        {
+                            var destination = Path.Combine(targetDirectory, name);
+                            var lastWriteUtc = File.GetLastWriteTimeUtc(srcStream.SafeFileHandle);
+                            using (var dstStream = new FileStream(
+                                       destination,
+                                       FileMode.CreateNew,
+                                       FileAccess.Write,
+                                       FileShare.None,
+                                       bufferSize: 16384))
+                            {
+                                srcStream.CopyTo(dstStream);
+                            }
+                            SessionPermissions.SetUserOnlyFile(destination);
+                            try { File.SetLastWriteTimeUtc(destination, lastWriteUtc); } catch { }
+                        }
+                        continue;
+                    }
+
+                    // Recurse only into non-reparse-point child directories (verified again by
+                    // TryOpenNested with O_DIRECTORY | O_NOFOLLOW).
+                    if (Directory.Exists(entryPath) && !IsReparsePoint(entryPath))
+                    {
+                        var nextSegments = new List<string>(childSegments) { name };
+                        CopyDirectory(nextSegments, Path.Combine(targetDirectory, name));
+                    }
                 }
 
-                var relative = Path.GetRelativePath(sourceRoot, file);
-                if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
-                    continue;
-                var destination = Path.Combine(targetRoot, relative);
-                var destinationDirectory = Path.GetDirectoryName(destination);
-                if (!string.IsNullOrEmpty(destinationDirectory))
-                    SessionPermissions.CreateDirectory(destinationDirectory, _home.Path);
-                File.Copy(file, destination, overwrite: false);
-                SessionPermissions.SetUserOnlyFile(destination);
-                PreserveFileTimestamps(file, destination);
+                PreserveDirectoryTimestamps(sourceDir.FullPath, targetDirectory);
             }
-
-            foreach (var child in Directory.EnumerateDirectories(sourceDirectory))
-            {
-                if (IsReparsePoint(child))
-                    continue;
-                var relative = Path.GetRelativePath(sourceRoot, child);
-                if (relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
-                    continue;
-                CopyDirectory(child, Path.Combine(targetRoot, relative));
-            }
-            PreserveDirectoryTimestamps(sourceDirectory, targetDirectory);
         }
     }
 

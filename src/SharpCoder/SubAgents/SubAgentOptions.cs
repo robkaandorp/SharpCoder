@@ -81,4 +81,13 @@ public sealed class SubAgentOptions
     /// </para>
     /// </summary>
     public string? AdditionalImagesRoot { get; set; }
+
+    /// <summary>
+    /// Optional host callback that resolves and loads host-owned attachment selectors (for example
+    /// <c>artifacts/attachments/0001-ui.png</c>) directly through the host's pinned boundary without
+    /// falling back to <see cref="AgentOptions.WorkDirectory"/>. Return <see langword="null"/> when
+    /// the supplied path is not a host-owned attachment selector so standard workspace image loading
+    /// handles it normally.
+    /// </summary>
+    public Func<string, CancellationToken, Task<ImageAttachment?>>? AttachmentSelectorLoader { get; set; }
 }
