@@ -647,7 +647,7 @@ public sealed class AgentFactory : IAsyncDisposable
     /// lookup (such as Ollama <c>/api/show</c>) fails, falls back to the cached provider list so
     /// list-level evidence (e.g., <c>SupportsVision == false</c>) is never discarded.
     /// </summary>
-    private async Task<ProviderModelInfo?> LookupModelInfoWithListFallbackAsync(string? activeModel, CancellationToken ct)
+    internal async Task<ProviderModelInfo?> LookupModelInfoWithListFallbackAsync(string? activeModel, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(activeModel))
             return null;

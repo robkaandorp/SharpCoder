@@ -46,7 +46,12 @@ internal static partial class SessionHistoryReplay
         int ImageCount,
         IReadOnlyList<ReplayStep> Steps,
         bool IsCompactionSummary = false,
-        string? CompactionLabel = null);
+        string? CompactionLabel = null,
+        int PdfCount = 0,
+        IReadOnlyList<string>? AttachmentNames = null)
+    {
+        public int AttachmentCount => ImageCount + PdfCount;
+    }
 
     internal sealed record ReplayPlan(
         IReadOnlyList<ReplayTurn> SelectedTurns,
@@ -106,19 +111,26 @@ internal static partial class SessionHistoryReplay
         var turns = new List<ReplayTurn>();
         string? pendingUserText = null;
         var pendingImages = 0;
+        var pendingPdfs = 0;
+        List<string>? pendingAttachmentNames = null;
         List<ReplayStep>? pendingSteps = null;
 
         void FlushPending()
         {
-            if (pendingUserText is null && pendingImages == 0 && (pendingSteps is null || pendingSteps.Count == 0))
+            if (pendingUserText is null && pendingImages == 0 && pendingPdfs == 0 &&
+                (pendingSteps is null || pendingSteps.Count == 0))
                 return;
 
             turns.Add(new ReplayTurn(
                 pendingUserText,
                 pendingImages,
-                pendingSteps is null ? [] : pendingSteps));
+                pendingSteps is null ? [] : pendingSteps,
+                PdfCount: pendingPdfs,
+                AttachmentNames: pendingAttachmentNames is { Count: > 0 } ? pendingAttachmentNames : null));
             pendingUserText = null;
             pendingImages = 0;
+            pendingPdfs = 0;
+            pendingAttachmentNames = null;
             pendingSteps = null;
         }
 
@@ -133,14 +145,19 @@ internal static partial class SessionHistoryReplay
 
             if (message.Role == ChatRole.User)
             {
+                if (ToolAttachmentInjection.IsSyntheticAttachmentMessage(message))
+                    continue;
+
                 FlushPending();
                 var text = ExtractText(message);
-                var images = CountImages(message);
-                if (string.IsNullOrWhiteSpace(text) && images == 0)
+                var (images, pdfs, names) = ExtractAttachments(message);
+                if (string.IsNullOrWhiteSpace(text) && images == 0 && pdfs == 0)
                     continue;
 
                 pendingUserText = string.IsNullOrWhiteSpace(text) ? null : text;
                 pendingImages = images;
+                pendingPdfs = pdfs;
+                pendingAttachmentNames = names;
                 pendingSteps = [];
                 continue;
             }
@@ -221,9 +238,10 @@ internal static partial class SessionHistoryReplay
             return string.IsNullOrWhiteSpace(turn.CompactionLabel) ? 2 : 3;
 
         var rows = 0;
-        if (!string.IsNullOrWhiteSpace(turn.UserText) || turn.ImageCount > 0)
+        if (!string.IsNullOrWhiteSpace(turn.UserText) || turn.AttachmentCount > 0)
         {
-            var promptLines = LayoutUserPromptLines(turn.UserText ?? string.Empty, turn.ImageCount, effectiveWidth);
+            var promptLines = LayoutUserPromptLines(
+                turn.UserText ?? string.Empty, turn.ImageCount, turn.PdfCount, turn.AttachmentNames, effectiveWidth);
             rows += promptLines.Count + 1; // prompt rows + blank separator
         }
 
@@ -278,7 +296,15 @@ internal static partial class SessionHistoryReplay
     /// with a 2-cell prefix (<c>❯ </c> / <c>  </c>) and a 1-cell safety margin against deferred wrap.
     /// Control characters are stripped so stored history cannot inject terminal escapes.
     /// </summary>
-    internal static IReadOnlyList<UserPromptLine> LayoutUserPromptLines(string text, int imageCount, int width)
+    internal static IReadOnlyList<UserPromptLine> LayoutUserPromptLines(string text, int imageCount, int width) =>
+        LayoutUserPromptLines(text, imageCount, pdfCount: 0, attachmentNames: null, width);
+
+    internal static IReadOnlyList<UserPromptLine> LayoutUserPromptLines(
+        string text,
+        int imageCount,
+        int pdfCount,
+        IReadOnlyList<string>? attachmentNames,
+        int width)
     {
         var effectiveWidth = Math.Max(16, width);
         var maxTextWidth = Math.Max(10, effectiveWidth - 3);
@@ -307,8 +333,9 @@ internal static partial class SessionHistoryReplay
                 result.Add(new UserPromptLine(wrapped[i], IsDimNote: false));
 
             var suffix = $"… (+{omitted} more {(omitted == 1 ? "line" : "lines")})";
-            if (imageCount > 0)
-                suffix += $" · +{imageCount} {(imageCount == 1 ? "image" : "images")}";
+            var counts = FormatAttachmentCounts(imageCount, pdfCount);
+            if (counts.Length > 0)
+                suffix += $" · {counts}";
             result.Add(new UserPromptLine(ClipToWidth(suffix, maxTextWidth), IsDimNote: true));
             return result;
         }
@@ -316,16 +343,55 @@ internal static partial class SessionHistoryReplay
         foreach (var line in wrapped)
             result.Add(new UserPromptLine(line, IsDimNote: false));
 
-        if (imageCount > 0)
+        if (imageCount > 0 || pdfCount > 0)
         {
-            var imageNote = $"[+{imageCount} {(imageCount == 1 ? "image" : "images")}]";
-            result.Add(new UserPromptLine(ClipToWidth(imageNote, maxTextWidth), IsDimNote: true));
+            var note = FormatAttachmentSummary(imageCount, pdfCount, attachmentNames);
+            result.Add(new UserPromptLine(ClipToWidth(note, maxTextWidth), IsDimNote: true));
         }
 
         if (result.Count == 0)
             result.Add(new UserPromptLine(string.Empty, IsDimNote: false));
 
         return result;
+    }
+
+    internal static string FormatAttachmentSummary(int imageCount, int pdfCount, IReadOnlyList<string>? attachmentNames)
+    {
+        var counts = FormatAttachmentCounts(imageCount, pdfCount);
+        if (counts.Length == 0)
+            return string.Empty;
+
+        if (attachmentNames is not { Count: > 0 })
+            return $"[{counts}]";
+
+        var sanitizedNames = new List<string>(Math.Min(attachmentNames.Count, 4));
+        var shown = Math.Min(attachmentNames.Count, 4);
+        for (var i = 0; i < shown; i++)
+        {
+            var clean = SanitizeSingleLine(attachmentNames[i]);
+            if (!string.IsNullOrEmpty(clean))
+                sanitizedNames.Add(clean);
+        }
+
+        if (sanitizedNames.Count == 0)
+            return $"[{counts}]";
+
+        var remainder = attachmentNames.Count - shown;
+        var namesText = remainder > 0
+            ? $"{string.Join(", ", sanitizedNames)}, +{remainder} more"
+            : string.Join(", ", sanitizedNames);
+        return $"[{counts}: {namesText}]";
+    }
+
+    private static string FormatAttachmentCounts(int imageCount, int pdfCount)
+    {
+        if (imageCount > 0 && pdfCount > 0)
+            return $"+{imageCount} {(imageCount == 1 ? "image" : "images")}, +{pdfCount} {(pdfCount == 1 ? "PDF" : "PDFs")}";
+        if (imageCount > 0)
+            return $"+{imageCount} {(imageCount == 1 ? "image" : "images")}";
+        if (pdfCount > 0)
+            return $"+{pdfCount} {(pdfCount == 1 ? "PDF" : "PDFs")}";
+        return string.Empty;
     }
 
     /// <summary>Builds the compact display line(s) for a replayed tool call.</summary>
@@ -431,9 +497,10 @@ internal static partial class SessionHistoryReplay
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(turn.UserText) || turn.ImageCount > 0)
+            if (!string.IsNullOrWhiteSpace(turn.UserText) || turn.AttachmentCount > 0)
             {
-                var lines = LayoutUserPromptLines(turn.UserText ?? string.Empty, turn.ImageCount, width);
+                var lines = LayoutUserPromptLines(
+                    turn.UserText ?? string.Empty, turn.ImageCount, turn.PdfCount, turn.AttachmentNames, width);
                 writeUserPrompt(lines);
             }
 
@@ -830,16 +897,31 @@ internal static partial class SessionHistoryReplay
         return sb?.ToString() ?? string.Empty;
     }
 
-    private static int CountImages(ChatMessage message)
+    private static (int Images, int Pdfs, List<string>? Names) ExtractAttachments(ChatMessage message)
     {
-        var count = 0;
+        var images = 0;
+        var pdfs = 0;
+        List<string>? names = null;
         foreach (var content in message.Contents)
         {
-            if (content is DataContent)
-                count++;
+            if (content is DataContent dc)
+            {
+                var mediaType = ImageAttachmentValidation.NormalizeBaseMediaType(dc.MediaType);
+                if (mediaType == "application/pdf")
+                    pdfs++;
+                else
+                    images++;
+
+                var cleanName = ImageAttachmentValidation.SanitizeDisplayName(dc.Name);
+                if (cleanName is not null)
+                {
+                    names ??= [];
+                    names.Add(cleanName);
+                }
+            }
         }
 
-        return count;
+        return (images, pdfs, names);
     }
 
     private static bool IsCompactionSummaryText(string text) =>

@@ -434,7 +434,15 @@ internal sealed class InteractiveReplReader
         var display = ReferenceEquals(maskedText, rawDisplay.Text)
             ? rawDisplay
             : rawDisplay with { Text = maskedText };
-        var layout = LayoutVisualLines(display, width);
+        var promptPrefix = string.IsNullOrEmpty(_ui.LastReplPromptPrefix) ? "❯ " : _ui.LastReplPromptPrefix;
+        var prefixWidth = ToolDisplayFormatters.CellWidth(promptPrefix);
+        if (prefixWidth >= Math.Max(3, width - 1) - 1)
+        {
+            promptPrefix = "❯ ";
+            prefixWidth = 2;
+        }
+        var continuationPrefix = new string(' ', prefixWidth);
+        var layout = LayoutVisualLines(display, width, promptPrefix);
         var background = console.Profile.Capabilities.ColorSystem == ColorSystem.TrueColor
             ? TrueColorReplInputBackground
             : EightBitReplInputBackground;
@@ -455,9 +463,9 @@ internal sealed class InteractiveReplReader
             sb.Append(blankRow);
             var line = layout.Lines[r];
             if (line.IsFirst)
-                sb.Append(background + ReplInputPromptForeground + "❯ ");
+                sb.Append(background + ReplInputPromptForeground + promptPrefix);
             else
-                sb.Append(background + "  ");
+                sb.Append(background + continuationPrefix);
 
             bool? currentPlaceholder = null;
             for (var s = 0; s < line.Segments.Count; s++)
@@ -498,18 +506,27 @@ internal sealed class InteractiveReplReader
     /// <c>Math.Max(3, consoleWidth - 1)</c> cells (avoiding VT100 right-edge pending-wrap
     /// ambiguity), preserving placeholder highlight spans and exact cursor coordinates.
     /// </summary>
-    internal static LayoutResult LayoutVisualLines(ReplInputBuffer.DisplayState display, int consoleWidth)
+    internal static LayoutResult LayoutVisualLines(ReplInputBuffer.DisplayState display, int consoleWidth) =>
+        LayoutVisualLines(display, consoleWidth, "❯ ");
+
+    internal static LayoutResult LayoutVisualLines(
+        ReplInputBuffer.DisplayState display,
+        int consoleWidth,
+        string promptPrefix)
     {
         var maxCells = Math.Max(3, consoleWidth - 1);
+        var prefixWidth = ToolDisplayFormatters.CellWidth(promptPrefix);
+        if (prefixWidth <= 0 || prefixWidth >= maxCells - 1)
+            prefixWidth = 2;
         var lines = new List<VisualLine>();
         var currentSegments = new List<VisualSegment>();
         var currentText = new StringBuilder();
         var currentPlaceholder = false;
         var hasCurrent = false;
         var isFirstRow = true;
-        var col = 2; // "❯ " or "  " prefix
+        var col = prefixWidth;
         var cursorRow = 0;
-        var cursorCol = 2;
+        var cursorCol = prefixWidth;
         var cursorPlaced = false;
 
         void FlushSegment()
@@ -527,7 +544,7 @@ internal sealed class InteractiveReplReader
             lines.Add(new VisualLine(isFirstRow, currentSegments));
             currentSegments = [];
             isFirstRow = false;
-            col = 2;
+            col = prefixWidth;
         }
 
         void AppendPiece(string piece, bool isPlaceholder)
@@ -575,11 +592,11 @@ internal sealed class InteractiveReplReader
             var isPlaceholder = IsInPlaceholder(elementStart);
             if (element == "\t")
             {
-                var spaces = Math.Max(1, 4 - ((col - 2) % 4));
-                if (col + spaces > maxCells && col > 2)
+                var spaces = Math.Max(1, 4 - ((col - prefixWidth) % 4));
+                if (col + spaces > maxCells && col > prefixWidth)
                 {
                     StartNextRow();
-                    spaces = Math.Min(4, maxCells - 2);
+                    spaces = Math.Min(4, maxCells - prefixWidth);
                 }
                 AppendPiece(new string(' ', spaces), isPlaceholder);
                 col += spaces;
@@ -593,7 +610,7 @@ internal sealed class InteractiveReplReader
                 continue;
             }
 
-            if (col + cellWidth > maxCells && col > 2)
+            if (col + cellWidth > maxCells && col > prefixWidth)
             {
                 StartNextRow();
                 // If the cursor was placed on the previous row right at the wrap boundary for this

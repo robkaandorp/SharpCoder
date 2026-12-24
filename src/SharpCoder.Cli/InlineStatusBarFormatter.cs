@@ -22,6 +22,40 @@ internal static class InlineStatusBarFormatter
     private const string EraseToEndOfLine = "\u001b[0K";
     private const double DefaultCompactionThreshold = 0.8;
 
+    /// <summary>Returns true when <see cref="Format"/> will include the staged attachment count at <paramref name="width"/>.</summary>
+    public static bool ShowsStagedAttachments(StatusBarSnapshot snapshot, int width, ColorSystem colorSystem)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.StagedAttachments <= 0 || width < MinimumWidth || colorSystem == ColorSystem.NoColors)
+            return false;
+
+        var maxCells = Math.Max(1, width - 1);
+        var rightPlain = FormatRightPlain(snapshot);
+        var rightWidth = ToolDisplayFormatters.CellWidth(rightPlain);
+        if (rightWidth >= maxCells)
+            return false;
+
+        var leftBudget = maxCells - rightWidth;
+        for (var level = 0; level <= 4; level++)
+        {
+            var leftWidth = ToolDisplayFormatters.CellWidth(BuildLeftPlain(snapshot, level));
+            if (leftWidth <= leftBudget)
+                return level < 3;
+        }
+
+        return false;
+    }
+
+    private static string FormatRightPlain(StatusBarSnapshot snapshot)
+    {
+        var used = Math.Max(0, snapshot.ContextTokens);
+        var maximum = Math.Max(1, snapshot.MaxContextTokens);
+        var ratio = used / (double)maximum;
+        var percentage = (int)Math.Clamp(
+            Math.Round(ratio * 100.0, MidpointRounding.AwayFromZero), 0, 999);
+        return $"ctx {CompactTokens(used)}/{CompactTokens(maximum)} ({percentage}%) ";
+    }
+
     /// <summary>Formats one status-bar row, or <c>null</c> when the console cannot show it.</summary>
     public static string? Format(StatusBarSnapshot snapshot, int width, ColorSystem colorSystem)
     {
@@ -47,7 +81,7 @@ internal static class InlineStatusBarFormatter
                 ? BarColor.Warn
                 : BarColor.Good;
 
-        var rightPlain = $"ctx {CompactTokens(used)}/{CompactTokens(maximum)} ({percentage}%) ";
+        var rightPlain = FormatRightPlain(snapshot);
         var rightWidth = ToolDisplayFormatters.CellWidth(rightPlain);
         if (rightWidth >= maxCells)
         {
@@ -131,6 +165,10 @@ internal static class InlineStatusBarFormatter
                 builder.Append(snapshot.RunningSubAgents).Append(" sub-agent")
                     .Append(snapshot.RunningSubAgents == 1 ? string.Empty : "s").Append(" │ ");
             }
+            if (level < 3 && snapshot.StagedAttachments > 0)
+            {
+                builder.Append(PendingAttachments.FormatCountLabel(snapshot.StagedAttachments)).Append(" │ ");
+            }
             builder.Append(activity);
             if (level < 3)
                 builder.Append(elapsed);
@@ -196,6 +234,12 @@ internal static class InlineStatusBarFormatter
                 builder.Append(Foreground(BarColor.Accent, colorSystem))
                     .Append(snapshot.RunningSubAgents).Append(" sub-agent")
                     .Append(snapshot.RunningSubAgents == 1 ? string.Empty : "s")
+                    .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
+            }
+            if (level < 3 && snapshot.StagedAttachments > 0)
+            {
+                builder.Append(Foreground(BarColor.Accent, colorSystem))
+                    .Append(PendingAttachments.FormatCountLabel(snapshot.StagedAttachments))
                     .Append(Foreground(BarColor.Dim, colorSystem)).Append(" │ ");
             }
             builder.Append(Foreground(ActivityColor(activity), colorSystem)).Append(activity);

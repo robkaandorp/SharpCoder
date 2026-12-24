@@ -179,7 +179,9 @@ internal static class Program
         // never enumerate AgentSession.MessageHistory; live LastKnownContextTokens updates and
         // compaction summaries are folded in without locking the session.
         var statusBarCache = new StatusBarSnapshotCache();
+        var pendingAttachments = new PendingAttachments();
         ui.StatusBarSnapshotProvider = statusBarCache.Current;
+        ui.StagedAttachmentsProvider = () => pendingAttachments.Count;
         ui.OnCompactedSnapshotUpdate = statusBarCache.UpdateAfterCompaction;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => sessions.Dispose();
         // One key source for the line editor, model picker, and mid-turn question prompts:
@@ -227,6 +229,18 @@ internal static class Program
         };
         factoryRef = factory;
         factory.OnSubAgentEventsDrained = sessions.DrainPendingEventWritesAsync;
+        var attachmentCommands = new AttachmentCommandHandler(
+            ui,
+            pendingAttachments,
+            options.WorkDirectory,
+            async ct =>
+            {
+                var model = string.IsNullOrWhiteSpace(factory.ResolvedModel)
+                    ? modelSettings.Current.DisplayModel
+                    : factory.ResolvedModel;
+                var info = await factory.LookupModelInfoWithListFallbackAsync(model, ct).ConfigureAwait(false);
+                return (model, info);
+            });
         var sessionCommands = new SessionCommandHandler(
             sessions,
             ui,
@@ -251,15 +265,17 @@ internal static class Program
                     await factory.OffloadActiveAttachmentsAsync(
                         target.Session, factory.ResolvedModel, CancellationToken.None, origin: target).ConfigureAwait(false);
                 }
-            });
+            },
+            onAttachmentsReset: attachmentCommands.ClearForTransition);
         var subAgentCommands = new SubAgentCommandHandler(
             ui,
             () => options.SubAgents,
             () => factory.SubAgentTracker,
             () => factory.Agent.ActiveSubAgentManager,
             isSuppressedByRemoteOnlySsh: () => factory.IsRemoteOnlySshProfile);
-        // The status bar reads the live running count and lock-free SSH overlay on every repaint.
+        // The status bar reads the live running count, staged attachments, and lock-free SSH overlay on every repaint.
         statusBarCache.RunningSubAgentsProvider = () => factory.SubAgentTracker.RunningCount;
+        statusBarCache.StagedAttachmentsProvider = () => pendingAttachments.Count;
         statusBarCache.SshStatusProvider = () => factory.SshManager.CurrentStatusBarInfo;
         // Completion notices and event logging are non-blocking observers of core transitions.
         factory.OnSubAgentChanged = (info, origin) =>
@@ -291,8 +307,18 @@ internal static class Program
             markLive: configManager.MarkLive,
             catalog: factory.Catalog,
             picker: modelPicker,
-            onModelSwitched: (model, _) => factory.OffloadActiveAttachmentsAsync(
-                sessions.Active?.Session, model, CancellationToken.None));
+            onModelSwitched: async (model, _) =>
+            {
+                await factory.OffloadActiveAttachmentsAsync(
+                    sessions.Active?.Session, model, CancellationToken.None).ConfigureAwait(false);
+                if (pendingAttachments.Count > 0)
+                {
+                    var activeModel = string.IsNullOrWhiteSpace(model) ? factory.ResolvedModel : model;
+                    var modelInfo = await factory.LookupModelInfoWithListFallbackAsync(activeModel, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    attachmentCommands.WarnIfIncompatible(activeModel, modelInfo);
+                }
+            });
         using var localGitRunner = new SshLocalGitRunner(preDotenvProcessBaseline);
         var sshGitSync = new SshGitSyncService(
             factory.SshManager,
@@ -417,17 +443,139 @@ internal static class Program
             ui.SessionActive(active.Info, session);
             SpectreWidgets.WriteBlankLine(ui.RenderConsole);
 
+            var startupAttachments = new List<StagedAttachment>();
+            string? initialTaskText = options.Task;
+            IReadOnlyList<ImageAttachment>? initialAttachments = null;
+            using (var attachPreflightCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token))
+            {
+                SetActiveTurn(attachPreflightCts);
+                try
+                {
+                    if (options.Attachments.Count > 0)
+                    {
+                        var loadErrors = new List<string>();
+                        var seenPaths = new HashSet<string>(
+                            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                        var remainingCount = ImageAttachmentValidation.MaxAttachmentCount;
+                        var remainingBytes = ImageAttachmentValidation.MaxTotalBytes;
+                        foreach (var attachPath in options.Attachments)
+                        {
+                            attachPreflightCts.Token.ThrowIfCancellationRequested();
+                            if (string.IsNullOrWhiteSpace(attachPath))
+                            {
+                                loadErrors.Add("Attachment path must not be empty.");
+                                continue;
+                            }
+                            if (TerminalSanitizer.ContainsControlOrBidi(attachPath))
+                            {
+                                loadErrors.Add("Attachment path must not contain control or invisible formatting characters.");
+                                continue;
+                            }
+                            string resolvedPath;
+                            try
+                            {
+                                resolvedPath = AttachmentInputLoader.ResolveHumanPath(attachPath, options.WorkDirectory);
+                            }
+                            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                            {
+                                loadErrors.Add($"Invalid attachment path '{TerminalSanitizer.SanitizeSingleLine(attachPath, 160)}': {TerminalSanitizer.SanitizeSingleLine(ex.Message, 160)}");
+                                continue;
+                            }
+
+                            if (!seenPaths.Add(resolvedPath))
+                                continue;
+
+                            if (remainingCount <= 0)
+                            {
+                                loadErrors.Add($"Too many attachments: maximum is {ImageAttachmentValidation.MaxAttachmentCount} per message.");
+                                break;
+                            }
+
+                            if (AttachmentInputLoader.TryLoadResolvedFile(
+                                    resolvedPath,
+                                    attachPath,
+                                    remainingBytes,
+                                    allowSignatureOnly: false,
+                                    attachPreflightCts.Token,
+                                    out var loaded,
+                                    out var err) &&
+                                loaded is not null)
+                            {
+                                startupAttachments.Add(loaded);
+                                remainingCount--;
+                                remainingBytes -= loaded.SizeBytes;
+                            }
+                            else
+                            {
+                                loadErrors.Add(err ?? $"Could not load attachment '{TerminalSanitizer.SanitizeSingleLine(attachPath, 160)}'.");
+                                if (remainingBytes <= 0)
+                                    break;
+                            }
+                        }
+                        if (loadErrors.Count > 0)
+                        {
+                            foreach (var err in loadErrors)
+                                ui.Error(err);
+                            return 1;
+                        }
+                    }
+
+                    if (options.Command == Command.Run || options.Task is { Length: > 0 })
+                    {
+                        var prepared = await PreparePromptAttachmentsAsync(
+                            factory, options, options.Task!, startupAttachments, ui, attachPreflightCts.Token)
+                            .ConfigureAwait(false);
+                        if (!prepared.Succeeded)
+                            return 1;
+                        initialTaskText = prepared.PromptText;
+                        initialAttachments = prepared.Attachments;
+                    }
+                    else if (startupAttachments.Count > 0)
+                    {
+                        var activeModel = string.IsNullOrWhiteSpace(factory.ResolvedModel)
+                            ? modelSettings.Current.DisplayModel
+                            : factory.ResolvedModel;
+                        var modelInfo = await factory.LookupModelInfoWithListFallbackAsync(activeModel, attachPreflightCts.Token)
+                            .ConfigureAwait(false);
+                        var compat = AttachmentInputLoader.EvaluateCompatibility(startupAttachments, modelInfo, activeModel);
+                        foreach (var warning in compat.Warnings)
+                            ui.Warning(warning);
+                        if (!compat.IsAllowed)
+                        {
+                            foreach (var err in compat.Errors)
+                                ui.Error(err);
+                            return 1;
+                        }
+                        pendingAttachments.AddRange(startupAttachments);
+                        ui.Info($"staged {PendingAttachments.FormatCountLabel(startupAttachments.Count)} for your first prompt.");
+                    }
+                }
+                catch (OperationCanceledException) when (attachPreflightCts.IsCancellationRequested || shutdownCts.IsCancellationRequested)
+                {
+                    SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+                    ui.Info("cancelled.");
+                    return 130;
+                }
+                finally
+                {
+                    SetActiveTurn(null);
+                }
+            }
+
             exitCode = options.Command == Command.Run
                 ? await RunOnceAsync(
                         factory, options, ui, sessions, statusBarCache,
                         setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
-                        reconciledDropIds)
+                        reconciledDropIds,
+                        initialTaskText!,
+                        initialAttachments)
                     .ConfigureAwait(false)
                 : await ChatAsync(
                         factory, options, ui, configManager, sessions, sessionCommands,
-                        modelCommands, subAgentCommands, sshCommands, statusBarCache, keySource,
+                        modelCommands, subAgentCommands, sshCommands, attachmentCommands,
+                        pendingAttachments, statusBarCache, keySource,
                         setActiveTurnOrigin: o => Volatile.Write(ref activeTurnOrigin, o),
-                        reconciledDropIds, shutdownCts.Token)
+                        reconciledDropIds, initialTaskText, initialAttachments, shutdownCts.Token)
                     .ConfigureAwait(false);
         }
         finally
@@ -478,7 +626,9 @@ internal static class Program
         SessionManager sessions,
         StatusBarSnapshotCache statusBarCache,
         Action<ManagedSession?> setActiveTurnOrigin,
-        HashSet<long> reconciledDropIds)
+        HashSet<long> reconciledDropIds,
+        string taskText,
+        IReadOnlyList<ImageAttachment>? attachments = null)
     {
         var hideCursor = ui.BeginCursorHiddenTurn();
         int exitCode;
@@ -495,7 +645,8 @@ internal static class Program
             setActiveTurnOrigin(sessions.Active);
             try
             {
-                exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, options.Task!, ui).ConfigureAwait(false);
+                exitCode = await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, taskText, ui, attachments)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -525,10 +676,14 @@ internal static class Program
         ModelCommandHandler modelCommands,
         SubAgentCommandHandler subAgentCommands,
         SshCommandHandler sshCommands,
+        AttachmentCommandHandler attachmentCommands,
+        PendingAttachments pendingAttachments,
         StatusBarSnapshotCache statusBarCache,
         ConsoleReplKeySource keySource,
         Action<ManagedSession?> setActiveTurnOrigin,
         HashSet<long> reconciledDropIds,
+        string? initialTaskText,
+        IReadOnlyList<ImageAttachment>? initialAttachments,
         CancellationToken shutdownToken)
     {
         // Show the trailing viewport of an existing conversation so resuming looks like where
@@ -536,7 +691,7 @@ internal static class Program
         ui.ShowRecentHistory(sessions.Active?.Session);
 
         // A bare `chat` with an initial task runs it first, then drops into the prompt.
-        if (options.Task is { Length: > 0 } initial)
+        if (initialTaskText is { Length: > 0 } initial)
         {
             var hideCursor = ui.BeginCursorHiddenTurn();
             try
@@ -552,7 +707,8 @@ internal static class Program
                 setActiveTurnOrigin(sessions.Active);
                 try
                 {
-                    await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui).ConfigureAwait(false);
+                    await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, initial, ui, initialAttachments)
+                        .ConfigureAwait(false);
                 }
                 finally
                 {
@@ -561,7 +717,7 @@ internal static class Program
                 await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
                 statusBarCache.MarkDirty();
-                await SaveLatestAsync(ui, sessions, initial).ConfigureAwait(false);
+                await SaveLatestAsync(ui, sessions, options.Task ?? initial).ConfigureAwait(false);
             }
             finally
             {
@@ -756,7 +912,8 @@ internal static class Program
 
                     try
                     {
-                        if (await HandleSlashCommandAsync(input, ui, config, sessionCommands, modelCommands, subAgentCommands)
+                        if (await HandleSlashCommandCoreAsync(
+                                    input, ui, config, sessionCommands, modelCommands, subAgentCommands, attachmentCommands)
                                 .ConfigureAwait(false))
                             break;
                     }
@@ -789,17 +946,58 @@ internal static class Program
                     ShowActiveSshReminder(preTurnSsh, ui);
                     sshSwitchReminderPending = false;
                 }
+                PreparedPromptAttachments preparedPrompt;
+                using (var preflightCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
+                {
+                    SetActiveTurn(preflightCts);
+                    try
+                    {
+                        preparedPrompt = await PreparePromptAttachmentsAsync(
+                            factory, options, input, pendingAttachments.Snapshot(), ui, preflightCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (preflightCts.IsCancellationRequested)
+                    {
+                        if (!shutdownToken.IsCancellationRequested)
+                        {
+                            SpectreWidgets.WriteBlankLine(ui.RenderConsole);
+                            ui.Info("cancelled.");
+                        }
+                        continue;
+                    }
+                    finally
+                    {
+                        SetActiveTurn(null);
+                    }
+                }
+                if (!preparedPrompt.Succeeded)
+                    continue;
+
                 statusBarCache.RefreshIfEligible(
                     ui.IsStatusBarActive, options, sessions.Active?.Session, sessions.Active?.Info, factory.ResolvedModel,
                     factory.ModelSettings);
                 setActiveTurnOrigin(sessions.Active);
+                int turnExitCode;
+                var turnProgressed = false;
+                var activeSession = sessions.Active!.Session;
                 try
                 {
-                    await ExecuteTurnAsync(factory.Agent, sessions.Active!.Session, input, ui).ConfigureAwait(false);
+                    turnExitCode = await ExecuteTurnAsync(
+                        factory.Agent,
+                        activeSession,
+                        preparedPrompt.PromptText,
+                        ui,
+                        preparedPrompt.Attachments,
+                        onTurnProgressed: () => turnProgressed = true)
+                        .ConfigureAwait(false);
                 }
                 finally
                 {
                     setActiveTurnOrigin(null);
+                }
+                if (pendingAttachments.Count > 0 && (turnExitCode is 0 or 2 || turnProgressed))
+                {
+                    pendingAttachments.Clear();
                 }
                 await ReconcileSshDropsAsync(factory, sessions, ui, statusBarCache, reconciledDropIds)
                     .ConfigureAwait(false);
@@ -874,17 +1072,27 @@ internal static class Program
     }
 
     /// <summary>Runs one agent turn with streaming output. Returns a process exit code (0 success, 1 error, 2 max steps, 130 cancelled).</summary>
-    private static async Task<int> ExecuteTurnAsync(CodingAgent agent, AgentSession session, string input, ConsoleUi ui)
+    private static async Task<int> ExecuteTurnAsync(
+        CodingAgent agent,
+        AgentSession session,
+        string input,
+        ConsoleUi ui,
+        IReadOnlyList<ImageAttachment>? attachments = null,
+        Action? onTurnProgressed = null)
     {
         using var turnCts = new CancellationTokenSource();
         SetActiveTurn(turnCts);
         try
         {
             var sshChannel = new SshTurnChannel(sessionId: session.SessionId);
+            var rawStream = onTurnProgressed is null
+                ? agent.ExecuteStreamingAsync(session, input, attachments, turnCts.Token)
+                : ObserveTurnProgressAsync(
+                    agent.ExecuteStreamingAsync(session, input, attachments, turnCts.Token),
+                    onTurnProgressed,
+                    turnCts.Token);
             var stream = SshTurnStream.Wrap(
-                SessionArtifactFactsStream.Wrap(
-                    agent.ExecuteStreamingAsync(session, input, turnCts.Token),
-                    turnCts.Token),
+                SessionArtifactFactsStream.Wrap(rawStream, turnCts.Token),
                 sshChannel,
                 turnCts.Token);
             var result = await ui.RenderStreamAsync(stream, turnCts.Token).ConfigureAwait(false);
@@ -954,13 +1162,24 @@ internal static class Program
     }
 
     /// <summary>Handles a /command. Returns true when the REPL should exit.</summary>
-    private static async Task<bool> HandleSlashCommandAsync(
+    private static Task<bool> HandleSlashCommandAsync(
         string input,
         ConsoleUi ui,
         ConfigManager config,
         SessionCommandHandler sessionCommands,
         ModelCommandHandler? modelCommands = null,
-        SubAgentCommandHandler? subAgentCommands = null)
+        SubAgentCommandHandler? subAgentCommands = null) =>
+        HandleSlashCommandCoreAsync(
+            input, ui, config, sessionCommands, modelCommands, subAgentCommands, attachmentCommands: null);
+
+    private static async Task<bool> HandleSlashCommandCoreAsync(
+        string input,
+        ConsoleUi ui,
+        ConfigManager config,
+        SessionCommandHandler sessionCommands,
+        ModelCommandHandler? modelCommands,
+        SubAgentCommandHandler? subAgentCommands,
+        AttachmentCommandHandler? attachmentCommands)
     {
         var parts = input.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
         var cmd = parts[0].ToLowerInvariant();
@@ -1029,6 +1248,16 @@ internal static class Program
             case "/context-window":
                 await DispatchModelCommandAsync(
                     modelCommands, ui, "/context-window", (c, token) => c.HandleContextWindowAsync(arg, token)).ConfigureAwait(false);
+                return false;
+
+            case "/attach":
+                if (attachmentCommands is null)
+                {
+                    ui.Error("/attach is not available in this session.");
+                    return false;
+                }
+                await DispatchCancellableCommandAsync(
+                    ui, token => attachmentCommands.HandleAsync(arg, token)).ConfigureAwait(false);
                 return false;
 
             case "/config":
@@ -1268,7 +1497,86 @@ internal static class Program
         var space = input.IndexOf(' ');
         var cmd = (space < 0 ? input : input[..space]).ToLowerInvariant();
         return cmd is "/new" or "/fork" or "/compact" or "/session" or "/statusbar" or "/markdown"
-            or "/model" or "/reasoning" or "/context-window";
+            or "/model" or "/reasoning" or "/context-window" or "/attach";
+    }
+
+    private readonly record struct PreparedPromptAttachments(
+        bool Succeeded,
+        string PromptText,
+        IReadOnlyList<ImageAttachment>? Attachments);
+
+    private static async IAsyncEnumerable<StreamingUpdate> ObserveTurnProgressAsync(
+        IAsyncEnumerable<StreamingUpdate> source,
+        Action onTurnProgressed,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        var signaled = false;
+        await foreach (var update in source.WithCancellation(ct).ConfigureAwait(false))
+        {
+            if (!signaled &&
+                (update.Kind is StreamingUpdateKind.TextDelta
+                    or StreamingUpdateKind.ToolCallStarted
+                    or StreamingUpdateKind.ToolCallCompleted
+                    or StreamingUpdateKind.RoundProgress ||
+                 (update.Kind == StreamingUpdateKind.Completed &&
+                  update.Result?.Status is "Success" or "MaxStepsReached")))
+            {
+                signaled = true;
+                onTurnProgressed();
+            }
+            yield return update;
+        }
+    }
+
+    private static async Task<PreparedPromptAttachments> PreparePromptAttachmentsAsync(
+        AgentFactory factory,
+        CliOptions options,
+        string input,
+        IReadOnlyList<StagedAttachment> preStaged,
+        ConsoleUi ui,
+        CancellationToken ct)
+    {
+        var alreadyStagedPaths = preStaged.Select(p => p.SourcePath).ToArray();
+        var remainingCount = Math.Max(0, ImageAttachmentValidation.MaxAttachmentCount - preStaged.Count);
+        var remainingBytes = Math.Max(0, ImageAttachmentValidation.MaxTotalBytes - preStaged.Sum(p => p.SizeBytes));
+
+        var parsed = PromptAttachmentParser.Parse(
+            input,
+            options.WorkDirectory,
+            alreadyStagedPaths,
+            remainingCount,
+            remainingBytes,
+            ct);
+        if (!parsed.Succeeded)
+        {
+            foreach (var err in parsed.Errors)
+                ui.Error(err);
+            return new PreparedPromptAttachments(false, input, null);
+        }
+
+        if (preStaged.Count == 0 && parsed.Attachments.Count == 0)
+            return new PreparedPromptAttachments(true, input, null);
+
+        var combined = new List<StagedAttachment>(preStaged.Count + parsed.Attachments.Count);
+        combined.AddRange(preStaged);
+        combined.AddRange(parsed.Attachments);
+
+        var activeModel = string.IsNullOrWhiteSpace(factory.ResolvedModel)
+            ? factory.ModelSettings?.Current.DisplayModel
+            : factory.ResolvedModel;
+        var modelInfo = await factory.LookupModelInfoWithListFallbackAsync(activeModel, ct).ConfigureAwait(false);
+        var compat = AttachmentInputLoader.EvaluateCompatibility(combined, modelInfo, activeModel);
+        foreach (var warning in compat.Warnings)
+            ui.Warning(warning);
+        if (!compat.IsAllowed)
+        {
+            foreach (var err in compat.Errors)
+                ui.Error(err);
+            return new PreparedPromptAttachments(false, input, null);
+        }
+
+        var images = combined.Select(a => a.Attachment).ToArray();
+        return new PreparedPromptAttachments(true, parsed.PromptText, images);
     }
 
     /// <summary>Builds a fresh CLI-only snapshot for the inline status bar.</summary>

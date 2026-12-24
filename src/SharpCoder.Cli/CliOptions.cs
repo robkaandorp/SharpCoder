@@ -298,6 +298,9 @@ public sealed class CliOptions
     /// <summary>When true, hide local workspace tools and prompt for remote-only SSH operation (<c>--ssh-sandbox</c>).</summary>
     public bool SshSandbox { get; init; }
 
+    /// <summary>Image/PDF file paths supplied via repeatable <c>--attach &lt;path&gt;</c> flags.</summary>
+    public IReadOnlyList<string> Attachments { get; init; } = Array.Empty<string>();
+
     /// <summary>
     /// True ONLY when <c>-y</c>, <c>--yes</c>, or <c>--confirm-tools never</c> was supplied on the
     /// explicit command line (never from YAML <c>confirm-tools: never</c> or redirected <c>auto</c>).
@@ -323,6 +326,10 @@ public sealed class CliOptions
                                       ollama-cloud/<model>, ollama-local/<model>, mistral/<model>.
                                       Defaults to $LLM_PROVIDER (provider default 'copilot').
             -w, --workdir <dir>       Working directory for the agent (default: current directory).
+                --attach <path>       Attach an image or PDF file (repeatable; also --attach=<path>).
+                                      Supported: .png, .jpg/.jpeg, .gif, .webp, .pdf (and .heic/.heif
+                                      when explicitly advertised by the model). PDFs fail closed unless
+                                      explicitly supported by the active model's catalog metadata.
             -n, --max-steps <n>       Max tool-call iterations per execution (default: 25).
                 --context-tokens <n>  Context window of the model, in tokens. Accepts a plain
                                       number or a k/m suffix (e.g. 200000, 200k, 1m).
@@ -699,6 +706,7 @@ public sealed class CliOptions
         var sshShellExplicit = false;
         var sshNoAgent = false;
         var sshSandbox = false;
+        var attachments = new List<string>();
         var positionals = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -860,6 +868,9 @@ public sealed class CliOptions
                     break;
                 case "--ssh-sandbox":
                     sshSandbox = true;
+                    break;
+                case "--attach":
+                    AddAttachment(attachments, RequireValue(args, ref i, arg), arg);
                     break;
                 case "--show-cursor":
                     hideCursor = false;
@@ -1041,6 +1052,11 @@ public sealed class CliOptions
                         SetSshShell(ref sshShell, ref sshShellExplicit, arg["--ssh-shell=".Length..]);
                         break;
                     }
+                    if (arg.StartsWith("--attach=", StringComparison.Ordinal))
+                    {
+                        AddAttachment(attachments, arg["--attach=".Length..], "--attach=<path>");
+                        break;
+                    }
                     if (arg.StartsWith("--session=", StringComparison.Ordinal) ||
                         arg.StartsWith("--save=", StringComparison.Ordinal))
                     {
@@ -1158,6 +1174,7 @@ public sealed class CliOptions
             SshShell = sshShell,
             SshNoAgent = sshNoAgent,
             SshSandbox = sshSandbox,
+            Attachments = attachments.ToArray(),
         };
     }
 
@@ -1190,6 +1207,15 @@ public sealed class CliOptions
         if (keys.Count >= SshConfigParser.MaxIdentityFiles)
             throw new ArgumentException($"Too many --ssh-key arguments (maximum {SshConfigParser.MaxIdentityFiles}).");
         keys.Add(value.Trim());
+    }
+
+    private static void AddAttachment(List<string> attachments, string value, string flag)
+    {
+        if (string.IsNullOrWhiteSpace(value) || TerminalSanitizer.ContainsControlOrBidi(value))
+            throw new ArgumentException($"{flag} requires a valid file path without control characters.");
+        if (attachments.Count >= ImageAttachmentValidation.MaxAttachmentCount)
+            throw new ArgumentException($"Too many --attach arguments (maximum {ImageAttachmentValidation.MaxAttachmentCount}).");
+        attachments.Add(value);
     }
 
     private static void SetSshMode(ref SshAccessMode current, ref bool seen, string value)

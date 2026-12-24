@@ -23,7 +23,8 @@ internal sealed record StatusBarSnapshot(
     string Activity = "idle",
     TimeSpan? ActivityElapsed = null,
     int RunningSubAgents = 0,
-    SshStatusBarInfo? Ssh = null)
+    SshStatusBarInfo? Ssh = null,
+    int StagedAttachments = 0)
 {
     /// <summary>Returns a copy with the current live activity and optional elapsed time.</summary>
     public StatusBarSnapshot WithActivity(string activity, TimeSpan? elapsed = null) =>
@@ -46,6 +47,7 @@ internal sealed class StatusBarSnapshotCache
     private volatile Entry? _entry;
     private volatile bool _dirty = true;
     private Func<int>? _runningSubAgents;
+    private Func<int>? _stagedAttachments;
     private Func<SshStatusBarInfo?>? _sshStatusProvider;
 
     /// <summary>
@@ -56,6 +58,15 @@ internal sealed class StatusBarSnapshotCache
     {
         get => _runningSubAgents;
         set => _runningSubAgents = value;
+    }
+
+    /// <summary>
+    /// Live staged attachment count folded into <see cref="Current"/> without marking the baseline dirty.
+    /// </summary>
+    public Func<int>? StagedAttachmentsProvider
+    {
+        get => _stagedAttachments;
+        set => _stagedAttachments = value;
     }
 
     /// <summary>
@@ -116,6 +127,9 @@ internal sealed class StatusBarSnapshotCache
         var ssh = _sshStatusProvider?.Invoke();
         if (ssh is not null)
             snapshot = snapshot with { Ssh = ssh };
+        var stagedAttachments = _stagedAttachments?.Invoke() ?? 0;
+        if (stagedAttachments > 0)
+            snapshot = snapshot with { StagedAttachments = stagedAttachments };
         _entry = new Entry(snapshot, session, estimated);
         _dirty = false;
         return snapshot;
@@ -156,6 +170,9 @@ internal sealed class StatusBarSnapshotCache
         var runningSubAgents = _runningSubAgents?.Invoke() ?? 0;
         if (runningSubAgents != snapshot.RunningSubAgents)
             snapshot = snapshot with { RunningSubAgents = runningSubAgents };
+        var stagedAttachments = _stagedAttachments?.Invoke() ?? 0;
+        if (stagedAttachments != snapshot.StagedAttachments)
+            snapshot = snapshot with { StagedAttachments = stagedAttachments };
         var ssh = _sshStatusProvider?.Invoke();
         if (!Equals(ssh, snapshot.Ssh))
             snapshot = snapshot with { Ssh = ssh };

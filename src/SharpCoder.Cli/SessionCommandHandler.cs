@@ -19,7 +19,8 @@ internal sealed class SessionCommandHandler(
     Func<CancellationToken, Task>? rebindAgent = null,
     InputOwnershipGate? inputOwnership = null,
     Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? prepareRebind = null,
-    Func<ManagedSession, bool, CancellationToken, Task>? applySessionModelSettings = null)
+    Func<ManagedSession, bool, CancellationToken, Task>? applySessionModelSettings = null,
+    Action? onAttachmentsReset = null)
 {
     private readonly SessionManager _sessions = sessions;
     private readonly ConsoleUi _ui = ui;
@@ -35,6 +36,7 @@ internal sealed class SessionCommandHandler(
     private readonly InputOwnershipGate? _inputOwnership = inputOwnership;
     private readonly Func<ManagedSession?, AgentFactory.PreparedAgentRebind>? _prepareRebind = prepareRebind;
     private readonly Func<ManagedSession, bool, CancellationToken, Task>? _applySessionModelSettings = applySessionModelSettings;
+    private readonly Action? _onAttachmentsReset = onAttachmentsReset;
 
     private static char? ReadPruneKey(ConsoleUi ui)
     {
@@ -190,9 +192,12 @@ internal sealed class SessionCommandHandler(
             onCommitted => _sessions.NewAsync(name, ct, onCommitted),
             created => _ui.SessionActive(created.Info, created.Session),
             ct,
-            postCommitAsync: _applySessionModelSettings is null
-                ? null
-                : created => _applySessionModelSettings(created, true, CancellationToken.None))).ConfigureAwait(false);
+            postCommitAsync: async created =>
+            {
+                _onAttachmentsReset?.Invoke();
+                if (_applySessionModelSettings is not null)
+                    await _applySessionModelSettings(created, true, CancellationToken.None).ConfigureAwait(false);
+            })).ConfigureAwait(false);
     }
 
     /// <summary>Duplicates the current session into a new branch with a fresh identity.</summary>
@@ -301,6 +306,7 @@ internal sealed class SessionCommandHandler(
 
         if (active.Session.MessageHistory.Count == 0)
         {
+            _onAttachmentsReset?.Invoke();
             _ui.ContextCleared(new SessionClearResult(false, 0, 0, null, null));
             return;
         }
@@ -333,6 +339,7 @@ internal sealed class SessionCommandHandler(
         if (result is null)
             return;
 
+        _onAttachmentsReset?.Invoke();
         _ui.ContextCleared(result);
         // ClearContextAsync already committed the archive and cleared memory; persist latest.json
         // without honouring the command cancellation token so the cleared state is durable on disk.
@@ -389,9 +396,12 @@ internal sealed class SessionCommandHandler(
                     prepare: token => _sessions.PrepareOpenAsync(rest, token),
                     commitPrepared: (prepared, onCommitted, token) =>
                         _sessions.CommitPreparedOpenAsync(prepared, token, onCommitted),
-                    postCommitAsync: _applySessionModelSettings is null
-                        ? null
-                        : opened => _applySessionModelSettings(opened, false, CancellationToken.None))).ConfigureAwait(false);
+                    postCommitAsync: async opened =>
+                    {
+                        _onAttachmentsReset?.Invoke();
+                        if (_applySessionModelSettings is not null)
+                            await _applySessionModelSettings(opened, false, CancellationToken.None).ConfigureAwait(false);
+                    })).ConfigureAwait(false);
                 return;
 
             case "rename":
