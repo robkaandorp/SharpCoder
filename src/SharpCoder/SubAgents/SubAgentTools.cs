@@ -93,22 +93,97 @@ internal static class SubAgentTools
 
                 if (image_paths is { Length: > 0 } paths)
                 {
-                    // No additional root configured → the original single-root loader, untouched.
-                    var additionalRoot = manager.AdditionalImagesRoot;
-                    var loadResult = additionalRoot is null
-                        ? await ImageLoader.LoadAsync(manager.WorkDirectory, paths, executionCt).ConfigureAwait(false)
-                        : await ImageLoader.LoadAsync(manager.WorkDirectory, paths, additionalRoot, executionCt).ConfigureAwait(false);
-
-                    if (!loadResult.Success)
+                    if (paths.Length > ImageLoader.MaxImageCount)
                     {
                         return WriteJson(w =>
                         {
                             w.WriteStartObject();
-                            w.WriteString("error", loadResult.Error ?? "Failed to load image paths.");
+                            w.WriteString("error", $"Too many images: at most {ImageLoader.MaxImageCount} images may be attached.");
                             w.WriteEndObject();
                         });
                     }
-                    request.Images = loadResult.Attachments;
+
+                    var selectorLoader = manager.AttachmentSelectorLoader;
+                    if (selectorLoader is null)
+                    {
+                        var additionalRoot = manager.AdditionalImagesRoot;
+                        var loadResult = await ImageLoader.LoadAsync(
+                            manager.WorkDirectory, paths, additionalRoot, manager.VirtualWorkDirectory, executionCt)
+                            .ConfigureAwait(false);
+
+                        if (!loadResult.Success)
+                        {
+                            return WriteJson(w =>
+                            {
+                                w.WriteStartObject();
+                                w.WriteString("error", loadResult.Error ?? "Failed to load image paths.");
+                                w.WriteEndObject();
+                            });
+                        }
+                        request.Images = loadResult.Attachments;
+                    }
+                    else
+                    {
+                        // Resolve each path in order: host attachment selectors (e.g. artifacts/attachments/...)
+                        // load strictly through the host's pinned boundary with no workspace fallback;
+                        // remaining paths use ImageLoader with shared count and cumulative byte limits.
+                        var loaded = new List<ImageAttachment>(paths.Length);
+                        long cumulativeBytes = 0;
+                        foreach (var path in paths)
+                        {
+                            executionCt.ThrowIfCancellationRequested();
+                            if (string.IsNullOrWhiteSpace(path))
+                            {
+                                return WriteJson(w =>
+                                {
+                                    w.WriteStartObject();
+                                    w.WriteString("error", "Image path must not be blank.");
+                                    w.WriteEndObject();
+                                });
+                            }
+
+                            var hostAttachment = await selectorLoader(path, executionCt).ConfigureAwait(false);
+                            if (hostAttachment is not null)
+                            {
+                                if (hostAttachment.Data is null || hostAttachment.Data.Length == 0)
+                                    throw new InvalidOperationException($"Attachment '{path}' is empty.");
+                                if (cumulativeBytes + hostAttachment.Data.Length > ImageLoader.MaxTotalBytes)
+                                    throw new InvalidOperationException($"Images exceed the total size limit of {ImageLoader.MaxTotalBytes} bytes.");
+                                loaded.Add(hostAttachment);
+                                cumulativeBytes += hostAttachment.Data.Length;
+                                continue;
+                            }
+
+                            var single = await ImageLoader.LoadAsync(
+                                manager.WorkDirectory, [path], manager.AdditionalImagesRoot, manager.VirtualWorkDirectory, executionCt)
+                                .ConfigureAwait(false);
+                            if (!single.Success)
+                            {
+                                return WriteJson(w =>
+                                {
+                                    w.WriteStartObject();
+                                    w.WriteString("error", single.Error ?? "Failed to load image paths.");
+                                    w.WriteEndObject();
+                                });
+                            }
+
+                            var item = single.Attachments[0];
+                            if (cumulativeBytes + item.Data.Length > ImageLoader.MaxTotalBytes)
+                            {
+                                return WriteJson(w =>
+                                {
+                                    w.WriteStartObject();
+                                    w.WriteString("error", $"Images exceed the total size limit of {ImageLoader.MaxTotalBytes} bytes.");
+                                    w.WriteEndObject();
+                                });
+                            }
+
+                            loaded.Add(item);
+                            cumulativeBytes += item.Data.Length;
+                        }
+
+                        request.Images = loaded;
+                    }
                 }
 
                 info = usageSink is null

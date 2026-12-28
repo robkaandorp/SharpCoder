@@ -581,11 +581,18 @@ internal static class ProviderModelCatalog
             var type = caps is { } c3 ? Text(c3, "type", 32) : null;
 
             var effort = supports is { } s ? Strings(s, "reasoning_effort", 32) : null;
+            var visionLimits = limits is { } lv ? Obj(lv, "vision") : null;
+            var supportedMediaTypes = visionLimits is { } vl ? MediaTypes(vl, "supported_media_types") : null;
+            var maxPromptImages = visionLimits is { } vl2 ? Int(vl2, "max_prompt_images") : null;
+            var maxPromptImageSize = visionLimits is { } vl3 ? Long(vl3, "max_prompt_image_size") : null;
+            var hasVisionProp = supports is { } svProp && svProp.TryGetProperty("vision", out _);
+            var rawVision = supports is { } sv ? Bool(sv, "vision") : null;
+
             var capabilities = new List<string>();
             if (supports is { } s2)
             {
                 if (Bool(s2, "tool_calls") == true) capabilities.Add("tools");
-                if (Bool(s2, "vision") == true) capabilities.Add("vision");
+                if (rawVision == true) capabilities.Add("vision");
                 if (effort is { Count: > 0 }) capabilities.Add("thinking");
             }
 
@@ -598,6 +605,18 @@ internal static class ProviderModelCatalog
                 reasoning = new ProviderReasoningInfo(ReasoningReporting.NotSupported, []);
             else
                 reasoning = ProviderReasoningInfo.Unknown;
+
+            // Distinguish explicit boolean, omitted property (Copilot omits supports.vision on
+            // non-vision chat models), and malformed non-boolean values (stay unknown, never false).
+            var supportsVision = rawVision
+                ?? (!hasVisionProp && chat && supports is not null && visionLimits is null ? false : null);
+            ProviderMediaCapabilities? media =
+                supportsVision is not null ||
+                supportedMediaTypes is not null ||
+                maxPromptImages is not null ||
+                maxPromptImageSize is not null
+                    ? new ProviderMediaCapabilities(supportsVision, supportedMediaTypes, maxPromptImages, maxPromptImageSize)
+                    : null;
 
             result.Add(new ProviderModelInfo(
                 id,
@@ -612,7 +631,10 @@ internal static class ProviderModelCatalog
                 type,
                 Strings(item, "supported_endpoints", 64),
                 Hidden: Bool(item, "model_picker_enabled") == false,
-                Vendor: Text(item, "vendor", 64)));
+                Vendor: Text(item, "vendor", 64))
+            {
+                Media = media,
+            });
         }
 
         return result;
@@ -653,6 +675,7 @@ internal static class ProviderModelCatalog
             var caps = Obj(item, "capabilities");
             string? type;
             bool? supportsTools = null;
+            bool? supportsVision = null;
             var capabilities = new List<string>();
             var hasReasoningFlag = false;
 
@@ -672,7 +695,8 @@ internal static class ProviderModelCatalog
 
                 supportsTools = Bool(caps.Value, "function_calling");
                 if (supportsTools == true) capabilities.Add("tools");
-                if (Bool(caps.Value, "vision") == true) capabilities.Add("vision");
+                supportsVision = Bool(caps.Value, "vision");
+                if (supportsVision == true) capabilities.Add("vision");
                 hasReasoningFlag = Bool(caps.Value, "reasoning") == true;
             }
 
@@ -720,7 +744,12 @@ internal static class ProviderModelCatalog
                 Type: type,
                 SupportedEndpoints: null,
                 Hidden: deprecated,
-                Vendor: null);
+                Vendor: null)
+            {
+                Media = supportsVision is not null
+                    ? new ProviderMediaCapabilities(SupportsVision: supportsVision)
+                    : null,
+            };
 
             rows.Add(new MistralParsedRow
             {
@@ -980,18 +1009,23 @@ internal static class ProviderModelCatalog
 
             // A list entry without a capabilities field is unknown, not known to lack anything.
             var capabilities = Strings(item, "capabilities", 32);
-            result.Add(ApplyOllamaCapabilities(new ProviderModelInfo(id), capabilities));
+            var hasVision = JsonArrayContainsExactIgnoreCase(item, "capabilities", "vision");
+            result.Add(ApplyOllamaCapabilities(new ProviderModelInfo(id), capabilities, hasVision));
         }
 
         return result;
     }
 
-    private static ProviderModelInfo ApplyOllamaCapabilities(ProviderModelInfo model, List<string>? capabilities)
+    private static ProviderModelInfo ApplyOllamaCapabilities(
+        ProviderModelInfo model,
+        List<string>? capabilities,
+        bool? hasVision = null)
     {
         if (capabilities is null)
             return model;
 
         var thinks = capabilities.Contains("thinking", StringComparer.OrdinalIgnoreCase);
+        var vision = hasVision ?? capabilities.Contains("vision", StringComparer.OrdinalIgnoreCase);
         return model with
         {
             Capabilities = capabilities,
@@ -999,6 +1033,7 @@ internal static class ProviderModelCatalog
             Type = capabilities.Contains("decision", StringComparer.OrdinalIgnoreCase) ? "decision" : "chat",
             Reasoning = new ProviderReasoningInfo(
                 thinks ? ReasoningReporting.SupportedNoLevels : ReasoningReporting.NotSupported, []),
+            Media = new ProviderMediaCapabilities(SupportsVision: vision),
         };
     }
 
@@ -1012,7 +1047,10 @@ internal static class ProviderModelCatalog
         var merged = listEntry;
         var showCaps = Strings(root, "capabilities", 32);
         if (showCaps is not null)
-            merged = ApplyOllamaCapabilities(merged, showCaps);
+        {
+            var hasVision = JsonArrayContainsExactIgnoreCase(root, "capabilities", "vision");
+            merged = ApplyOllamaCapabilities(merged, showCaps, hasVision);
+        }
 
         // Context length: the key is prefixed by the architecture ("gptoss.context_length").
         int? context = null;
@@ -1095,6 +1133,92 @@ internal static class ProviderModelCatalog
            && value.ValueKind == JsonValueKind.Number
            && value.TryGetInt64(out var number)
            && number is > 0 and <= int.MaxValue ? (int)number : null;
+
+    private static long? Long(JsonElement parent, string name)
+        => parent.ValueKind == JsonValueKind.Object
+           && parent.TryGetProperty(name, out var value)
+           && value.ValueKind == JsonValueKind.Number
+           && value.TryGetInt64(out var number)
+           && number > 0 ? number : null;
+
+    private static IReadOnlyList<string>? MediaTypes(JsonElement parent, string name)
+    {
+        if (parent.ValueKind != JsonValueKind.Object
+            || !parent.TryGetProperty(name, out var value)
+            || value.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || list.Count >= 32)
+                continue;
+            if (!TryGetSafeString(item, out var raw) || raw is null)
+                continue;
+            // Reject malformed, overlong, or control/format-bearing tokens outright instead of
+            // stripping characters — repairing "application/p\0df" into "application/pdf" would
+            // let corrupted remote data grant an affirmative capability.
+            if (!IsValidAsciiMediaType(raw))
+                continue;
+            var normalized = raw.ToLowerInvariant();
+            if (seen.Add(normalized))
+                list.Add(normalized);
+        }
+
+        return list.AsReadOnly();
+    }
+
+    private static bool IsValidAsciiMediaType(string value)
+    {
+        if (value.Length is < 3 or > 64)
+            return false;
+
+        var slash = -1;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (c == '/')
+            {
+                if (slash >= 0)
+                    return false;
+                slash = i;
+                continue;
+            }
+
+            if (!IsMimeTokenChar(c))
+                return false;
+        }
+
+        return slash > 0 && slash < value.Length - 1;
+    }
+
+    private static bool IsMimeTokenChar(char c) =>
+        (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c is '!' or '#' or '$' or '&' or '^' or '_' or '.' or '+' or '-';
+
+    private static bool? JsonArrayContainsExactIgnoreCase(JsonElement parent, string name, string needle)
+    {
+        if (parent.ValueKind != JsonValueKind.Object
+            || !parent.TryGetProperty(name, out var value)
+            || value.ValueKind != JsonValueKind.Array)
+            return null;
+
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+                continue;
+            if (TryGetSafeString(item, out var raw) &&
+                string.Equals(raw, needle, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool TryGetSafeString(JsonElement element, out string? value)
     {

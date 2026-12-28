@@ -250,6 +250,7 @@ public sealed class SubAgentManager : IAsyncDisposable
     private readonly string? _virtualWorkDirectorySnapshot;
     private readonly ICommandExecutor? _bashCommandExecutorSnapshot;
     private readonly string? _additionalImagesRootSnapshot;
+    private readonly Func<string, CancellationToken, Task<ImageAttachment?>>? _attachmentSelectorLoaderSnapshot;
 
     // Sub-agent child-customization snapshots, fixed at manager construction.
     private readonly bool _autoLoadWorkspaceInstructionsSnapshot;
@@ -312,6 +313,9 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// <summary>The working directory snapshotted at construction time, used for RunSpec creation and ImageLoader resolution.</summary>
     internal string WorkDirectory => _workDirectorySnapshot;
 
+    /// <summary>Optional virtual POSIX working directory (e.g. <c>/workspace</c> in container sandboxes) snapshotted at construction time.</summary>
+    internal string? VirtualWorkDirectory => _virtualWorkDirectorySnapshot;
+
     /// <summary>
     /// The canonicalized additional images root snapshotted at construction time, or null when
     /// <see cref="SubAgentOptions.AdditionalImagesRoot"/> was not configured. Image/PDF attachments
@@ -319,6 +323,9 @@ public sealed class SubAgentManager : IAsyncDisposable
     /// construction: mutating the options afterwards cannot widen the accepted roots.
     /// </summary>
     public string? AdditionalImagesRoot => _additionalImagesRootSnapshot;
+
+    /// <summary>Optional host attachment-selector loader snapshotted at construction time.</summary>
+    internal Func<string, CancellationToken, Task<ImageAttachment?>>? AttachmentSelectorLoader => _attachmentSelectorLoaderSnapshot;
 
     /// <summary>
     /// Raised when a sub-agent transitions state — once when it starts (<see cref="SubAgentStatus.Running"/>)
@@ -385,6 +392,7 @@ public sealed class SubAgentManager : IAsyncDisposable
         _virtualWorkDirectorySnapshot = parentOptions.VirtualWorkDirectory;
         _bashCommandExecutorSnapshot = parentOptions.BashCommandExecutor;
         _additionalImagesRootSnapshot = CanonicalizeAdditionalImagesRoot(options.AdditionalImagesRoot);
+        _attachmentSelectorLoaderSnapshot = options.AttachmentSelectorLoader;
         _autoLoadWorkspaceInstructionsSnapshot = options.AutoLoadWorkspaceInstructions;
         _customInstructionsSnapshot = options.CustomInstructions;
         _childCustomToolsFactorySnapshot = options.ChildCustomToolsFactory;

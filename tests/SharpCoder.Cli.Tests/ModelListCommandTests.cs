@@ -829,4 +829,46 @@ public class ModelListCommandTests
         Assert.Null(ModelListFormatter.ContextHint("copilot", Chat("m", prompt: 128_000), 128_000));
         Assert.Null(ModelListFormatter.ContextHint("copilot", Chat("m"), 1_000_000));
     }
+
+    [Fact]
+    public async Task Models_DetailTable_ShowsPdfCapabilityAndMediaLimits()
+    {
+        var h = new Harness("copilot/claude-pdf");
+        h.Catalog.Lists["copilot"] =
+        [
+            new ProviderModelInfo("claude-pdf", Capabilities: ["tools", "vision"], SupportsTools: true, Type: "chat")
+            {
+                Media = new ProviderMediaCapabilities(
+                    SupportsVision: true,
+                    SupportedMediaTypes: ["image/png", "image/jpeg", "application/pdf"],
+                    MaxPromptImages: 5,
+                    MaxPromptImageSizeBytes: 3 * 1024 * 1024)
+            }
+        ];
+
+        await h.Handler.HandleModelsAsync("copilot claude-pdf", Ct);
+
+        Assert.Contains("tools, vision, pdf", h.Output);
+        Assert.Contains("Media types", h.Output);
+        Assert.Contains("image/png, image/jpeg, application/pdf", h.Output);
+        Assert.Contains("Max images", h.Output);
+        Assert.Contains("5", h.Output);
+        Assert.Contains("Max image size", h.Output);
+        Assert.Contains("3 MiB", h.Output);
+    }
+
+    [Fact]
+    public void FormatCapabilities_DerivesPdfStrictlyFromExplicitlySupportsPdf()
+    {
+        var spoofed = new ProviderModelInfo("spoofed", Capabilities: ["tools", "vision", "pdf"]);
+        Assert.Equal(["tools", "vision"], ModelListFormatter.FormatCapabilities(spoofed));
+
+        var real = new ProviderModelInfo("real", Capabilities: ["tools", "vision"])
+        {
+            Media = new ProviderMediaCapabilities(
+                SupportsVision: true,
+                SupportedMediaTypes: ["image/png", "application/pdf"])
+        };
+        Assert.Equal(["tools", "vision", "pdf"], ModelListFormatter.FormatCapabilities(real));
+    }
 }

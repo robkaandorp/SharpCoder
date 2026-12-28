@@ -206,6 +206,18 @@ public sealed class AgentOptions
     /// </summary>
     public bool EnableToolResultElision { get; set; }
 
+    /// <summary>
+    /// Optional async hook invoked when compaction removes or elides an image or PDF
+    /// <see cref="DataContent"/> attachment (across cache-friendly summary, bounded summary, and
+    /// elision-only compaction). The hook receives a detached copy of the attachment after the
+    /// <see cref="CompactionCheckpointPhase.Before"/> checkpoint is recorded. Hosts can persist the
+    /// bytes out-of-band (for example under a session artifacts folder) and return a safe relative
+    /// display path to include deterministically in the replacement stub or summary footer. Returning
+    /// <see langword="null"/>, whitespace, or an unsafe path falls back to the default stub.
+    /// Exceptions (other than caller cancellation) are caught and logged so compaction never fails a turn.
+    /// </summary>
+    public Func<DataContent, CancellationToken, ValueTask<string?>>? OnElideAttachmentAsync { get; set; }
+
     /// <summary>Enable automatic context compaction when approaching token limits.</summary>
     public bool EnableAutoCompaction { get; set; } = true;
 

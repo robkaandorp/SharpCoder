@@ -109,8 +109,9 @@ public sealed class AgentSession
 
     /// <summary>
     /// Estimated token count of the current message history.
-    /// Uses a rough heuristic (~4 chars per token, plus a flat allowance per image/PDF
-    /// attachment); includes reasoning content.
+    /// Uses a rough heuristic (~4 chars per token, plus a flat allowance per image attachment and
+    /// a byte-scaled allowance with floor <see cref="ImageTokenEstimate"/> per PDF attachment);
+    /// includes reasoning content.
     /// </summary>
     public long EstimatedContextTokens => UsageEstimator.EstimateMessagesTokens(MessageHistory); // ~4 chars per token heuristic
 

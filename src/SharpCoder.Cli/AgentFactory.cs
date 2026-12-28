@@ -111,6 +111,7 @@ public sealed class AgentFactory : IAsyncDisposable
     private ToolAuthorizationPolicy? _localPolicy;
     private SshAuthorizationGate? _sshGate;
     private SshTools? _sshTools;
+    private ProviderModelInfo? _activeModelInfo;
 
     /// <summary>
     /// Active model identity resolved from explicit CLI configuration or the constructed
@@ -131,6 +132,12 @@ public sealed class AgentFactory : IAsyncDisposable
 
     /// <summary>The model-list source shared with the REPL commands, so both use one cache.</summary>
     internal IModelCatalog Catalog => _catalog;
+
+    /// <summary>
+    /// Active managed session coordinator used for attachment offloading during compaction and
+    /// <c>/model</c> switches, and for resolving per-session sub-agent <c>AdditionalImagesRoot</c>.
+    /// </summary>
+    internal SessionManager? SessionManager { get; set; }
 
     /// <summary>
     /// Live model settings shared with the REPL commands, <c>/config</c> and the status
@@ -232,12 +239,28 @@ public sealed class AgentFactory : IAsyncDisposable
             throw;
         }
 
+        // Fetch catalog metadata for the target model BEFORE the no-op check and commit point,
+        // honoring cancellation while the previous model is still active.
+        ProviderModelInfo? newModelInfo;
+        try
+        {
+            newModelInfo = await LookupModelInfoWithListFallbackAsync(resolved, ct)
+                .ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            (newClient as IDisposable)?.Dispose();
+            throw;
+        }
+
         // The same model is a no-op, unless the Copilot catalog has since changed which endpoint it
-        // is sent to (a startup fetch that failed, then a /models that succeeded): the active client
-        // would otherwise stay on the wrong endpoint while the command reports "unchanged".
-        // When resetting to the provider default (requested is null), compare against the resolved
-        // default model so resetting onto the already-active default does not rebuild unnecessarily.
-        if (IsSameModel(_resolvedModel, requested ?? resolved, _catalog) && newEndpointKind == _activeEndpointKind)
+        // is sent to OR refreshed capability metadata changes inspect_attachment eligibility.
+        var isSameModel = IsSameModel(_resolvedModel, requested ?? resolved, _catalog) &&
+                          newEndpointKind == _activeEndpointKind;
+        var hasInspectToolNow = _agentOptions.CustomTools.Any(t => t.Name == AttachmentTools.InspectAttachmentToolName);
+        var wantsInspectTool = ShouldRegisterAttachmentTools(IsRemoteOnlySshProfile, newModelInfo);
+        if (isSameModel && hasInspectToolNow == wantsInspectTool)
         {
             (newClient as IDisposable)?.Dispose();
             if (requested is null && ModelSettings?.Current.ConfiguredModel is not null)
@@ -245,9 +268,16 @@ public sealed class AgentFactory : IAsyncDisposable
             return false;
         }
 
-        // Commit point: serialize under _profileSyncGate so a concurrent SSH profile sync cannot
-        // interleave, then publish atomically under _agentPublishLock -> _sshManager._snapshotLock.
-        await _profileSyncGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        // Honor cancellation while waiting for the profile gate; stop honoring it once publication begins.
+        try
+        {
+            await _profileSyncGate.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            (newClient as IDisposable)?.Dispose();
+            throw;
+        }
         CodingAgent? previousAgent = null;
         IChatClient? previousClient = null;
         try
@@ -257,7 +287,10 @@ public sealed class AgentFactory : IAsyncDisposable
 
             while (true)
             {
-                var candidateOptions = BuildAgentOptions(snapshot);
+                var candidateOptions = BuildAgentOptions(
+                    snapshot,
+                    modelInfoOverride: newModelInfo,
+                    useModelInfoOverride: true);
                 var candidateAgent = new CodingAgent(newClient, candidateOptions);
                 var committed = false;
                 try
@@ -282,6 +315,7 @@ public sealed class AgentFactory : IAsyncDisposable
                             _activeProfile = ResolveCapabilityProfile(liveSnapshot);
                             _committedProfileRevision = liveSnapshot.ProfileRevision;
                             _resolvedModel = resolved;
+                            _activeModelInfo = newModelInfo;
                             _activeEndpointKind = newEndpointKind;
                             _resolvedShell = candidateAgent.ResolvedBashShell ?? _options.Shell.ToString();
                             RefreshCustomInstructionsCore(liveSnapshot);
@@ -431,10 +465,11 @@ public sealed class AgentFactory : IAsyncDisposable
                 _factory.SubAgentOriginSession = origin;
                 _factory._sshGate?.ClearBlanketGrant();
 
+                var originChangedSincePrepare = !ReferenceEquals(origin, _targetOrigin);
                 var sshManager = _factory._sshManager;
                 var swapped = false;
 
-                if (sshManager is not null)
+                if (!originChangedSincePrepare && sshManager is not null)
                 {
                     swapped = sshManager.ReadSnapshotUnderLock(liveSnapshot =>
                     {
@@ -454,7 +489,7 @@ public sealed class AgentFactory : IAsyncDisposable
                         return true;
                     });
                 }
-                else if (_factory._clientVersion == _expectedClientVersion)
+                else if (!originChangedSincePrepare && _factory._clientVersion == _expectedClientVersion)
                 {
                     _factory.SubscribeSubAgentEvents(replacement, origin);
                     _previous = _factory._agent;
@@ -466,7 +501,8 @@ public sealed class AgentFactory : IAsyncDisposable
 
                 if (!swapped)
                 {
-                    // Either SSH state or the active model client changed after preparation:
+                    // Either SSH state, active model client, or target session origin (e.g. /new
+                    // or /fork, where the destination folder did not exist at Prepare time) changed:
                     // keep Commit() 100% infallible and rebuild cleanly in FinishHousekeepingAsync().
                     _staleToDispose = replacement;
                     _needsPostCommitSync = true;
@@ -567,9 +603,11 @@ public sealed class AgentFactory : IAsyncDisposable
             if (_agent is null || _agentOptions is null || _client is null || _baseline is null)
                 throw new InvalidOperationException("Agent has not been created yet.");
 
+            var effectivePreparedOrigin = targetOrigin
+                ?? (_originSessionProvider is not null ? _originSessionProvider() : SubAgentOriginSession);
             var snapshot = _sshManager?.Snapshot;
             var options = snapshot is not null
-                ? BuildAgentOptions(snapshot)
+                ? BuildAgentOptions(snapshot, effectivePreparedOrigin)
                 : _agentOptions;
             var replacement = new CodingAgent(_client, options);
             return new PreparedAgentRebind(
@@ -578,7 +616,110 @@ public sealed class AgentFactory : IAsyncDisposable
                 options,
                 snapshot?.ProfileRevision ?? 0,
                 _clientVersion,
-                targetOrigin);
+                effectivePreparedOrigin);
+        }
+    }
+
+    /// <summary>
+    /// Offloads any inline image/PDF attachments in <paramref name="session"/> that are unsupported
+    /// by <paramref name="modelDisplay"/> into <c>&lt;session&gt;/artifacts/attachments/</c> (or
+    /// removes them with a warning in <c>--no-session-history</c> mode). Fast-exits with zero
+    /// network lookups when the session contains no inline images or PDFs.
+    /// </summary>
+    internal async Task<AttachmentOffloadResult> OffloadActiveAttachmentsAsync(
+        AgentSession? session,
+        string? modelDisplay,
+        CancellationToken ct = default,
+        ManagedSession? origin = null)
+    {
+        if (session is null || SessionManager is null || !SessionAttachmentOffloader.HasAnyImageOrPdf(session))
+            return AttachmentOffloadResult.Empty;
+
+        // Capture origin BEFORE any async catalog lookup so a concurrent switch cannot redirect writes.
+        var capturedOrigin = origin ?? SessionManager.Active;
+        var activeModel = string.IsNullOrWhiteSpace(modelDisplay) ? _resolvedModel : modelDisplay.Trim();
+        ProviderModelInfo? modelInfo = await LookupModelInfoWithListFallbackAsync(activeModel, ct)
+            .ConfigureAwait(false);
+
+        var result = await SessionAttachmentOffloader.OffloadIncompatibleAsync(
+            SessionManager,
+            session,
+            activeModel,
+            modelInfo,
+            ct,
+            origin: capturedOrigin).ConfigureAwait(false);
+
+        if (result.Count > 0 || result.HasFailures)
+        {
+            var notice = SessionAttachmentOffloader.FormatNotice(result, activeModel);
+            if (!string.IsNullOrWhiteSpace(notice))
+            {
+                if (result.HasFailures && result.Count == 0)
+                    _ui.Error(notice);
+                else
+                    _ui.Warning(notice);
+            }
+        }
+
+        if (result.UnknownImagesRetained)
+        {
+            var safeModel = SessionAttachmentOffloader.SanitizeSingleLine(activeModel, 120);
+            _ui.Warning($"Could not verify vision capabilities for '{(safeModel.Length == 0 ? "active model" : safeModel)}'; standard images were kept inline.");
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Looks up model capability metadata with a hard timeout (<c>WaitAsync</c>). When a detailed
+    /// lookup (such as Ollama <c>/api/show</c>) fails, falls back to the cached provider list so
+    /// list-level evidence (e.g., <c>SupportsVision == false</c>) is never discarded.
+    /// </summary>
+    internal async Task<ProviderModelInfo?> LookupModelInfoWithListFallbackAsync(string? activeModel, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(activeModel))
+            return null;
+
+        var (provider, modelId) = _catalog.ParseProviderAndModel(activeModel);
+        if (string.IsNullOrWhiteSpace(provider) || !_catalog.CanList(provider))
+            return null;
+
+        modelId ??= _catalog.GetDefaultModel(provider);
+        if (string.IsNullOrWhiteSpace(modelId))
+            return null;
+
+        try
+        {
+            using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lookupCts.CancelAfter(ModelCommandHandler.LookupTimeout);
+            return await _catalog.GetAsync(provider, modelId, refresh: false, lookupCts.Token)
+                .WaitAsync(ModelCommandHandler.LookupTimeout, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall back to list-level capabilities (e.g. Ollama /api/tags when /api/show fails).
+            try
+            {
+                using var listCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                listCts.CancelAfter(ModelCommandHandler.LookupTimeout);
+                var list = await _catalog.ListAsync(provider, refresh: false, listCts.Token)
+                    .WaitAsync(ModelCommandHandler.LookupTimeout, ct)
+                    .ConfigureAwait(false);
+                return ProviderModelInfo.Find(list, provider, modelId);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
@@ -1106,6 +1247,25 @@ public sealed class AgentFactory : IAsyncDisposable
         _effectiveStartupCaptured = true;
         _activeEndpointKind = EndpointKindFor(effectiveModel);
         _resolvedModel = ResolveClientModel(_client, effectiveModel, _catalog);
+        // Resolve detailed media capabilities (Ollama /api/show) when startup list lookup
+        // carried no Media metadata so tool registration matches runtime inspection gating.
+        // Copilot and Mistral already return full capabilities from ListAsync.
+        var (resolvedProvider, _) = _catalog.ParseProviderAndModel(_resolvedModel);
+        var isOllama = resolvedProvider is not null &&
+                       resolvedProvider.StartsWith("ollama-", StringComparison.OrdinalIgnoreCase);
+        bool needsDetailLookup;
+        lock (_agentPublishLock)
+            needsDetailLookup = isOllama && _activeModelInfo?.Media is null;
+        if (needsDetailLookup)
+        {
+            var detailedInfo = await LookupModelInfoWithListFallbackAsync(_resolvedModel, ct)
+                .ConfigureAwait(false);
+            if (detailedInfo is not null)
+            {
+                lock (_agentPublishLock)
+                    _activeModelInfo = detailedInfo;
+            }
+        }
         ModelSettings?.Publish(_ => new ModelSettingsSnapshot(
             ConfiguredModel: string.IsNullOrWhiteSpace(effectiveModel) ? null : effectiveModel.Trim(),
             ResolvedModel: string.IsNullOrWhiteSpace(_resolvedModel) ? null : _resolvedModel.Trim(),
@@ -1198,7 +1358,16 @@ public sealed class AgentFactory : IAsyncDisposable
         var initialAgent = new CodingAgent(_client, initialOptions);
         _resolvedShell = initialAgent.ResolvedBashShell ?? _options.Shell.ToString();
         if (baselineSubAgents is not null)
-            baselineSubAgents.CustomInstructions = ReplaceShellPlaceholder(baselineSubAgents.CustomInstructions);
+        {
+            var expanded = ReplaceShellPlaceholder(baselineSubAgents.CustomInstructions);
+            if (!string.Equals(expanded, baselineSubAgents.CustomInstructions, StringComparison.Ordinal))
+            {
+                baselineSubAgents.CustomInstructions = expanded;
+                await initialAgent.DisposeAsync().ConfigureAwait(false);
+                initialOptions = BuildAgentOptions(initialSnapshot);
+                initialAgent = new CodingAgent(_client, initialOptions);
+            }
+        }
 
         lock (_agentPublishLock)
         {
@@ -1326,9 +1495,20 @@ public sealed class AgentFactory : IAsyncDisposable
             ? Task.FromResult<IReadOnlyList<(string Label, IReadOnlyList<string> Lines)>>([])
             : _hostGitTools.BuildAuthorizationPreviewAsync(context, ct);
 
-    private string? ComposeCustomInstructions(string? baseInstructions, SshProfileSnapshot? sshSnapshot = null)
+    internal static bool ShouldRegisterAttachmentTools(bool isRemoteOnly, ProviderModelInfo? modelInfo) =>
+        !isRemoteOnly && modelInfo?.Media?.SupportsVision != false;
+
+    private bool HasVisionSubAgent =>
+        _options.SubAgents.Enabled && _options.SubAgents.Models.Any(m => m.SupportsVision);
+
+    private string? ComposeCustomInstructions(
+        string? baseInstructions,
+        SshProfileSnapshot? sshSnapshot = null,
+        ProviderModelInfo? modelInfoOverride = null,
+        bool useModelInfoOverride = false,
+        ManagedSession? targetOrigin = null)
     {
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (!string.IsNullOrWhiteSpace(baseInstructions))
             parts.Add(baseInstructions);
         var sshInstructions = sshSnapshot is null ? null : SshTools.BuildCustomInstructions(sshSnapshot, IsContainerSandboxActive);
@@ -1338,6 +1518,24 @@ public sealed class AgentFactory : IAsyncDisposable
             parts.Add(ArtifactTools.CustomInstructions);
         if (!string.IsNullOrWhiteSpace(QuestionTools?.CustomInstructions))
             parts.Add(QuestionTools.CustomInstructions);
+        var isRemoteOnly = sshSnapshot is not null &&
+            ResolveCapabilityProfile(sshSnapshot) is AgentCapabilityProfile.RemoteOnlySsh or AgentCapabilityProfile.RemoteOnlyLostLocked;
+        ProviderModelInfo? effectiveModelInfo;
+        if (useModelInfoOverride)
+        {
+            effectiveModelInfo = modelInfoOverride;
+        }
+        else
+        {
+            lock (_agentPublishLock)
+                effectiveModelInfo = _activeModelInfo;
+        }
+        if (!_options.NoEnvContext && ShouldRegisterAttachmentTools(isRemoteOnly, effectiveModelInfo))
+        {
+            var effectiveOrigin = targetOrigin ?? (_originSessionProvider is not null ? _originSessionProvider() : SubAgentOriginSession);
+            var hasManagedAttachments = SessionManager is { HistoryEnabled: true } && effectiveOrigin is not null;
+            parts.Add(AttachmentTools.BuildCustomInstructions(hasManagedAttachments));
+        }
         return parts.Count == 0
             ? baseInstructions
             : string.Join(Environment.NewLine + Environment.NewLine, parts);
@@ -1431,15 +1629,35 @@ public sealed class AgentFactory : IAsyncDisposable
             KnownHostsPaths: resolvedConfig?.KnownHostsPaths);
     }
 
-    private AgentOptions BuildAgentOptions(SshProfileSnapshot sshSnapshot)
+    private AgentOptions BuildAgentOptions(
+        SshProfileSnapshot sshSnapshot,
+        ManagedSession? targetOrigin = null,
+        ProviderModelInfo? modelInfoOverride = null,
+        bool useModelInfoOverride = false)
     {
         var baseline = _baseline ?? throw new InvalidOperationException("Baseline has not been captured.");
         var profile = ResolveCapabilityProfile(sshSnapshot);
         var isRemoteOnly = profile is AgentCapabilityProfile.RemoteOnlySsh or AgentCapabilityProfile.RemoteOnlyLostLocked;
 
+        var effectiveOrigin = targetOrigin
+            ?? (_originSessionProvider is not null ? _originSessionProvider() : SubAgentOriginSession);
+        ProviderModelInfo? effectiveModelInfo;
+        if (useModelInfoOverride)
+        {
+            effectiveModelInfo = modelInfoOverride;
+        }
+        else
+        {
+            lock (_agentPublishLock)
+                effectiveModelInfo = _activeModelInfo;
+        }
+
         var customInstructions = ComposeCustomInstructions(
             isRemoteOnly ? null : baseline.BaseCustomInstructions,
-            sshSnapshot);
+            sshSnapshot,
+            effectiveModelInfo,
+            useModelInfoOverride: true,
+            targetOrigin: effectiveOrigin);
         if (!isRemoteOnly)
             customInstructions = ReplaceShellPlaceholder(customInstructions);
 
@@ -1449,6 +1667,37 @@ public sealed class AgentFactory : IAsyncDisposable
         {
             effectiveReasoning = _liveReasoningSet ? _liveReasoning : baseline.ReasoningEffort;
             effectiveContextTokens = _liveMaxContextTokens ?? baseline.MaxContextTokens;
+        }
+
+        var sessions = SessionManager;
+        var hasManagedOrigin = sessions is { HistoryEnabled: true } && effectiveOrigin is not null;
+
+        SubAgentOptions? subAgents = null;
+        if (!isRemoteOnly && baseline.SubAgentOptions is not null)
+        {
+            Func<string, CancellationToken, Task<ImageAttachment?>>? selectorLoader = null;
+            if (hasManagedOrigin)
+            {
+                var capturedSessions = sessions!;
+                var capturedOrigin = effectiveOrigin!;
+                selectorLoader = (selector, ct) =>
+                    capturedSessions.LoadOriginAttachmentSelectorAsync(capturedOrigin, selector, includeHeif: false, ct);
+            }
+
+            subAgents = CloneSubAgentOptions(baseline.SubAgentOptions, selectorLoader);
+        }
+
+        Func<DataContent, CancellationToken, ValueTask<string?>>? compactionOffloadHook = null;
+        if (hasManagedOrigin)
+        {
+            var capturedSessions = sessions!;
+            var capturedOrigin = effectiveOrigin!;
+            compactionOffloadHook = async (dataContent, ct) =>
+                await capturedSessions.SaveOffloadedAttachmentAsync(
+                    capturedOrigin,
+                    ContextCompactor.CurrentCompactingSessionId,
+                    dataContent,
+                    ct).ConfigureAwait(false);
         }
 
         var agentOptions = new AgentOptions
@@ -1483,7 +1732,8 @@ public sealed class AgentFactory : IAsyncDisposable
             OnCompacting = _ui.Compacting,
             OnCompacted = _ui.Compacted,
             OnCompactionCheckpointAsync = CompactionCheckpointHook,
-            SubAgents = isRemoteOnly ? null : baseline.SubAgentOptions,
+            OnElideAttachmentAsync = compactionOffloadHook,
+            SubAgents = subAgents,
         };
 
         // Retained per Q7 across all profiles: web tools, session artifacts, interactive questions.
@@ -1502,6 +1752,25 @@ public sealed class AgentFactory : IAsyncDisposable
             foreach (var tool in QuestionTools.Tools)
                 agentOptions.CustomTools.Add(tool);
         }
+        if (ShouldRegisterAttachmentTools(isRemoteOnly, effectiveModelInfo))
+        {
+            var attachmentTools = new AttachmentTools(
+                baseline.WorkDirectory,
+                baseline.VirtualWorkDirectory,
+                hasManagedOrigin ? sessions : null,
+                hasManagedOrigin ? effectiveOrigin : null,
+                async ct =>
+                {
+                    var model = string.IsNullOrWhiteSpace(_resolvedModel)
+                        ? ModelSettings?.Current.DisplayModel
+                        : _resolvedModel;
+                    var info = await LookupModelInfoWithListFallbackAsync(model, ct).ConfigureAwait(false);
+                    return (model, info);
+                },
+                HasVisionSubAgent);
+            foreach (var tool in attachmentTools.Tools)
+                agentOptions.CustomTools.Add(tool);
+        }
         if (!isRemoteOnly && baseline.HostGitTools is not null)
         {
             foreach (var tool in baseline.HostGitTools.Tools)
@@ -1514,6 +1783,33 @@ public sealed class AgentFactory : IAsyncDisposable
         }
 
         return agentOptions;
+    }
+
+    private static SubAgentOptions CloneSubAgentOptions(
+        SubAgentOptions source,
+        Func<string, CancellationToken, Task<ImageAttachment?>>? attachmentSelectorLoader)
+    {
+        var copy = new SubAgentOptions
+        {
+            MaxConcurrentSubAgents = source.MaxConcurrentSubAgents,
+            DefaultTimeout = source.DefaultTimeout,
+            MaxTimeout = source.MaxTimeout,
+            ClientFactory = source.ClientFactory,
+            DefaultClient = source.DefaultClient,
+            DefaultEnableBash = source.DefaultEnableBash,
+            DefaultEnableFileOps = source.DefaultEnableFileOps,
+            DefaultEnableFileWrites = source.DefaultEnableFileWrites,
+            DefaultEnableSkills = source.DefaultEnableSkills,
+            MaxSteps = source.MaxSteps,
+            AutoLoadWorkspaceInstructions = source.AutoLoadWorkspaceInstructions,
+            CustomInstructions = source.CustomInstructions,
+            ChildCustomToolsFactory = source.ChildCustomToolsFactory,
+            AdditionalImagesRoot = source.AdditionalImagesRoot,
+            AttachmentSelectorLoader = attachmentSelectorLoader,
+        };
+        foreach (var model in source.AvailableModels)
+            copy.AvailableModels.Add(model);
+        return copy;
     }
 
     private async Task ConnectStartupSshAsync(CancellationToken ct)
@@ -1828,6 +2124,8 @@ public sealed class AgentFactory : IAsyncDisposable
     private async Task CheckStartupModelAsync(string? configuredModel, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        lock (_agentPublishLock)
+            _activeModelInfo = null;
         var (provider, parsed) = _catalog.ParseProviderAndModel(configuredModel);
         if (!ModelListFormatter.IsListableProvider(provider) || !_catalog.CanList(provider))
             return;
@@ -1872,6 +2170,8 @@ public sealed class AgentFactory : IAsyncDisposable
         switch (verdict.Kind)
         {
             case ModelAvailabilityKind.Available:
+                lock (_agentPublishLock)
+                    _activeModelInfo = ProviderModelInfo.Find(list, provider, model);
                 return;
 
             case ModelAvailabilityKind.Unverifiable:

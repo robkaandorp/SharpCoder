@@ -62,6 +62,8 @@ internal sealed class StructuredToolCallRenderer
             "read_file" or "write_file" or "edit_file" => ToolDisplayFormatters.Argument(detail.Arguments, "filePath"),
             "read_session_artifact" or "write_session_artifact" or "edit_session_artifact" or "delete_session_artifact" =>
                 ToolDisplayFormatters.Argument(detail.Arguments, "path"),
+            AttachmentTools.InspectAttachmentToolName =>
+                ToolDisplayFormatters.Argument(detail.Arguments, "path"),
             "search_session_history" => ToolDisplayFormatters.Argument(detail.Arguments, "query"),
             "glob" or "grep" => ToolDisplayFormatters.Argument(detail.Arguments, "pattern"),
             "load_skill" => ToolDisplayFormatters.Argument(detail.Arguments, "name"),
@@ -136,6 +138,10 @@ internal sealed class StructuredToolCallRenderer
         if (detail.Name == UserQuestionTools.AskUserToolName)
             UserQuestionRenderFactsStore.TryGet(detail, out questionFacts);
 
+        AttachmentRenderFacts? attachmentFacts = null;
+        if (detail.Name == AttachmentTools.InspectAttachmentToolName)
+            AttachmentRenderFactsStore.TryGet(detail, out attachmentFacts);
+
         // Sub-agent tools report failures inside their JSON payload rather than via IsError.
         // Parse once here so the glyph reflects the true outcome.
         SubAgentToolDisplayResult? subAgentResult = null;
@@ -159,7 +165,7 @@ internal sealed class StructuredToolCallRenderer
                 _ => "[red]✗[/]",
             }
             : detail.IsError || WasRefused(detail) || questionFacts?.Cancelled == true ||
-              subAgentResult?.Failed == true
+              attachmentFacts?.Failed == true || subAgentResult?.Failed == true
                 ? "[red]✗[/]"
                 : "[green]✓[/]";
         var label = Label(detail.Name);
@@ -207,6 +213,7 @@ internal sealed class StructuredToolCallRenderer
             "ssh_upload" => SshTransferParts("ssh_upload", args, sshFacts),
             "ssh_download" => SshTransferParts("ssh_download", args, sshFacts),
             UserQuestionTools.AskUserToolName => QuestionParts(args, questionFacts),
+            AttachmentTools.InspectAttachmentToolName => InspectAttachmentParts(args, attachmentFacts),
             _ when subAgentResult is { } sub => (sub.Subject, sub.Metrics),
             _ => GenericParts(detail),
         };
@@ -452,6 +459,18 @@ internal sealed class StructuredToolCallRenderer
         return (CompactSubject.Plain(subject), metric);
     }
 
+    private static (CompactSubject, string) InspectAttachmentParts(
+        IReadOnlyDictionary<string, object?> args,
+        AttachmentRenderFacts? facts)
+    {
+        var path = facts?.DisplayPath ?? ToolDisplayFormatters.Argument(args, "path");
+        var subject = CompactSubject.Path(TerminalSanitizer.SanitizeSingleLine(path, 160));
+        if (facts is null || facts.Failed || string.IsNullOrEmpty(facts.MediaType) || facts.Bytes <= 0)
+            return (subject, string.Empty);
+
+        return (subject, $"{facts.MediaType} · {AttachmentInputLoader.FormatBytes(facts.Bytes)}");
+    }
+
     private static string? QuestionSubjectFromArgs(IReadOnlyDictionary<string, object?> args)
     {
         var title = ToolDisplayFormatters.Argument(args, "title");
@@ -690,6 +709,9 @@ internal sealed class StructuredToolCallRenderer
         var isSsh = SshTools.IsSshToolName(detail.Name);
         if (isSsh)
             SshRenderFactsStore.TryGet(detail, out sshFacts);
+        AttachmentRenderFacts? attachmentFacts = null;
+        if (detail.Name == AttachmentTools.InspectAttachmentToolName)
+            AttachmentRenderFactsStore.TryGet(detail, out attachmentFacts);
 
         var sshKind = isSsh ? ClassifySshOutcome(detail, sshFacts) : SshDisplayOutcomeKind.Ok;
         var status = isSsh
@@ -701,7 +723,7 @@ internal sealed class StructuredToolCallRenderer
                 SshDisplayOutcomeKind.Unknown => "[yellow]? unknown[/]",
                 _ => "[red]✗ error[/]",
             }
-            : detail.IsError ? "[red]✗ error[/]"
+            : detail.IsError || attachmentFacts?.Failed == true ? "[red]✗ error[/]"
             : WasRefused(detail) ? "[yellow]✗ refused[/]"
             : questionCancelled ? "[yellow]✗ cancelled[/]"
             : "[green]✓ ok[/]";

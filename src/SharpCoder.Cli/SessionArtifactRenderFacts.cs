@@ -29,6 +29,32 @@ internal static class UserQuestionRenderFactsStore
 }
 
 /// <summary>
+/// CLI-only render summary published by <see cref="AttachmentTools"/> so
+/// <see cref="StructuredToolCallRenderer"/> can render compact <c>inspect_attachment</c> rows
+/// without modifying core <see cref="ToolCallFacts"/>.
+/// </summary>
+internal sealed record AttachmentRenderFacts(
+    string DisplayPath,
+    string MediaType,
+    long Bytes,
+    bool Failed = false);
+
+/// <summary>
+/// Weakly attaches CLI-only <see cref="AttachmentRenderFacts"/> to a completed
+/// <see cref="ToolCallUpdate"/> instance without retaining updates past rendering.
+/// </summary>
+internal static class AttachmentRenderFactsStore
+{
+    private static readonly ConditionalWeakTable<ToolCallUpdate, AttachmentRenderFacts> Store = new();
+
+    public static void Attach(ToolCallUpdate update, AttachmentRenderFacts facts) =>
+        Store.AddOrUpdate(update, facts);
+
+    public static bool TryGet(ToolCallUpdate update, out AttachmentRenderFacts? facts) =>
+        Store.TryGetValue(update, out facts);
+}
+
+/// <summary>
 /// CLI-only numeric metrics published by <see cref="SessionArtifactTools"/> during a turn so
 /// <see cref="StructuredToolCallRenderer"/> can render compact artifact/history lines without
 /// adding CLI-specific fields to <see cref="ToolCallFacts"/> or parsing tool output text.
@@ -66,8 +92,40 @@ internal sealed class SessionArtifactFactsChannel
         new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, UserQuestionRenderFacts> _questionPending =
         new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AttachmentRenderFacts> _attachmentPending =
+        new(StringComparer.Ordinal);
     private long _syntheticSequence;
     private string? _currentKey;
+    private int _batchImageCount;
+
+    public void ResetBatchAttachmentCount() => Interlocked.Exchange(ref _batchImageCount, 0);
+
+    public bool TryReserveBatchImageSlot(int maxPromptImages)
+    {
+        if (maxPromptImages <= 0)
+            return true;
+
+        while (true)
+        {
+            var current = Volatile.Read(ref _batchImageCount);
+            if (current >= maxPromptImages)
+                return false;
+            if (Interlocked.CompareExchange(ref _batchImageCount, current + 1, current) == current)
+                return true;
+        }
+    }
+
+    public void ReleaseBatchImageSlot()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _batchImageCount);
+            if (current <= 0)
+                return;
+            if (Interlocked.CompareExchange(ref _batchImageCount, current - 1, current) == current)
+                return;
+        }
+    }
 
     public void BeginToolCall(ToolCallUpdate? detail)
     {
@@ -80,6 +138,7 @@ internal sealed class SessionArtifactFactsChannel
         Volatile.Write(ref _currentKey, key);
         _pending.TryRemove(key, out _);
         _questionPending.TryRemove(key, out _);
+        _attachmentPending.TryRemove(key, out _);
     }
 
     public void Publish(SessionArtifactRenderFacts facts)
@@ -98,6 +157,14 @@ internal sealed class SessionArtifactFactsChannel
         _questionPending[key] = facts;
     }
 
+    public void PublishAttachment(AttachmentRenderFacts facts)
+    {
+        var key = Volatile.Read(ref _currentKey);
+        if (key is null)
+            return;
+        _attachmentPending[key] = facts;
+    }
+
     public void CompleteToolCall(ToolCallUpdate? detail)
     {
         var current = Interlocked.Exchange(ref _currentKey, null);
@@ -110,6 +177,9 @@ internal sealed class SessionArtifactFactsChannel
 
         if (_questionPending.TryRemove(lookupKey, out var questionFacts))
             UserQuestionRenderFactsStore.Attach(detail, questionFacts);
+
+        if (_attachmentPending.TryRemove(lookupKey, out var attachmentFacts))
+            AttachmentRenderFactsStore.Attach(detail, attachmentFacts);
 
         if (!_pending.TryRemove(lookupKey, out var facts))
             return;
@@ -162,5 +232,10 @@ internal static class SessionArtifactFactsContext
     internal static void PublishQuestion(UserQuestionRenderFacts facts)
     {
         Current.Value?.PublishQuestion(facts);
+    }
+
+    internal static void PublishAttachment(AttachmentRenderFacts facts)
+    {
+        Current.Value?.PublishAttachment(facts);
     }
 }

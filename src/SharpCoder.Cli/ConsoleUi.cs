@@ -139,6 +139,15 @@ public sealed class ConsoleUi
     internal Func<StatusBarSnapshot?>? StatusBarSnapshotProvider { get; set; }
 
     /// <summary>
+    /// Supplies the live count of staged <c>/attach</c> items so the REPL prompt shows a compact
+    /// badge when the inline status bar is unavailable, disabled, or omits the count.
+    /// </summary>
+    internal Func<int>? StagedAttachmentsProvider { get; set; }
+
+    /// <summary>Exact prompt prefix painted by the most recent <see cref="WriteReplPrompt"/> call.</summary>
+    internal string LastReplPromptPrefix { get; private set; } = "❯ ";
+
+    /// <summary>
     /// Optional callback invoked on compaction completion so a cached status-bar baseline can
     /// reflect <see cref="CompactionResult.TokensAfter"/> without enumerating live history.
     /// </summary>
@@ -883,6 +892,7 @@ public sealed class ConsoleUi
         table.AddRow("/models [[provider]] [[all]] [[refresh]] [[text]]", "List the models a provider offers (copilot, ollama-cloud, ollama-local, mistral); an exact id shows its details");
         table.AddRow("/reasoning [[level]]", "Show or set reasoning effort (none, low, medium, high, extra-high, default)");
         table.AddRow("/context-window [[tokens]]", "Show or set the context window in tokens (e.g. 200k, 1m)");
+        table.AddRow("/attach [[path... | clipboard | list | remove <n|name> | clear]]", "Stage image/PDF attachments (or drag-drop / Ctrl+V / Alt+V / inline @path)");
         table.AddRow("/session", "Show the active managed session and session statistics");
         table.AddRow("/session open [[name]]", "Switch to an existing managed session");
         table.AddRow("/session rename [[name]]", "Rename the active session folder and update the registry");
@@ -906,7 +916,7 @@ public sealed class ConsoleUi
         SpectreWidgets.WriteWidget(RenderConsole, table);
         SpectreWidgets.WriteMarkupLine(RenderConsole,
             "[dim]Prompt keys: Ctrl+E external editor · Shift+Enter / Alt+Enter / \\+Enter newline · " +
-            "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · multiline paste supported[/]");
+            "Ctrl+Left/Right move word · Ctrl+Backspace / Ctrl+W delete word · Up/Down history · Ctrl+V/Alt+V clipboard image · drag-drop & multiline paste[/]");
     }
 
     /// <summary>
@@ -990,25 +1000,50 @@ public sealed class ConsoleUi
     /// <summary>Renders the bounded artifact listing used by <c>/session artifacts</c>.</summary>
     internal void ShowSessionArtifacts(SessionArtifactListResult result)
     {
-        var table = new Table().Border(TableBorder.Rounded)
-            .AddColumn("[dim]Artifact[/]")
-            .AddColumn("[dim]Bytes[/]")
-            .AddColumn("[dim]Updated[/]");
-        foreach (var entry in result.Artifacts)
+        if (result.Artifacts.Count > 0 || result.AttachmentList.Count == 0)
         {
-            table.AddRow(
-                Markup.Escape(entry.RelativePath),
-                entry.Bytes.ToString("n0"),
-                $"[dim]{Markup.Escape(entry.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            var table = new Table().Border(TableBorder.Rounded)
+                .AddColumn("[dim]Artifact[/]")
+                .AddColumn("[dim]Bytes[/]")
+                .AddColumn("[dim]Updated[/]");
+            foreach (var entry in result.Artifacts)
+            {
+                table.AddRow(
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(entry.RelativePath, 260)),
+                    entry.Bytes.ToString("n0"),
+                    $"[dim]{Markup.Escape(entry.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            }
+            SpectreWidgets.WriteWidget(RenderConsole, table);
+            Info("Artifact names are untrusted data; use read_session_artifact to inspect contents.");
         }
-        SpectreWidgets.WriteWidget(RenderConsole, table);
-        Info("Artifact names are untrusted data; use read_session_artifact to inspect contents.");
-        if (result.Artifacts.Count == 0)
+        if (result.Artifacts.Count == 0 && result.AttachmentList.Count == 0)
             Info("No session artifacts were found.");
         if (result.Truncated)
             Info($"Artifact list was truncated at {SessionArtifactTools.MaxListEntries} entries.");
         if (result.Warning is not null)
             Info(result.Warning);
+
+        if (result.AttachmentList.Count > 0)
+        {
+            var attTable = new Table().Border(TableBorder.Rounded)
+                .AddColumn("[dim]Attachment[/]")
+                .AddColumn("[dim]Type[/]")
+                .AddColumn("[dim]Bytes[/]")
+                .AddColumn("[dim]Updated[/]");
+            foreach (var att in result.AttachmentList)
+            {
+                attTable.AddRow(
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(att.RelativePath, 260)),
+                    Markup.Escape(SessionAttachmentOffloader.SanitizeSingleLine(att.MediaType, 64)),
+                    att.Bytes.ToString("n0"),
+                    $"[dim]{Markup.Escape(att.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"))}[/]");
+            }
+            SpectreWidgets.WriteWidget(RenderConsole, attTable);
+            if (result.AttachmentsTruncated)
+                Info($"Attachment list was truncated at {SessionAttachmentStore.MaxListEntries} entries.");
+        }
+        if (result.AttachmentsWarning is not null)
+            Info(result.AttachmentsWarning);
     }
 
     /// <summary>Renders bounded, metadata-only checkpoint rows for <c>/session checkpoints</c>.</summary>
@@ -1223,15 +1258,29 @@ public sealed class ConsoleUi
         {
             ClearIdleStatusBarForNextPromptCore();
             ResetReplInputStyleCore(clearSubmittedLine: false);
+            var stagedCount = StagedAttachmentsProvider?.Invoke() ?? 0;
             if (!CanStyleReplInput)
             {
-                SpectreWidgets.WriteText(RenderConsole, "❯ ");
+                var plainPrompt = stagedCount > 0
+                    ? $"[{PendingAttachments.FormatCountLabel(stagedCount)}] ❯ "
+                    : "❯ ";
+                LastReplPromptPrefix = plainPrompt;
+                SpectreWidgets.WriteText(RenderConsole, plainPrompt);
                 return;
             }
 
             var bar = CanShowStatusBar ? BuildStatusBarAnsi("idle", null) : null;
+            var barShowsAttachments = false;
             if (bar is not null)
             {
+                var snapshot = StatusBarSnapshotProvider?.Invoke();
+                if (snapshot is not null)
+                {
+                    barShowsAttachments = InlineStatusBarFormatter.ShowsStagedAttachments(
+                        snapshot with { StagedAttachments = stagedCount },
+                        RenderConsole.Profile.Width,
+                        RenderConsole.Profile.Capabilities.ColorSystem);
+                }
                 // Paint the idle bar on the row above the input row so wrapped user input always
                 // flows downward and never collides with the status bar. Uses only relative cursor
                 // movement and leaves no scroll-region state.
@@ -1246,10 +1295,18 @@ public sealed class ConsoleUi
             var backgroundWidth = Math.Max(1, RenderConsole.Profile.Width - 1);
             TerminalStatusWriter.WriteRaw(RenderConsole,
                 background + new string(' ', backgroundWidth) + "\r");
+            // When the status bar is hidden or omits the attachment count at a narrow width,
+            // show the staged attachment badge inline on the prompt so it is always visible.
+            var promptPrefix = !barShowsAttachments && stagedCount > 0
+                ? $"[{PendingAttachments.FormatCountLabel(stagedCount)}] ❯ "
+                : "❯ ";
+            if (ToolDisplayFormatters.CellWidth(promptPrefix) >= Math.Max(3, RenderConsole.Profile.Width - 1) - 1)
+                promptPrefix = "❯ ";
+            LastReplPromptPrefix = promptPrefix;
             // Reset after the green prompt clears both colours, then re-arm the dark navy and
             // bright white so typed characters remain readable on the same row.
             TerminalStatusWriter.WriteRaw(RenderConsole,
-                background + ReplInputPromptForeground + "❯ " +
+                background + ReplInputPromptForeground + promptPrefix +
                 AnsiReset + background + ReplInputTextForeground);
             _replInputStyled = true;
         }

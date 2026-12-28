@@ -106,7 +106,8 @@ internal sealed class ReplHistory
 
         foreach (var message in session.MessageHistory)
         {
-            if (message is null || message.Role != ChatRole.User)
+            if (message is null || message.Role != ChatRole.User ||
+                ToolAttachmentInjection.IsSyntheticAttachmentMessage(message))
                 continue;
 
             var text = message.Text?.Trim();

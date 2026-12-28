@@ -263,6 +263,16 @@ public class ImageLoaderBasicTests : IDisposable
         Assert.Equal(pdfBytes, result.Attachments[0].Data);
     }
 
+    private static byte[] MinimalValidPayload(string mediaType) => mediaType switch
+    {
+        "image/png" => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        "image/jpeg" => [0xFF, 0xD8, 0xFF, 0xE0],
+        "image/gif" => [(byte)'G', (byte)'I', (byte)'F', (byte)'8', (byte)'9', (byte)'a'],
+        "image/webp" => [(byte)'R', (byte)'I', (byte)'F', (byte)'F', 0, 0, 0, 0, (byte)'W', (byte)'E', (byte)'B', (byte)'P'],
+        "application/pdf" => [(byte)'%', (byte)'P', (byte)'D', (byte)'F', (byte)'-'],
+        _ => [1, 2, 3, 4],
+    };
+
     [Theory]
     [InlineData(".PNG", "image/png")]
     [InlineData(".Png", "image/png")]
@@ -274,7 +284,7 @@ public class ImageLoaderBasicTests : IDisposable
     [InlineData(".PDF", "application/pdf")]
     public async Task InferenceTable_CaseInsensitive(string extension, string expectedMediaType)
     {
-        var data = new byte[] { 1, 2, 3, 4 };
+        var data = MinimalValidPayload(expectedMediaType);
         var fileName = "test" + extension;
         var filePath = Path.Combine(_workDir, fileName);
         await File.WriteAllBytesAsync(filePath, data, TestContext.Current.CancellationToken);
@@ -416,6 +426,14 @@ public class ImageLoaderSizeLimitTests : IDisposable
         return (reportedLength, () => new MemoryStream(data));
     }
 
+    private static byte[] MakePngBuffer(int length)
+    {
+        var data = new byte[length];
+        ReadOnlySpan<byte> header = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        header.CopyTo(data);
+        return data;
+    }
+
     [Fact]
     public async Task NineImages_Rejected()
     {
@@ -426,7 +444,7 @@ public class ImageLoaderSizeLimitTests : IDisposable
             paths[i] = $"img{i}.png";
         }
 
-        ImageLoader.FileProbe = _ => MakeProbeEntry(10, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
+        ImageLoader.FileProbe = _ => MakeProbeEntry(10, MakePngBuffer(10));
 
         try
         {
@@ -481,7 +499,7 @@ public class ImageLoaderSizeLimitTests : IDisposable
         // cumulative over 20 MiB.
         var fifteenMiB = 15_728_640;
 
-        ImageLoader.FileProbe = _ => MakeProbeEntry(fifteenMiB, new byte[fifteenMiB]);
+        ImageLoader.FileProbe = _ => MakeProbeEntry(fifteenMiB, MakePngBuffer(fifteenMiB));
 
         try
         {
@@ -506,7 +524,7 @@ public class ImageLoaderSizeLimitTests : IDisposable
     public async Task ExactlyLimit_SingleFile_Allowed()
     {
         var exactlyLimit = 20_971_520; // exactly 20 MiB
-        var data = new byte[exactlyLimit];
+        var data = MakePngBuffer(exactlyLimit);
 
         ImageLoader.FileProbe = _ => (exactlyLimit, () => new MemoryStream(data));
 
@@ -601,9 +619,17 @@ public class ImageLoaderSizeLimitTests : IDisposable
 [Collection("ImageLoader")]
 public class ImageLoaderAdditionalRootTests : IDisposable
 {
-    private static readonly byte[] PrimaryBytes = { 0x89, 0x50, 0x4E, 0x47, 0x01 };
-    private static readonly byte[] AdditionalBytes = { 0x89, 0x50, 0x4E, 0x47, 0x02 };
-    private static readonly byte[] OutsideBytes = { 0x89, 0x50, 0x4E, 0x47, 0x03 };
+    private static readonly byte[] PrimaryBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01 };
+    private static readonly byte[] AdditionalBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x02 };
+    private static readonly byte[] OutsideBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x03 };
+
+    private static byte[] MakePngBuffer(int length)
+    {
+        var data = new byte[length];
+        ReadOnlySpan<byte> header = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        header.CopyTo(data);
+        return data;
+    }
 
     private readonly string _tempRoot;
     private readonly string _primaryRoot;
@@ -924,7 +950,7 @@ public class ImageLoaderAdditionalRootTests : IDisposable
         ImageLoader.FileProbe = _ => (fifteenMiB, () =>
         {
             openCount++;
-            return new MemoryStream(new byte[fifteenMiB]);
+            return new MemoryStream(MakePngBuffer(fifteenMiB));
         });
 
         try
@@ -960,7 +986,7 @@ public class ImageLoaderAdditionalRootTests : IDisposable
         ImageLoader.FileProbe = _ => (fifteenMiB, () =>
         {
             openCount++;
-            return new MemoryStream(new byte[fifteenMiB]);
+            return new MemoryStream(MakePngBuffer(fifteenMiB));
         });
 
         try
@@ -990,7 +1016,7 @@ public class ImageLoaderAdditionalRootTests : IDisposable
         // Boundary: exactly 20 MiB is still allowed on the configured path, proving the guard
         // rejects only what is genuinely over the limit.
         var exactlyLimit = (int)ImageLoader.MaxTotalBytes;
-        var data = new byte[exactlyLimit];
+        var data = MakePngBuffer(exactlyLimit);
         var attachmentPath = Path.Combine(_additionalRoot, "exact.png");
 
         ImageLoader.FileProbe = _ => (exactlyLimit, () => new MemoryStream(data));
@@ -1144,7 +1170,7 @@ public class ImageLoaderAdditionalRootTests : IDisposable
         var first = Path.Combine(_additionalRoot, "half1.png");
         var second = Path.Combine(_additionalRoot, "half2.png");
 
-        ImageLoader.FileProbe = _ => ((long)half, () => new MemoryStream(new byte[half]));
+        ImageLoader.FileProbe = _ => ((long)half, () => new MemoryStream(MakePngBuffer((int)half)));
         try
         {
             var result = await ImageLoader.LoadAsync(

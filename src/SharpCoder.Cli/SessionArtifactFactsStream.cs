@@ -66,6 +66,8 @@ internal static class SessionArtifactFactsStream
                 _channel.BeginToolCall(update.ToolCall);
             else if (update.Kind == StreamingUpdateKind.ToolCallCompleted)
                 _channel.CompleteToolCall(update.ToolCall);
+            else if (update.Kind == StreamingUpdateKind.RoundProgress)
+                _channel.ResetBatchAttachmentCount();
 
             Current = update;
             return true;

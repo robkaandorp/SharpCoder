@@ -91,7 +91,7 @@ internal static class RuntimeContextFormatter
     internal static long SafeEstimateMessagesTokens(IEnumerable<ChatMessage> messages)
     {
         long chars = 0;
-        long imageCount = 0;
+        long attachmentTokens = 0;
 
         foreach (var msg in messages)
         {
@@ -123,13 +123,13 @@ internal static class RuntimeContextFormatter
                             chars += frFooter.Length + 1;
                         break;
                     case DataContent dc when UsageEstimator.IsImageOrPdf(dc):
-                        imageCount++;
+                        attachmentTokens += UsageEstimator.EstimateAttachmentTokens(dc);
                         break;
                 }
             }
         }
 
-        return chars / 4 + imageCount * AgentSession.ImageTokenEstimate;
+        return chars / 4 + attachmentTokens;
     }
 
     private static long SafeEstimateCallLength(FunctionCallContent fc)

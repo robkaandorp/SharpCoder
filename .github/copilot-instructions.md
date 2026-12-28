@@ -36,7 +36,7 @@ dotnet test    --configuration Release --no-build
 
 Tests use xUnit v3 4.x on Microsoft.Testing.Platform, enabled by the repository
 `global.json` test-runner setting. The full solution command above was verified with
-3,335 passed, 0 failed, 0 skipped (1,133 core, 697 provider, 1,505 CLI). To run a targeted class:
+3,413 passed, 0 failed, 0 skipped (1,147 core, 702 provider, 1,564 CLI). To run a targeted class:
 
 ```bash
 dotnet test tests/SharpCoder.Tests --filter-class '*CodingAgentTests'
@@ -447,6 +447,27 @@ description in sync; never expose a model-controlled bypass.
   submissions are not re-emitted in diagnostics, stored in `ReplHistory`, exported via `Ctrl+E`,
   or sent to the model), and `StreamingPresentationSanitizer`/`MarkdownRenderer`/
   `StructuredToolCallRenderer`/`SessionHistoryReplay` sanitize all untrusted display boundaries.
+- **Multimodal image & PDF invariants:** `ProviderMediaCapabilities` / `EvaluateMediaSupport`
+  in `SharpCoder.Providers` enforce fail-closed gating for `application/pdf`, `image/heic`, and
+  `image/heif` (must be explicitly advertised in `SupportedMediaTypes`); standard `image/*` blocks
+  when proven unsupported and warns-and-allows when catalog metadata is unknown. Core
+  `SharpCoder` owns `ImageAttachmentValidation`, `AgentOptions.OnElideAttachmentAsync`,
+  byte-scaled PDF token estimation, and turn-scoped `ToolAttachmentInjection` (injecting tool-loaded
+  media as synthetic `ChatRole.User` messages marked with `SyntheticUserMessageProperty`, skipped
+  by `SessionHistoryReplay` and `ReplHistory`). In `SharpCoder.Cli`, `SessionAttachmentStore`
+  manages `<session>/artifacts/attachments/` strictly through pinned no-follow
+  `OwnedDirectoryHandle` handles (keeping `SessionArtifactPaths` restricted to `.md`/`.txt`/`.json`);
+  `SessionAttachmentOffloader` preserves originals on managed write failure and leaves offloaded
+  stubs as stubs when switching back to a capable model; human-supplied paths (`--attach`,
+  `/attach`, `@path`/`@"..."`/`@'...'`, `DroppedPathParser`, `ClipboardImageReader`) use
+  nonblocking regular-file checks (no UNC/device probes on drag-drop, leading-`@` stripped on pill
+  expansion, trusted absolute paths + closed stdin + env allowlist on Unix clipboard helpers),
+  while model-invoked `inspect_attachment` (`AttachmentTools`) stays strictly confined to
+  `WorkDirectory` (with `VirtualWorkDirectory` mapping) and `<session>/artifacts/attachments/` via
+  raw-segment-first validation and pinned step-by-step no-follow opens, falls back from
+  `attachments/<file>` only on verified `SessionAttachmentLoadStatus.NotFound`, enforces per-batch
+  `MaxPromptImages`, is available in `--read-only`, and is omitted from sub-agents, `--ssh-sandbox`/
+  `LostLocked`, and proven text-only models (including Ollama startup `/api/show` lookup).
 - **Tests** use xUnit v3 with global `using Xunit;`. Tests typically inject a
   fake `IChatClient` (see `FixedResponseClient` / `StreamingResponseClient`
   nested in `CodingAgentTests.cs`) rather than mocking — follow that pattern.

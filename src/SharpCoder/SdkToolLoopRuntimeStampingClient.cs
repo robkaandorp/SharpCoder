@@ -24,11 +24,15 @@ internal sealed class SdkToolLoopRuntimeAttemptState
     private readonly object _sync = new();
     private readonly Dictionary<int, TimeSpan> _currentBatchTimings = new();
     private readonly List<List<StampedSlot>> _stampedBatches = new();
+    private readonly List<(string ToolName, IReadOnlyList<ImageAttachment> Attachments)> _currentBatchAttachments = new();
+    private readonly Dictionary<int, List<ChatMessage>> _injectedAttachmentMessages = new();
+    private ToolAttachmentInjection.BatchBudget _currentBatchBudget = new();
 
     private long _anchorTokens;
-    private int _accountedMessageCount;
+    private int _accountedWireMessageCount;
     private int _initialMessageCount;
-    private int _lastSentMessageCount;
+    private int _lastSentRawMessageCount;
+    private int _lastSentWireMessageCount;
     private int _lastSentNonSystemCount;
     private int _requestCount;
 
@@ -43,7 +47,7 @@ internal sealed class SdkToolLoopRuntimeAttemptState
         _options = options;
         _timeProvider = timeProvider;
         _anchorTokens = initialAnchorTokens;
-        _accountedMessageCount = initialAccountedCount;
+        _accountedWireMessageCount = initialAccountedCount;
         _turnStartTimestamp = turnStartTimestamp;
         _turnStartLocalDate = turnStartLocalDate;
     }
@@ -51,16 +55,31 @@ internal sealed class SdkToolLoopRuntimeAttemptState
     public long LastReportedInputTokens { get; private set; }
     public int LastReportedNonSystemCount { get; private set; }
 
+    public ToolAttachmentInjection.BatchBudget CurrentBatchBudget
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _currentBatchBudget;
+            }
+        }
+    }
+
     public void Reset(long initialAnchorTokens, int initialAccountedCount)
     {
         lock (_sync)
         {
             _currentBatchTimings.Clear();
             _stampedBatches.Clear();
+            _currentBatchAttachments.Clear();
+            _injectedAttachmentMessages.Clear();
+            _currentBatchBudget = new ToolAttachmentInjection.BatchBudget();
             _anchorTokens = initialAnchorTokens;
-            _accountedMessageCount = initialAccountedCount;
+            _accountedWireMessageCount = initialAccountedCount;
             _initialMessageCount = 0;
-            _lastSentMessageCount = 0;
+            _lastSentRawMessageCount = 0;
+            _lastSentWireMessageCount = 0;
             _lastSentNonSystemCount = 0;
             _requestCount = 0;
             LastReportedInputTokens = 0;
@@ -94,6 +113,17 @@ internal sealed class SdkToolLoopRuntimeAttemptState
         }
     }
 
+    public void RecordToolAttachments(string toolName, IReadOnlyList<ImageAttachment> attachments)
+    {
+        if (attachments.Count == 0)
+            return;
+
+        lock (_sync)
+        {
+            _currentBatchAttachments.Add((toolName, attachments));
+        }
+    }
+
     public IReadOnlyList<ChatMessage> OnOutboundRequest(
         IReadOnlyList<ChatMessage> messages,
         ChatOptions? options,
@@ -104,7 +134,7 @@ internal sealed class SdkToolLoopRuntimeAttemptState
             if (_requestCount > 0 && recordingClient.LastRoundInputTokens is > 0)
             {
                 _anchorTokens = recordingClient.LastRoundInputTokens.Value;
-                _accountedMessageCount = _lastSentMessageCount;
+                _accountedWireMessageCount = _lastSentWireMessageCount;
                 LastReportedInputTokens = _anchorTokens;
                 LastReportedNonSystemCount = _lastSentNonSystemCount;
             }
@@ -114,28 +144,31 @@ internal sealed class SdkToolLoopRuntimeAttemptState
             if (_requestCount == 0)
             {
                 _initialMessageCount = messages.Count;
-                _lastSentMessageCount = messages.Count;
+                _lastSentRawMessageCount = messages.Count;
+                _lastSentWireMessageCount = messages.Count;
                 _lastSentNonSystemCount = CountNonSystem(messages);
                 _requestCount = 1;
                 return messages;
             }
 
             var isContinuation = messages.Count < _initialMessageCount
-                || (!string.IsNullOrEmpty(options?.ConversationId) && messages.Count <= _lastSentMessageCount);
+                || (!string.IsNullOrEmpty(options?.ConversationId) && messages.Count <= _lastSentRawMessageCount);
 
             IReadOnlyList<ChatMessage> outbound;
             if (isContinuation)
             {
                 outbound = StampContinuationRequestLocked(messages);
-                _lastSentMessageCount = messages.Count;
+                _lastSentRawMessageCount = messages.Count;
+                _lastSentWireMessageCount = outbound.Count;
                 // Continuation payloads only contain the delta, not the full history prefix.
                 _lastSentNonSystemCount = 0;
             }
             else
             {
                 outbound = StampFullHistoryRequestLocked(messages);
-                _lastSentMessageCount = messages.Count;
-                _lastSentNonSystemCount = CountNonSystem(messages);
+                _lastSentRawMessageCount = messages.Count;
+                _lastSentWireMessageCount = outbound.Count;
+                _lastSentNonSystemCount = CountNonSystem(outbound);
             }
 
             _requestCount++;
@@ -194,6 +227,30 @@ internal sealed class SdkToolLoopRuntimeAttemptState
                     runEnd++;
                 }
 
+                // Match the exact batch predicate used by StampFullHistoryRequestLocked /
+                // StampContinuationRequestLocked: only tool runs containing at least one
+                // FunctionResultContent consume a batch index or carry injected attachments.
+                var hasFunctionResults = false;
+                for (var m = i; m < runEnd && !hasFunctionResults; m++)
+                {
+                    foreach (var content in responseMessages[m].Contents)
+                    {
+                        if (content is FunctionResultContent)
+                        {
+                            hasFunctionResults = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!hasFunctionResults)
+                {
+                    for (var m = i; m < runEnd; m++)
+                        committed.Add(responseMessages[m]);
+                    i = runEnd;
+                    continue;
+                }
+
                 var hasStampedBatch = batchIndex < _stampedBatches.Count;
                 var stampedBatch = hasStampedBatch ? _stampedBatches[batchIndex] : null;
                 var slot = 0;
@@ -233,12 +290,44 @@ internal sealed class SdkToolLoopRuntimeAttemptState
                     committed.Add(CloneMessageShell(toolMsg, clonedContents));
                 }
 
+                if (_injectedAttachmentMessages.TryGetValue(batchIndex, out var injected))
+                {
+                    foreach (var attachmentMsg in injected)
+                        committed.Add(attachmentMsg);
+                }
+                else if (!hasStampedBatch && _currentBatchAttachments.Count > 0)
+                {
+                    // Loop terminated (e.g. FunctionInvocationContext.Terminate or MaxSteps)
+                    // without a follow-up outbound request: still commit the loaded attachments so
+                    // the session and AgentResult remain consistent with the tool's success result.
+                    if (FlushPendingAttachmentsLocked(batchIndex) is { } terminalInjected)
+                    {
+                        foreach (var attachmentMsg in terminalInjected)
+                            committed.Add(attachmentMsg);
+                    }
+                }
+
                 batchIndex++;
                 i = runEnd;
             }
 
             return committed;
         }
+    }
+
+    private List<ChatMessage>? FlushPendingAttachmentsLocked(int batchIndex)
+    {
+        _currentBatchBudget = new ToolAttachmentInjection.BatchBudget();
+        if (_currentBatchAttachments.Count == 0)
+            return null;
+
+        var built = new List<ChatMessage>(_currentBatchAttachments.Count);
+        foreach (var (toolName, attachments) in _currentBatchAttachments)
+            built.Add(ToolAttachmentInjection.BuildSyntheticUserMessage(attachments, toolName));
+
+        _currentBatchAttachments.Clear();
+        _injectedAttachmentMessages[batchIndex] = built;
+        return built;
     }
 
     private IReadOnlyList<ChatMessage> StampContinuationRequestLocked(IReadOnlyList<ChatMessage> messages)
@@ -255,29 +344,39 @@ internal sealed class SdkToolLoopRuntimeAttemptState
             return messages;
 
         var batchIndex = _stampedBatches.Count;
+        var rewritten = new List<ChatMessage>(messages);
+        if (FlushPendingAttachmentsLocked(batchIndex) is { } injected)
+            rewritten.AddRange(injected);
+
         var batch = CreateBatchFootersLocked(
-            messages,
+            rewritten,
             slots,
             iteration: batchIndex + 1,
             accountedMessageCount: 0,
             forceApproximate: true);
         _stampedBatches.Add(batch);
 
-        var rewritten = new List<ChatMessage>(messages);
         ApplyBatchToMessageRange(rewritten, tailStart, messages.Count, batch);
         return rewritten;
     }
 
     private IReadOnlyList<ChatMessage> StampFullHistoryRequestLocked(IReadOnlyList<ChatMessage> messages)
     {
-        List<ChatMessage>? rewritten = null;
+        var start = Math.Min(_initialMessageCount, messages.Count);
+        var outbound = new List<ChatMessage>(messages.Count + _currentBatchAttachments.Count);
+        for (var k = 0; k < start; k++)
+            outbound.Add(messages[k]);
+
         var batchIndex = 0;
-        var i = Math.Min(_initialMessageCount, messages.Count);
+        var i = start;
+        var pendingNewBatches = new List<(int OutboundStart, int OutboundEnd, int BatchIndex, List<FunctionResultContent> Slots)>();
+        var anyModified = false;
 
         while (i < messages.Count)
         {
             if (messages[i].Role != ChatRole.Tool)
             {
+                outbound.Add(messages[i]);
                 i++;
                 continue;
             }
@@ -287,33 +386,51 @@ internal sealed class SdkToolLoopRuntimeAttemptState
                 runEnd++;
 
             var slots = CollectToolSlots(messages, i, runEnd);
+            var outboundStart = outbound.Count;
+            for (var m = i; m < runEnd; m++)
+                outbound.Add(messages[m]);
+            var outboundEnd = outbound.Count;
+
             if (slots.Count > 0)
             {
-                List<StampedSlot> batch;
+                anyModified = true;
                 if (batchIndex < _stampedBatches.Count)
                 {
-                    batch = _stampedBatches[batchIndex];
+                    ApplyBatchToMessageRange(outbound, outboundStart, outboundEnd, _stampedBatches[batchIndex]);
+                    if (_injectedAttachmentMessages.TryGetValue(batchIndex, out var prevInjected))
+                        outbound.AddRange(prevInjected);
                 }
                 else
                 {
-                    batch = CreateBatchFootersLocked(
-                        messages,
-                        slots,
-                        iteration: batchIndex + 1,
-                        accountedMessageCount: _accountedMessageCount,
-                        forceApproximate: false);
-                    _stampedBatches.Add(batch);
+                    if (FlushPendingAttachmentsLocked(batchIndex) is { } newlyInjected)
+                        outbound.AddRange(newlyInjected);
+                    pendingNewBatches.Add((outboundStart, outboundEnd, batchIndex, slots));
                 }
 
-                rewritten ??= new List<ChatMessage>(messages);
-                ApplyBatchToMessageRange(rewritten, i, runEnd, batch);
                 batchIndex++;
             }
 
             i = runEnd;
         }
 
-        return rewritten ?? messages;
+        if (!anyModified)
+            return messages;
+
+        // Stamp new batches against the completed outbound projection (which already includes all
+        // prior and newly spliced attachment messages) using _accountedWireMessageCount.
+        foreach (var (outboundStart, outboundEnd, pendingBatchIndex, slots) in pendingNewBatches)
+        {
+            var batch = CreateBatchFootersLocked(
+                outbound,
+                slots,
+                iteration: pendingBatchIndex + 1,
+                accountedMessageCount: _accountedWireMessageCount,
+                forceApproximate: false);
+            _stampedBatches.Add(batch);
+            ApplyBatchToMessageRange(outbound, outboundStart, outboundEnd, batch);
+        }
+
+        return outbound;
     }
 
     private List<StampedSlot> CreateBatchFootersLocked(
